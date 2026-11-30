@@ -436,3 +436,127 @@ fn a_profile_in_the_users_file_carries_its_own_lines() {
         text(&out.stderr)
     );
 }
+
+#[test]
+fn send_and_stop_say_so_when_there_is_no_session() {
+    let lab = Lab::quick(20.0);
+    let out = lab.run(&["send", "--evidence", "nowhere", "server", "ping"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("no session in nowhere"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn the_log_is_read_by_kind_and_source() {
+    let lab = Lab::quick(20.0);
+    let dir = lab.path("run");
+    std::fs::write(
+        dir.join("events.jsonl"),
+        concat!(
+            r#"{"t_ms":1,"since_ms":1500,"source":"lab","kind":"send","to":"server","seq":7,"line":"ping"}"#,
+            "\n",
+            r#"{"t_ms":2,"since_ms":1750,"source":"server","kind":"ack","seq":7,"ok":true,"verb":"ping","result":"pong server"}"#,
+            "\n",
+            r#"{"t_ms":3,"since_ms":6000,"source":"client0","kind":"beat","fps":58.0,"multiplier":1.0}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let out = lab.cmd().args(["log", "--evidence"]).arg(&dir).args(["--kind", "ack"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.starts_with("    1.750s server   ack"), "{stdout}");
+    assert!(stdout.contains(r#""result":"pong server""#), "{stdout}");
+    let out = lab.cmd().args(["log", "--evidence"]).arg(&dir).args(["--source", "client0", "--json"]).output().unwrap();
+    assert_eq!(
+        text(&out.stdout).trim(),
+        r#"{"t_ms":3,"since_ms":6000,"source":"client0","kind":"beat","fps":58.0,"multiplier":1.0}"#
+    );
+}
+
+#[test]
+fn a_malformed_scenario_is_refused_before_any_game_starts() {
+    let lab = Lab::quick(20.0);
+    std::fs::write(lab.path("bad.toml"), "name = \"bad\"\n[[step]]\nsend = \"server ping\"\nwait_s = 1\n").unwrap();
+    let out =
+        lab.cmd().args(["scenario", "--evidence"]).arg(lab.path("ev")).arg(lab.path("bad.toml")).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("step 1 must be exactly one of send, console, speed, wait_s or event"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!lab.path("ev").exists(), "nothing was started");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_never_reuses_an_evidence_folder() {
+    let lab = Lab::quick(20.0);
+    let game = fake_game(&lab.path("game"));
+    std::fs::create_dir_all(lab.path("ev")).unwrap();
+    let out = lab.cmd().env("PZ_GAME_DIR", &game).args(["session", "--evidence"]).arg(lab.path("ev")).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("evidence folder already exists"), "{}", text(&out.stderr));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_package_holds_only_what_is_allowed_and_is_the_same_every_time() {
+    let lab = Lab::quick(20.0);
+    let make = |name: &str| -> PathBuf {
+        let root = lab.path(name);
+        let m = root.join("mod/Thing");
+        std::fs::create_dir_all(m.join("42")).unwrap();
+        std::fs::create_dir_all(m.join("common/media/lua/client")).unwrap();
+        std::fs::write(m.join("42/mod.info"), "name=Thing\nid=Thing\nmodversion=1.2.3\n").unwrap();
+        std::fs::write(m.join("common/media/lua/client/Thing.lua"), "print('thing')\n").unwrap();
+        std::fs::write(root.join("LICENSE"), "MIT\n").unwrap();
+        std::fs::write(root.join("stagehand.toml"), "[mod]\nsource = \"mod/Thing\"\n[package]\nallow = [\"*/mod.info\", \"common/media/lua/**/*.lua\"]\nextra = [\"LICENSE\"]\nascii_lua = true\nout = \"dist\"\n").unwrap();
+        root
+    };
+    let (a, b) = (make("a"), make("b"));
+    let first = lab.cmd().args(["package", "--root"]).arg(&a).output().unwrap();
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
+    assert!(text(&first.stdout).starts_with("package: Thing-1.2.3.zip (3 files) sha256 "), "{}", text(&first.stdout));
+    let second = lab.cmd().args(["package", "--root"]).arg(&b).output().unwrap();
+    // Built from another folder at another time, the same bytes.
+    assert_eq!(text(&first.stdout), text(&second.stdout));
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(a.join("dist/manifest.json")).unwrap()).unwrap();
+    let lua = manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "Contents/mods/Thing/common/media/lua/client/Thing.lua")
+        .unwrap();
+    let sum = Command::new("sha256sum").arg(a.join("mod/Thing/common/media/lua/client/Thing.lua")).output().unwrap();
+    assert_eq!(lua["sha256"].as_str().unwrap(), text(&sum.stdout).split_whitespace().next().unwrap());
+    let listed = Command::new("unzip").arg("-Z1").arg(a.join("dist/Thing-1.2.3.zip")).output().unwrap();
+    assert_eq!(
+        text(&listed.stdout).lines().collect::<Vec<_>>(),
+        [
+            "Contents/mods/Thing/42/mod.info",
+            "Contents/mods/Thing/LICENSE",
+            "Contents/mods/Thing/common/media/lua/client/Thing.lua"
+        ]
+    );
+
+    std::fs::write(a.join("mod/Thing/notes.md"), "draft\n").unwrap();
+    let out = lab.cmd().args(["package", "--root"]).arg(&a).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr)
+            .contains("not allowed in the package (1 file(s); widen [package] allow if they belong): notes.md"),
+        "{}",
+        text(&out.stderr)
+    );
+    std::fs::remove_file(a.join("mod/Thing/notes.md")).unwrap();
+    std::fs::write(a.join("mod/Thing/common/media/lua/client/Thing.lua"), "print('café')\n").unwrap();
+    let out = lab.cmd().args(["package", "--root"]).arg(&a).output().unwrap();
+    assert!(
+        text(&out.stderr).contains("not plain ASCII: Contents/mods/Thing/common/media/lua/client/Thing.lua"),
+        "{}",
+        text(&out.stderr)
+    );
+}
