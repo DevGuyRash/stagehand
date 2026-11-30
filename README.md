@@ -78,6 +78,11 @@ World speed and drawing:
   - At 1000x, `setTimeSpeed 1000` took effect at once and the client's clock followed, with its frame rate down from about 20 to about 6.
   - The server's own loop crawled to seconds a frame, and it carried out the next console command about 3 s after reading it. `speed` therefore waits until the server's clock reports the new speed.
   - A client follows the server's clock at the server's next clock sync, a few seconds behind. After `hour`, give the clients a moment before judging their clock.
+  - A vehicle the server makes reaches the client a moment later, so `enter` keeps looking for up to 15 s. Lua cannot index the game's own list of vehicles (a Java `Set`), so `enter` finds the nearest vehicle by asking the squares around the survivor.
+  - With no world drawn and the frame limiter lifted, the client went from 16 to 94 frames a second in one run. Frame rates swing widely with how busy the machine is (6 to 94 across runs), so they say little on a shared machine.
+  - The quiet world can still hold a zombie or two placed by the map, so a scenario that counts zombies clears them first.
+  - On a busy machine the game's own client can give up loading ("Timed out waiting for the server to send player data"). stagehand stops at that line, and `scenario` and `selftest` start the session again.
+  - `stagehand selftest` passes all 28 steps (`.lab/selftest-8`).
 
 `hold` exits with the command's own status. It exits with 75 when the run did not start (`NOT RUN`, with the reason) or the guard stopped it (`STOPPED`, with the reason), and with 130 when it was interrupted. A 75 is the machine's doing, not the run's, so a script may try again later.
 
