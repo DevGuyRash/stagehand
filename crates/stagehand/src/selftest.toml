@@ -38,6 +38,15 @@ send = "server give Base.Axe 1"
 expect = "Base.Axe x1"
 
 [[step]]
+send = "server give Base.Apple 1"
+expect = "Base.Apple x1"
+
+[[step]]
+name = "one of the game's own long actions"
+send = "client0 act eat"
+expect = "acting eat"
+
+[[step]]
 send = "server stat HUNGER 0.5"
 expect = "HUNGER=0.5"
 
@@ -94,3 +103,21 @@ expect = "uncapped=false"
 [[step]]
 send = "client0 render full"
 expect = "render=full"
+
+# Last, since a seated survivor changes what every later step would see.
+[[step]]
+name = "a car beside the survivor"
+send = "server car 3 0"
+expect = "car "
+
+[[step]]
+name = "into its driver's seat the game's own way"
+send = "client0 enter 0"
+expect = "entering seat 0"
+
+[[step]]
+wait_s = 5
+
+[[step]]
+send = "server uncar"
+expect = "no cars"

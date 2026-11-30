@@ -188,6 +188,49 @@ S.register("aim", function(args)
     return tostring(on)
 end, "hold aim on or off")
 
+-- act <read|eat> [fullType]: one of the game's own long actions with an item the survivor carries (a book read, food
+-- eaten), started as a player starts it.
+S.register("act", function(args)
+    local p = player()
+    local inv = p:getInventory()
+    ISTimedActionQueue.clear(p)
+    if args[1] == "read" then
+        local book = inv:getFirstTypeRecurse(args[2] or "Base.Book")
+        if not book then error("no book carried") end
+        ISTimedActionQueue.add(ISReadABook:new(p, book))
+    elseif args[1] == "eat" then
+        local food = args[2] and inv:getFirstTypeRecurse(args[2])
+            or inv:getFirstTypeRecurse("Base.TinnedBeans_Open") or inv:getFirstTypeRecurse("Base.Apple")
+        if not food then error("no food carried") end
+        ISTimedActionQueue.add(ISEatFoodAction:new(p, food, 1))
+    else
+        error("act <read|eat> [fullType]")
+    end
+    return "acting " .. args[1]
+end, "start one of the game's own long actions")
+
+-- enter [seat]: into the nearest vehicle within eight tiles by that seat's door (0 the driver's, 1 the front
+-- passenger's: the default), the game's own way (ISEnterVehicle, from the seat's outside place).
+S.register("enter", function(args)
+    local p = player()
+    local seat = tonumber(args[1] or 1)
+    local best, bestD
+    local cars = getCell():getVehicles()
+    for i = 0, cars:size() - 1 do
+        local c = cars:get(i)
+        local d = c:DistTo(p)
+        if d < 8 and (not bestD or d < bestD) then best, bestD = c, d end
+    end
+    if not best then error("no vehicle within 8 tiles") end
+    local outside = best:getPassengerPosition(seat, "outside")
+    if not outside then error("no seat " .. seat) end
+    local at = best:getWorldPos(outside:getOffset(), Vector3f.new())
+    p:setX(at:x()); p:setY(at:y()); p:setLastX(at:x()); p:setLastY(at:y())
+    ISTimedActionQueue.clear(p)
+    ISTimedActionQueue.add(ISEnterVehicle:new(p, best, seat))
+    return "entering seat " .. seat
+end, "get into the nearest vehicle")
+
 -- terrain [radius]: what lies about the survivor (for finding places to stage).
 S.register("terrain", function(args)
     local p = player()

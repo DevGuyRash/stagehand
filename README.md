@@ -67,8 +67,8 @@ The fixture's verbs (`verbs` lists them on each side; a mod adds its own with `S
 | Side | Verbs |
 |---|---|
 | both | `ping`, `verbs`, `lua <chunk>`, `run <file>`, `clock` |
-| server | `players`, `spawn <dx> <dy> <n> [shambler/fast/sprinter/crawler] [spread] [dz]`, `clear [radius]`, `heal`, `stat <NAME> [value]`, `injure <BodyPartType> <kind> [value]`, `give <fullType> [n] [condition]`, `drop <fullType>`, `door`, `window`, `rope`, `alarm`, `hour <0-24>`, `sandbox <Option> [value]` |
-| client | `status`, `tp <x> <y> [z]` (answers once the ground has loaded), `equip`, `wear`, `unequip`, `busy [ticks]`, `sit`, `idle`, `activity`, `aim`, `terrain [radius]`, `render <full/bare/none>`, `frames <uncapped/N>`, `debug <Option.Name> [true/false]` |
+| server | `players`, `spawn <dx> <dy> <n> [shambler/fast/sprinter/crawler] [spread] [dz]`, `clear [radius]`, `heal`, `stat <NAME> [value]`, `injure <BodyPartType> <kind> [value]`, `give <fullType> [n] [condition]`, `drop <fullType>`, `door`, `window`, `rope`, `alarm`, `car <dx> <dy> [door/window] [seat] [script]`, `uncar`, `hour <0-24>`, `sandbox <Option> [value]` |
+| client | `status`, `tp <x> <y> [z]` (answers once the ground has loaded), `equip`, `wear`, `unequip`, `busy [ticks]`, `sit`, `idle`, `activity`, `aim`, `terrain [radius]`, `act <read/eat> [fullType]`, `enter [seat]`, `render <full/bare/none>`, `frames <uncapped/N>`, `debug <Option.Name> [true/false]` |
 
 World speed and drawing:
 - **Clock speed:** `stagehand send --evidence <dir> lab speed 1000` uses the server's own `setTimeSpeed`. It has no ceiling, and the clients follow. Needs, the clock, growth and decay run faster per tick, so it suits survival and time; each tick's step grows, so it does not suit fights.

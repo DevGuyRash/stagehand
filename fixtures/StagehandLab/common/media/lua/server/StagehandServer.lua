@@ -234,6 +234,40 @@ S.register("alarm", function(a)
     return "rang in " .. tostring(def:getName())
 end, "set off a building's alarm")
 
+-- car <dx> <dy> [door|window] [seat] [script]: a vehicle (by default Base.CarNormal) the first player's offset away,
+-- facing east, repaired, its engine off; with `door` the door of `seat` (0 the driver's, 1 the front passenger's: the
+-- default) left open, with `window` that door's window broken. The vehicles the lab made before are taken away first.
+S.cars = S.cars or {}
+local function removeCars()
+    for _, old in ipairs(S.cars) do pcall(function() old:permanentlyRemove() end) end
+    S.cars = {}
+end
+S.register("car", function(a)
+    local p = need(player())
+    removeCars()
+    local dx, dy = tonumber(a[1]), tonumber(a[2])
+    if not (dx and dy) then error("car <dx> <dy> [door|window] [seat] [script]") end
+    local sq = getCell():getGridSquare(math.floor(p:getX() + dx), math.floor(p:getY() + dy), 0)
+    if not sq then error("no square") end
+    local car = addVehicleDebug(a[5] or "Base.CarNormal", IsoDirections.E, nil, sq)
+    if not car then error("no vehicle " .. tostring(a[5] or "Base.CarNormal")) end
+    S.cars[1] = car
+    car:repair()
+    local door = car:getPassengerDoor(tonumber(a[4] or 1))
+    if a[3] == "door" and door then
+        door:getDoor():setOpen(true)
+        car:transmitPartDoor(door)
+    elseif a[3] == "window" and door and door:findWindow() then
+        door:findWindow():damage(10000)
+    end
+    return "car " .. tostring(car:getId()) .. " at " .. sq:getX() .. "," .. sq:getY()
+end, "a vehicle beside the first player")
+
+S.register("uncar", function()
+    removeCars()
+    return "no cars"
+end, "take the lab's vehicles away")
+
 -- The clock and the world's rules ------------------------------------------------------------------
 
 -- hour <0-24>: the time of day.
