@@ -456,6 +456,9 @@ impl Session {
         wait: Wait,
         note: impl FnMut(&str),
     ) -> Result<std::result::Result<Session, NotRun>> {
+        if dir.exists() {
+            bail!("evidence folder already exists: {}", dir.display());
+        }
         if !cfg!(target_os = "linux") {
             bail!("game sessions need Linux for now (a private X display per client)");
         }
@@ -469,9 +472,6 @@ impl Session {
             {
                 bail!("{tool} is needed for game sessions");
             }
-        }
-        if dir.exists() {
-            bail!("evidence folder already exists: {}", dir.display());
         }
         let terms = accepted_terms()?;
         let held = match machine::start_heavy(config, &format!("session {}", dir.display()), wait, note)? {
