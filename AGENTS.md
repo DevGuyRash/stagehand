@@ -1,0 +1,33 @@
+# stagehand
+
+stagehand is a shared, Rust-first lab for Project Zomboid (Build 42) mods. [docs/design.md](docs/design.md) is the design it is built to. Build toward it in small changes that each pass their checks.
+
+## Keep the design
+
+- Rust everywhere outside the game. In-game fixtures are Lua, because the game runs only Lua.
+- Nothing here is any one mod's. A mod's own scenarios, judges, facts and fixture verbs live in that mod and plug in through stagehand's interfaces.
+- The machine is its user's. Every process stagehand starts goes through `machine::guard`: its CPUs and priority, its memory cap, and the watchdog. Every heavy run also goes through `machine::start_heavy`, which takes the lock and checks the memory gate. The limits come only from the user's `machine.toml`; never hard-code them elsewhere.
+- Never touch the user's running game or `~/Zomboid`, apart from reading the recorded terms acceptance. Never accept the game's terms. Stop only processes stagehand started itself.
+- Use the platform's own mechanisms, behind `cfg`: systemd scopes, cgroups, process groups and signals on Unix, job objects on Windows. Never depend on a distribution's packages where a system call does the job.
+
+## Verify
+
+Build the whole change first, then test from the outside in. Start with the `stagehand` command as users and scripts run it (`crates/stagehand-cli/tests`), then the library against real processes (`crates/stagehand/tests`), then units. Take every expected value from the request, a measurement or a hand calculation, never from the code.
+
+```sh
+taskset -c 0,1 cargo fmt --all --check
+taskset -c 0,1 cargo clippy -j 2 --all-targets -- -D warnings
+taskset -c 0,1 cargo test -j 2 -- --test-threads 2
+cargo check --all-targets --target x86_64-pc-windows-gnu
+cargo check --all-targets --target x86_64-apple-darwin
+```
+
+Keep to two CPU cores and one JVM at a time. Start a game session only with at least 14 GiB of memory available. The tests rehearse memory through `$STAGEHAND_AVAILABLE_FILE` rather than pressing on the real machine.
+
+## Write
+
+Write Markdown prose as one logical line per paragraph.
+
+## Commit
+
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary` in the imperative, at most 100 characters. Scopes name the module or area: `machine`, `guard`, `lock`, `game`, `verify`, `session`, `fixture`, `scenario`, `kahlua`, `check`, `package`, `facts`, `harness`, `cli`, `docs`, `ci`.
