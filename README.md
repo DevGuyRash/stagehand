@@ -48,7 +48,7 @@ extra = []                  # other tools' lock files (taken with flock or LockF
 
 # Named profiles: limits for one kind of run, each over the machine's own, chosen with `hold --profile <name>`.
 # They live in this file only, so only the user can loosen the machine's limits, and only for the runs they name.
-# [profiles.arena]
+# [profiles.soak]
 # start_above_gib = 6
 # stop_below_gib = 3
 # kill_below_gib = 3

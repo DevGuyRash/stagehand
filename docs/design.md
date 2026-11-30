@@ -2,6 +2,21 @@
 
 This is the design stagehand is built to. It came out of a survey of how several Project Zomboid mods test themselves, and what they repeat. Every one of them had rebuilt the same pieces: install discovery, the game's own JVM with a disposable cache, a private display, a loopback server, a fixture mod that reads commands from a file, and a runner for the game's Kahlua interpreter. They all needed more control over the world than any one of them had: stats, injuries, skills, items and containers, vehicles, time and weather, several clients, UI by element, and long runs in a quiet world. None had a shared guard for the machine they all run on.
 
+## Scope
+
+stagehand is for any simulation a Project Zomboid mod needs, and for no mod in particular. In the real game, that means scenarios of any kind:
+- fights;
+- survival needs over days;
+- building, farming and cooking;
+- looting and containers;
+- vehicles and routes;
+- many clients with different permissions;
+- UI;
+- saves, reloads and downgrades;
+- work at the scale of the whole map.
+
+Outside the game, hermetic simulations of a mod's own world run in the Kahlua port, with seeded rounds, variants, fingerprints, ratchets, adversarial search, tuning, calibration from in-game traces, and replays of in-game moments. A mod plugs in its own scenarios, judges, fixture verbs, world models and facts; nothing in stagehand names or assumes any one mod.
+
 ## Design
 
 ### The interpreter: a Rust port of Kahlua2
@@ -9,7 +24,7 @@ This is the design stagehand is built to. It came out of a survey of how several
 The fast Lua runtime is a Rust port of upstream Kahlua2 (krka/kahlua2, MIT), the interpreter the game embeds, in a repository of its own. It is a port, not an imitation: Kahlua2's own compiler, VM and libraries, ported, and checked against Kahlua2's own Lua test suite.
 
 - **The game's changes are a separate crate.** The game's Kahlua differs from upstream: its tables are built on a Java `Map`, `next` is gone, and there are other changes. Those changes are not MIT and are not copied. A separate Project Zomboid crate reproduces them from the game's observed behaviour, checked against the game's real Kahlua.
-- **Parity check:** every hermetic round's fingerprint (a mod's own, such as ZedWatch's `fp=`) is compared with the game's real Kahlua running the same rounds. The check names the first scenario that differs.
+- **Parity check:** every hermetic round's fingerprint (a mod's own, the script's own) is compared with the game's real Kahlua running the same rounds. The check names the first scenario that differs.
 - **The known gap:** the game's math library calls `java.lang.Math`. On x86, `sin`, `exp` and `pow` are JIT intrinsics there and cannot be matched bit for bit without porting GPL code. `atan2` can be matched. The parity report says which scenarios differ, and why where it can tell. Mods keep their own Lua robust to last-bit differences.
 - **No C, so threads:** one interpreter per worker thread, with panics caught per worker. Stopping a run, an instruction budget, a memory count per interpreter and a call-depth limit (a Lua error, never a Rust stack overflow) let the guard reach workers.
 - **LuaJIT** is kept only as a one-off speed reference, run through its own command, never embedded.
@@ -70,7 +85,7 @@ Several projects' labs, each with JVMs of several GiB, often share a machine wit
 - **One machine-wide lock:** Rust's `File::lock` (`flock` on Unix, `LockFileEx` on Windows), released by the operating system when its holder dies, so a crash never leaves a stale lock. It provides slots for the JVM count and the cores. It lives in `$XDG_RUNTIME_DIR/stagehand` on Linux (falling back to a per-user directory under the temporary folder), `$TMPDIR` on macOS, and `%LOCALAPPDATA%\stagehand\run` on Windows.
   - `extra_locks` in `machine.toml` names other projects' lock files (for example another project's own `heavy.lock`), so that `stagehand` honours them and they honour `stagehand`.
   - `stagehand hold -- <command>` runs any command under the lock and the guards. Labs written in other languages can respect the shared limits on the first day, before anything is ported.
-- **Profiles:** `[profiles.<name>]` in the user's `machine.toml` holds a kind of run to its own lines (an arena that must run while other labs hold memory, say), chosen with `hold --profile <name>`. Only the user's file can loosen the machine's limits, and only for the runs it names.
+- **Profiles:** `[profiles.<name>]` in the user's `machine.toml` holds a kind of run to its own lines (a long simulation that must run while other labs hold memory, say), chosen with `hold --profile <name>`. Only the user's file can loosen the machine's limits, and only for the runs it names.
 - **A governor only its callers obey frees no memory while other labs run outside it.** `hold` grows in worth as each lab adopts it; until a lab is ported, its existing command run through `hold` (or its own lock file listed in `extra`) brings it under the same limits.
 - **A guard stop is not a loss:** a run stopped by a guard is reported as `STOPPED (memory: 7.4 GB available, below 8)`, never as a failure. Judges and baselines never count it.
 - **Never touched:** the user's own running game (`ProjectZomboid64`) and `~/Zomboid`, apart from reading the recorded terms acceptance. The guard counts the game's memory as the machine's, and only ever stops processes `stagehand` recorded starting. `stagehand` never accepts the game's terms.
@@ -78,13 +93,13 @@ Several projects' labs, each with JVMs of several GiB, often share a machine wit
 
 ### Sessions and the in-game command set
 
-- **Session plumbing:** ZedWatch's session plumbing is generalised.
+- **Session plumbing:**
   - Any number of clients (`--clients N`), each with its own access level: admin, user, or none.
   - Mods to load, given as a list with a load order, including Workshop mods found in the Steam library (Lifestyle, NeatUI).
   - Sandbox and server options set from the scenario.
   - The map can be chosen. Seeds are fixed.
   - Save, quit, reconnect and continue-save are steps that a test can check.
-- **Command channel:** ZedWatch's, renamed and kept.
+- **Command channel:**
   - Commands go into an atomic sequence-numbered file. Acknowledgements come back in the game's own console, and tailing survives log rotation.
   - Results are `key=value` fields that Rust parses into typed readings.
   - A mod adds verbs from its own small fixture mod (`Lab.register("zw", fn)`), so the shared fixtures never name a mod.
@@ -99,54 +114,86 @@ Several projects' labs, each with JVMs of several GiB, often share a machine wit
   - **Escape hatches:** `lua <chunk>` and `run <file>`.
 - **Traces:** a generic trace stream covers the survivor's state, nearby zombies, frame rate and garbage-collector pauses. Mods add their own trace lines through the same registry.
 
+### Driving the game itself (lab sessions only)
+
+A lab session is disposable and the lab's alone, so stagehand may bend the game in it as far as the game allows. It never does so in the user's own game.
+
+- **World speed, two kinds:**
+  - **Clock speed:** the game's own time multiplier and day length. Needs, the clock, growth and decay advance faster per tick. It is cheap, but each tick's step grows, so it suits needs, time of day, farming and decay, not fights or movement.
+  - **Tick speed:** the engine's own loop runs faster than real time, with every tick the same size. Behaviour stays the same, only sooner. It is bounded by the CPU, and turning rendering off is what frees it.
+  - **Ownership:** in multiplayer the server owns the clock, and clients follow it.
+  - **Recording:** every run records the speed it achieved (in-game seconds per real second) and its tick step. A scenario declares the speeds it tolerates, so a fight is never judged at a clock speed that changes it.
+  - **Mechanisms:** they are read from the game's code before they are used: the time multiplier, the server's time settings, the frame limiter, the server loop's sleep. Where the engine has no switch, a lab-only Java agent (the kind of JVM patching an in-game mod manager does) may lift a limiter inside disposable sessions only. It is never shipped and never touches the user's game.
+- **Rendering below the minimum:**
+  - The cheapest options the game has: the smallest textures, no blood, puddles, reflections or shadows, and the UI drawn rarely.
+  - Then past what the options screen allows: a smaller window, a lower frame cap, the engine's own debug render switches (the `DebugOptions` groups for models, terrain tiles, weather, sprites, characters and the offscreen buffer), and software GL on the lab's own cores.
+  - At the extreme, no world drawn at all, for runs that only simulate.
+  - **Fidelity:** each switch must change only what is drawn. A fidelity check plays the same rounds with and without it and compares fingerprints of the world's state (positions, health, inventories, the clock).
+- **Exposure:** every lever is a fixture command (`speed`, `render`) and a scenario setting, with its effect measured and logged.
+
+### Logging
+
+Every session writes one structured event log, `events.jsonl`, beside the processes' own logs.
+
+- **Line format:** one JSON object per line, with the wall time, the game's clock, the source (lab, server, client N, fixture, mod) and a kind.
+- **What it records:**
+  - every command sent and its acknowledgement, with sequence number and round trip;
+  - every guard and lock decision;
+  - frame rate, tick rate and garbage-collection pauses, sampled;
+  - the world speed and render settings in force;
+  - the traces mods register (an entity's state changes, an action's start and end);
+  - errors and Lua stack traces, with the file and line.
+- **Raw logs kept whole:** the game restarts its console every few megabytes, so stagehand tails each console and keeps it entire.
+- **Querying:** `stagehand log <evidence>` filters by kind, source, entity and time span, follows a live session, and prints a run's timeline. `report.md` summarises the run and links each failure to its span of the log.
+- **Levels:** levels and per-source verbosity are scenario settings.
+
 ### Scenarios and judging
 
 - **Two ways in:**
-  - Rust (`impl Scenario`, `impl Judge`) for projects with their own lab binary, such as ZedWatch.
-  - TOML scenario files for the Python projects, with steps (`setup`, `wait`, `do`, `expect`) over typed readings.
+  - Rust (`impl Scenario`, `impl Judge`) for projects with their own lab binary.
+  - TOML scenario files for projects without Rust code of their own, with steps (`setup`, `wait`, `do`, `expect`) over typed readings.
 - **Runs:**
   - Rounds and seeds, rotation per round.
   - A lab error (the session failed) is told apart from a failure (the mod failed) and is retried.
-  - `report.json` and `report.md` are written after every scenario. They use LuaBuddy's PASSED, FAILED and NOT RUN, with ZedWatch's per-outcome fields as each judge's own payload.
+  - `report.json` and `report.md` are written after every scenario. They use PASSED, FAILED, NOT RUN and STOPPED, with each judge's own fields as its payload.
 - **Simulations:** fighting, surviving and just being in the world come as two kinds of run.
-  - **In the real game:** a quiet-world profile (no zombies) at accelerated time, judged over in-game hours. Examples are SecondNature keeping a survivor fed and rested for three days, LootBox finishing long hauls, and KnoxAtlas driving a route on its fuel. Fighting is ZedWatch's scenarios.
-  - **Hermetic:** a generic harness that each mod plugs its own world into. It provides seeded rounds, variants, fingerprints, the baseline ratchet, the hunt, workers, the search (tune), calibration and conformance plumbing, and replay of in-game snapshots. It ships no world model of its own: ZedWatch's `Sim` stays ZedWatch's. A shared needs-and-time model could follow once a second mod needs one (an open choice).
+  - **In the real game:** a quiet-world profile (no zombies) at accelerated time, judged over in-game hours. For example: a survivor kept fed and rested for days, long hauls of items, a route driven on its fuel, crops grown through a season. Fights are scenarios like any other.
+  - **Hermetic:** a generic harness that each mod plugs its own world into. It provides seeded rounds, variants, fingerprints, the baseline ratchet, the hunt, workers, the search (tune), calibration and conformance plumbing, and replay of in-game snapshots. It ships no world model of its own: a mod's model of its world stays the mod's. A shared needs-and-time model could follow once a second mod needs one (an open choice).
 
 ### Static checks, lint and format
 
 - **Lint and format:** `stagehand lint` runs selene and `stagehand fmt` runs StyLua. Both are Rust libraries (`selene-lib`, `stylua`), linked in, so a mod needs nothing else installed. Both use `full_moon`, the interpreter's parser.
-- **Generated standard library:** `stagehand std` generates selene's standard library definition from the installed game. It reads the exposed Java classes and global functions from the jar's class files with LuaBuddy's Rust class-file reader (no JVM needed, which keeps the one-JVM slot free), and the game's own Lua globals from `media/lua`. Selene then knows exactly what Kahlua and the game define.
+- **Generated standard library:** `stagehand std` generates selene's standard library definition from the installed game. It reads the exposed Java classes and global functions from the jar's class files with a Rust class-file reader (no JVM needed, which keeps the one-JVM slot free), and the game's own Lua globals from `media/lua`. Selene then knows exactly what Kahlua and the game define.
 - **Shared gates, which each mod switches on in its config:**
-  - Kahlua traps (KnoxAtlas's rules).
-  - Every global read must be defined (ZedWatch's gate).
-  - `require` resolution, ASCII-only source and the package allowlist (LootBox).
-  - "Client code calls no world-mutating method" (KnoxAtlas's `worldcalls`, generated from the jar).
+  - Kahlua traps.
+  - Every global read must be defined.
+  - `require` resolution, ASCII-only source and the package allowlist.
+  - "Client code calls no world-mutating method", the list generated from the jar.
   - Source fingerprint before and after a run.
-- **Game doubles:** generated from the same API, so a double that calls a method the game lacks raises an error. This is the LootBox tooltip bug, prevented.
-- **Lua from the install or another mod:** the game's own `media/lua`, or another mod's Lua, can be loaded into unit runs in either interpreter. That covers SecondNature's stock replays and LootBox's NeatUI, without a pinned copy in each repository.
+- **Game doubles:** generated from the same API, so a double that calls a method the game lacks raises an error. Doubles written by hand have hidden real exceptions this way.
+- **Lua from the install or another mod:** the game's own `media/lua`, or another mod's Lua, can be loaded into unit runs in either interpreter. That covers replaying the game's own code and loading other mods, without a pinned copy in each repository.
 
 ### Facts, packaging, release
 
-- **Facts:** class-file constant reads and method fingerprints are done in Rust (LuaBuddy's `classfile.rs`). AnimSet, item-script and translation readers stay in `facts`. The `--check` and `--accept-engine` protocol is shared, and so is a fingerprints file with a note on each entry. ZedWatch's `FactsProbe` stays only for values that need the game's code to run.
-- **Packaging:** ZedWatch's allowlist builder, LootBox's and SecondNature's deterministic zip and manifest, KnoxAtlas's `git archive` source, LuaBuddy's reproducible double build, preview PNG validation, and tag and version agreement. This replaces each project's Python `build.py`.
-- **Downgrade tests:** KnoxAtlas's older-releases-over-new-data check becomes a generic `stagehand downgrade` later, once a second mod wants it.
-- **Publishing:** stays with SteamWorkshopPublisher, outside `stagehand`.
+- **Facts:** class-file constant reads and method fingerprints are done in Rust (a class-file reader, no JVM). AnimSet, item-script and translation readers stay in `facts`. The `--check` and `--accept-engine` protocol is shared, and so is a fingerprints file with a note on each entry. A small probe in the game's JVM is kept only for values that need the game's code to run.
+- **Packaging:** an allowlist of what a mod may ship, a deterministic zip with a manifest of hashes, building from the committed tree (`git archive`), a reproducible double build, preview PNG validation, and tag and version agreement.
+- **Downgrade tests:** older releases played over the data a newer one wrote (`stagehand downgrade`), later.
+- **Publishing:** stays outside `stagehand`.
 
 ### Adoption
 
-- **Mods with their own Rust lab:** these depend on `stagehand` crates by git tag and keep a thin binary for their own commands. ZedWatch's `zw-lab` keeps `arena`, `facts` choices, `calibrate`, `tune` and `replay` on the shared plumbing. LuaBuddy's `xtask` can take the verifier core and discovery from `stagehand`, which in turn takes its class-file reader and report format.
+- **Mods with their own Rust lab:** these depend on `stagehand` crates by git tag and keep a thin binary for their own commands (their own scenarios, judges, facts, tuning and replays) on the shared plumbing.
 - **Other mods:** these use the CLI and a `stagehand.toml` that lists the mod IDs, source paths, allowlist, test globs, extension fixtures, scenario files, and extra mods to load.
 - **Order:**
-  1. The governor and `hold` go into every project's existing lab first, because they are cheap and protect the machine.
-  2. ZedWatch moves next, as the origin. Its scenarios, units and arena must give the same results on `stagehand` as on its own lab.
-  3. KnoxAtlas, LootBox and SecondNature move their unit runs, Kahlua runs and packaging, then their live labs.
-  4. LuaBuddy shares code in both directions.
+  1. `hold` goes into each existing lab first, because it is cheap and protects the machine.
+  2. The lab stagehand grew out of moves next, and must give the same results on `stagehand` as on its own lab.
+  3. Other mods move their unit runs, Kahlua runs and packaging, then their live labs.
 - **Order of building, once approved:** each step lands as small merged changes with its own checks.
   1. Skeleton, governor, `hold`, discovery and verifier core.
   2. Sessions, fixtures with the registry, `send`, `stop`, and scenarios in Rust and TOML.
   3. The Kahlua runner, unit runs, generated doubles and std, `lint`, `fmt` and packaging.
   4. The hermetic harness on the runtime repository's interpreter. The port and its parity check are built in that repository, in parallel.
-  5. The facts, calibrate, tune and replay plumbing, and ZedWatch's adoption.
+  5. The facts, calibrate, tune and replay plumbing.
 
 ## Open choices
 

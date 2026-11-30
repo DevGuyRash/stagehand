@@ -301,17 +301,17 @@ mod tests {
     #[test]
     fn a_profile_lays_its_own_limits_over_the_machines() {
         let c: Config = toml::from_str(
-            "[memory]\ngrace_s = 5\n[profiles.arena]\nstart_above_gib = 6\nstop_below_gib = 3\nkill_below_gib = 3\ncores = \"2-3\"\n",
+            "[memory]\ngrace_s = 5\n[profiles.soak]\nstart_above_gib = 6\nstop_below_gib = 3\nkill_below_gib = 3\ncores = \"2-3\"\n",
         )
         .unwrap();
         c.validate().unwrap();
-        let arena = c.with_profile("arena").unwrap();
+        let soak = c.with_profile("soak").unwrap();
         assert_eq!(
-            (arena.memory.start_above_gib, arena.memory.stop_below_gib, arena.memory.kill_below_gib),
+            (soak.memory.start_above_gib, soak.memory.stop_below_gib, soak.memory.kill_below_gib),
             (6.0, 3.0, 3.0)
         );
-        assert_eq!((arena.memory.grace_s, arena.cpu.cores.as_str(), arena.cpu.nice), (5, "2-3", 19));
-        assert!(c.with_profile("other").unwrap_err().to_string().contains("it has arena"));
+        assert_eq!((soak.memory.grace_s, soak.cpu.cores.as_str(), soak.cpu.nice), (5, "2-3", 19));
+        assert!(c.with_profile("other").unwrap_err().to_string().contains("it has soak"));
         let bad: Config = toml::from_str("[profiles.bad]\nstop_below_gib = 20\n").unwrap();
         assert!(format!("{:#}", bad.validate().unwrap_err()).contains("profile `bad`"));
     }
