@@ -407,6 +407,9 @@ fn status(profile: Option<&str>) -> Result<i32> {
     );
     let hard = match (config.enforce, m.run_max_gib) {
         (machine::config::Enforce::Soft, _) => "soft: the watchdog (enforce = soft)".to_string(),
+        (_, max) if cfg!(windows) => {
+            machine::Enforcement::JobObject { memory_max: max.map(guard::scope_memory_max) }.to_string()
+        }
         (_, None) => "soft: the watchdog (set memory.run_max_gib for a kernel-held cap)".to_string(),
         (_, Some(max)) if guard::systemd_scope_available() => {
             format!("{}", machine::Enforcement::Scope { memory_max: guard::scope_memory_max(max) })

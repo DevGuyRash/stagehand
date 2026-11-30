@@ -633,3 +633,24 @@ fn the_games_library_is_read_from_the_installed_game() {
     assert_eq!(stdout.matches("error [").count(), 1, "{stdout}");
     assert!(stdout.contains("b.lua:4:8: error [undefined_variable] `next` is not defined"), "{stdout}");
 }
+
+#[cfg(windows)]
+#[test]
+fn on_windows_every_run_is_held_in_a_job_object_whose_memory_cap_the_kernel_keeps() {
+    // A cap of 0.25 GiB: the job's own limit is half a GiB above it, 0.75 GiB.
+    let lab = Lab::new("[memory]\npoll_ms = 100\ngrace_s = 2\nrun_max_gib = 0.25\n", 20.0);
+    let out = lab.run(&["hold", "--light", "--", "cmd", "/c", "exit", "3"]);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("hard: job object (memory 0.75 GiB) and the watchdog"), "{}", text(&out.stderr));
+    // 2 GiB, which the runner has, is refused inside the job.
+    let out = lab.run(&[
+        "hold",
+        "--light",
+        "--",
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "$b = New-Object byte[] (2GB); exit 0",
+    ]);
+    assert_ne!(out.status.code(), Some(0), "the job let 2 GiB through: {}", text(&out.stderr));
+}

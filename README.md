@@ -117,7 +117,7 @@ How firmly each platform holds the limits:
 | Linux with a systemd user manager | the kernel: a transient scope with `MemoryMax` (a margin above `run_max_gib`) and no swap, plus the watchdog | `sched_setaffinity`, `setpriority` | its own process group, ended with the lab (`PR_SET_PDEATHSIG`) |
 | Linux without systemd | the watchdog | `sched_setaffinity`, `setpriority` | its own process group |
 | macOS | the watchdog | priority only (macOS has no affinity) | its own process group |
-| Windows | the watchdog (a job object is next) | not yet | the process tree the watchdog finds |
+| Windows | the kernel: a job object with a memory limit (a margin above `run_max_gib`), plus the watchdog | the job's CPU affinity at idle priority | the job, killed when the run ends or the lab dies |
 
 The lock is the operating system's own (`flock` on Unix, `LockFileEx` on Windows), so a holder that dies releases it. It lives in `$XDG_RUNTIME_DIR/stagehand` on Linux, the temporary folder on macOS, and `%LOCALAPPDATA%\stagehand\run` on Windows, or in `$STAGEHAND_RUN_DIR`. stagehand only ever stops processes it started itself, and it never accepts the game's terms.
 

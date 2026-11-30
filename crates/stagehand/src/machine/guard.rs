@@ -87,6 +87,9 @@ pub enum Outcome {
 pub enum Enforcement {
     /// A transient systemd scope with this `MemoryMax` (bytes) and no swap: the kernel ends the run beyond it.
     Scope { memory_max: u64 },
+    /// A Windows job object: the run's whole tree kept to the lab's CPUs at idle priority, killed with the job when
+    /// the run ends or the lab dies, its committed memory capped at `memory_max` (bytes) where a cap is set.
+    JobObject { memory_max: Option<u64> },
     /// The watchdog alone.
     Soft,
 }
@@ -101,6 +104,10 @@ impl std::fmt::Display for Enforcement {
                     *memory_max as f64 / GIB
                 )
             }
+            Enforcement::JobObject { memory_max: Some(max) } => {
+                write!(f, "hard: job object (memory {:.2} GiB) and the watchdog", *max as f64 / GIB)
+            }
+            Enforcement::JobObject { memory_max: None } => write!(f, "job object (no memory cap) and the watchdog"),
             Enforcement::Soft => write!(f, "soft: the watchdog"),
         }
     }
@@ -133,6 +140,9 @@ pub fn systemd_scope_available() -> bool {
 /// its other environment changes and its folder are.)
 pub fn prepare(command: &Command, limits: &Limits) -> (Command, Enforcement) {
     let enforcement = match limits.run_max_gib {
+        _ if cfg!(windows) && limits.enforce == Enforce::Auto => {
+            Enforcement::JobObject { memory_max: limits.run_max_gib.map(scope_memory_max) }
+        }
         Some(max) if limits.enforce == Enforce::Auto && systemd_scope_available() => {
             Enforcement::Scope { memory_max: scope_memory_max(max) }
         }
@@ -147,7 +157,7 @@ pub fn prepare(command: &Command, limits: &Limits) -> (Command, Enforcement) {
                 .arg(command.get_program());
             c
         }
-        Enforcement::Soft => Command::new(command.get_program()),
+        Enforcement::JobObject { .. } | Enforcement::Soft => Command::new(command.get_program()),
     };
     out.args(command.get_args());
     for (key, value) in command.get_envs() {
@@ -206,12 +216,32 @@ pub struct Guarded {
     pub enforcement: Enforcement,
     limits: Limits,
     probe: Probe,
+    /// The run's job object (Windows): closing it, when the run is over, ends whatever of the tree is left.
+    #[cfg(windows)]
+    _job: Option<os::Job>,
 }
 
 impl Guarded {
     /// Start `command` (from `prepare`, its streams set).
     pub fn spawn(mut command: Command, enforcement: Enforcement, limits: &Limits) -> Result<Guarded> {
         let child = command.spawn().with_context(|| format!("start {}", command.get_program().to_string_lossy()))?;
+        #[cfg(windows)]
+        {
+            let mut enforcement = enforcement;
+            let job = match enforcement {
+                Enforcement::JobObject { memory_max } => match os::Job::new(&child, memory_max, limits) {
+                    Ok(job) => Some(job),
+                    Err(e) => {
+                        eprintln!("stagehand: note: no job object ({e}); the watchdog alone holds the limits");
+                        enforcement = Enforcement::Soft;
+                        None
+                    }
+                },
+                _ => None,
+            };
+            Ok(Guarded { child, enforcement, limits: limits.clone(), probe: Probe::new(), _job: job })
+        }
+        #[cfg(not(windows))]
         Ok(Guarded { child, enforcement, limits: limits.clone(), probe: Probe::new() })
     }
 
@@ -387,9 +417,68 @@ mod os {
     use super::{Limits, Probe};
     use std::process::Command;
 
-    // Windows: CPU affinity, a job object's memory limit and kill-on-close come in a later change; until then the
-    // watchdog alone holds the limits and ends the tree it finds.
+    // Windows: CPUs, priority, the memory cap and the tree's end are the job object's (`Job`), set as the run starts.
     pub fn confine(_command: &mut Command, _limits: &Limits) {}
+
+    #[cfg(windows)]
+    pub struct Job(windows_sys::Win32::Foundation::HANDLE);
+
+    #[cfg(windows)]
+    impl Job {
+        /// A job for `child`: killed when closed, its processes on the lab's CPUs at idle priority, its committed
+        /// memory capped where `memory_max` is set.
+        pub fn new(child: &std::process::Child, memory_max: Option<u64>, limits: &Limits) -> anyhow::Result<Job> {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::JobObjects::*;
+            use windows_sys::Win32::System::Threading::IDLE_PRIORITY_CLASS;
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    anyhow::bail!("CreateJobObjectW failed: {}", std::io::Error::last_os_error());
+                }
+                let job = Job(handle);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+                info.BasicLimitInformation.PriorityClass = IDLE_PRIORITY_CLASS;
+                let mask: usize = limits.cores.iter().filter(|c| **c < usize::BITS as usize).map(|c| 1usize << c).sum();
+                if mask != 0 {
+                    flags |= JOB_OBJECT_LIMIT_AFFINITY;
+                    info.BasicLimitInformation.Affinity = mask;
+                }
+                if let Some(max) = memory_max {
+                    flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                    info.JobMemoryLimit = max as usize;
+                }
+                let set = |info: &JOBOBJECT_EXTENDED_LIMIT_INFORMATION| {
+                    SetInformationJobObject(
+                        job.0,
+                        JobObjectExtendedLimitInformation,
+                        info as *const _ as *const core::ffi::c_void,
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    ) != 0
+                };
+                info.BasicLimitInformation.LimitFlags = flags;
+                // CPUs this machine does not have are refused: then the rest of the limits without them.
+                if !set(&info) {
+                    info.BasicLimitInformation.LimitFlags = flags & !JOB_OBJECT_LIMIT_AFFINITY;
+                    if !set(&info) {
+                        anyhow::bail!("SetInformationJobObject failed: {}", std::io::Error::last_os_error());
+                    }
+                }
+                if AssignProcessToJobObject(job.0, child.as_raw_handle() as _) == 0 {
+                    anyhow::bail!("AssignProcessToJobObject failed: {}", std::io::Error::last_os_error());
+                }
+                Ok(job)
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
 
     pub fn signal_tree(root: u32, _tree: &[u32], _kill: bool, probe: &mut Probe) {
         probe.kill_tree(root);
