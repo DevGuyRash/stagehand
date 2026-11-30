@@ -2,7 +2,7 @@
 
 stagehand is a shared, Rust-first lab for Project Zomboid (Build 42) mods. It stages the scenes a mod is tested in: the game's own dedicated server and a headless client, fixtures that set up the world, scenarios and their judges, the game's own Kahlua interpreter for unit runs, and the packaging that ships. It keeps every project's lab to the same limits on the machine they share. In-game fixtures stay Lua, because the game runs only Lua; everything around them is Rust.
 
-The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Kahlua unit runs, lint, format and packaging come next. The fast Lua runtime is a repository of its own.
+The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Lint, format and packaging work. Kahlua unit runs and the hermetic harness come next, on the Kahlua port's repository. The fast Lua runtime is a repository of its own.
 
 ## Install
 
@@ -19,6 +19,25 @@ That puts `stagehand` in `~/.cargo/bin`.
 - `stagehand hold -- <command> [args...]` runs a command under the machine's limits. A heavy run (a game session or a JVM tool) first takes a heavy slot of the machine-wide lock, and any other lock files configured, and starts only once enough memory is available. `--light` skips the slot and the start gate, which suits a build. Every run is kept to the configured CPUs at the configured priority and watched by the memory guards. `--profile <name>` holds the run to a named profile of the machine's configuration instead of its own limits. `--no-wait`, `--wait-max <s>` and `--deadline <s>` bound the wait and the run.
 - `stagehand status [--profile <name>]` shows the limits (as a profile sets them, if one is named), the profiles there are, the memory available now, whether a heavy run could start, how firmly limits can be held on this machine, and who holds the lock.
 - `stagehand game [--game <dir>]` finds the installed game: in `--game`, else in `$PZ_GAME_DIR`, else in the Steam libraries that `libraryfolders.vdf` lists.
+
+### Lint, format and package
+
+- `stagehand lint [--root <project>] [paths]` lints a mod's Lua with selene, linked in, under the project's `selene.toml`. It reads only Lua 5.1, so `goto`, LuaJIT's literals and later Lua's syntax are errors, as they are in the game. `std = "lua51+pz"` adds a library of the project's own, `pz.yml` in selene's format, beside `selene.toml`. It exits 1 on any error.
+- `stagehand fmt [--root <project>] [--check] [paths]` formats with StyLua, linked in, under the project's `stylua.toml`, reading Lua 5.1. With `--check` it changes nothing and exits 1 if any file is not formatted.
+- `stagehand package [--root <project>]` builds the mod's Workshop package from `stagehand.toml`. It holds only what `[package] allow` names (folders written as `**`), checks the Lua is ASCII if `ascii_lua` is set, and writes `<id>-<version>.zip` with fixed times and order plus `manifest.json` with every file's SHA-256. The same tree gives the same bytes.
+
+With no paths, `lint` and `fmt` check every Lua file under the mod folder that `stagehand.toml` names:
+
+```toml
+[mod]
+source = "Contents/mods/MyMod"   # the folder with 42/mod.info
+
+[package]
+allow = ["mod.info", "*/mod.info", "**/*.png", "common/media/lua/**/*.lua"]
+extra = ["LICENSE"]
+ascii_lua = true
+out = "dist"
+```
 
 ### Game sessions
 
