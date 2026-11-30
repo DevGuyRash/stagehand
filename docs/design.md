@@ -159,6 +159,8 @@ Every session writes one structured event log, `events.jsonl`, beside the proces
 - **Simulations:** fighting, surviving and just being in the world come as two kinds of run.
   - **In the real game:** a quiet-world profile (no zombies) at accelerated time, judged over in-game hours. For example: a survivor kept fed and rested for days, long hauls of items, a route driven on its fuel, crops grown through a season. Fights are scenarios like any other.
   - **Hermetic:** a generic harness that each mod plugs its own world into. It provides seeded rounds, variants, fingerprints, the baseline ratchet, the hunt, workers, the search (tune), calibration and conformance plumbing, and replay of in-game snapshots. It ships no world model of its own: a mod's model of its world stays the mod's. A shared needs-and-time model could follow once a second mod needs one (an open choice).
+    - A mod gives a module of scenarios and `play(scenario, round, settings)`. stagehand's driver, a Lua chunk every worker runs, plays the rounds each worker claims, reseeds `ZombRand` (a pure-Lua `java.util.Random`) for every round, and prints one line per round. The driver uses only what the game's own Kahlua runner gives a script too (`ARGS`, `require`, `claim`, `clock`, `print`), so the same rounds can be played in the game's Kahlua for the parity check.
+    - The workers run in a child process (`stagehand sim-worker`) under the machine's guard, so the run's cores, priority, memory cap and deadline are held like any other run's.
 
 ### Static checks, lint and format
 
@@ -192,7 +194,7 @@ Every session writes one structured event log, `events.jsonl`, beside the proces
   1. Skeleton, governor, `hold`, discovery and verifier core.
   2. Sessions, fixtures with the registry, `send`, `stop`, and scenarios in Rust and TOML.
   3. The Kahlua runner, unit runs, generated doubles and std, `lint`, `fmt` and packaging.
-  4. The hermetic harness on the runtime repository's interpreter. The port and its parity check are built in that repository, in parallel.
+  4. The hermetic harness on the runtime repository's interpreter (`stagehand sim`, built: rounds, seeds, workers, fingerprints, the ratchet, the hunt and comparison between runs). The port and its parity check are built in that repository, in parallel.
   5. The facts, calibrate, tune and replay plumbing.
 
 ## Open choices

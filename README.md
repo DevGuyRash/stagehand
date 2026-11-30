@@ -2,7 +2,7 @@
 
 stagehand is a shared, Rust-first lab for Project Zomboid (Build 42) mods. It stages the scenes a mod is tested in: the game's own dedicated server and a headless client, fixtures that set up the world, scenarios and their judges, the game's own Kahlua interpreter for unit runs, and the packaging that ships. It keeps every project's lab to the same limits on the machine they share. In-game fixtures stay Lua, because the game runs only Lua; everything around them is Rust.
 
-The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Lint, format and packaging work. Kahlua unit runs and the hermetic harness come next, on the Kahlua port's repository. The fast Lua runtime is a repository of its own.
+The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Lint, format and packaging work. Hermetic simulations run on [kahlua-rs](https://github.com/DevGuyRash/kahlua-rs), the Rust port of the game's Kahlua: seeded rounds in worker threads, the ratchet, the hunt and fingerprints compared between runs. Kahlua unit runs, tuning, calibration and replay come next.
 
 ## Install
 
@@ -39,6 +39,41 @@ extra = ["LICENSE"]
 ascii_lua = true
 out = "dist"
 ```
+
+### Hermetic simulations
+
+`stagehand sim` plays a mod's own model of its world outside the game, round by round, in kahlua-rs. No game process runs, so it is fast; in the `kahlua2` environment it needs no install at all, and in `pz` only the install's own `stdlib.lua`. `[sim]` in `stagehand.toml` names a Lua module that returns the scenarios and how to play a round of one:
+
+```toml
+[sim]
+module = "Sim"                     # found through the roots, as `require` finds it
+roots = ["tests/sim", "Contents/mods/MyMod/common/media/lua/client"]
+environment = "pz"                 # the game's own Kahlua, read from the install; "kahlua2" for upstream's
+baseline = "tests/sim/baseline.toml"
+rounds = 10                        # rounds per scenario until the baseline records some
+seed = 0
+```
+
+```lua
+local Sim = {}
+Sim.scenarios = { "lone-shambler", { name = "pack", zombies = 4 } }
+function Sim.play(scenario, round, settings)
+    -- Build round `round` of the scenario (a variant of it: positions, luck), play it, judge it.
+    return { passed = true, fingerprint = 12345, metrics = { kills = 3 }, note = "anything worth keeping" }
+end
+return Sim
+```
+
+`play` returns `true`, `false` or a table with `passed`. The table may add a `fingerprint` (anything that prints, the same whenever the round goes the same way), numeric `metrics` (summed into the scoreboard) and a `note`. A round that raises fails its scenario whatever the record says, since it is a defect rather than a round lost, and its message goes into the report. Every round starts with `ZombRand` and `ZombRandFloat` seeded from the run's seed, the scenario's name and the round, each mixed in by the generator itself, so other seeds give unrelated rounds. They draw what `java.util.Random` would; `math.random` is reseeded too. So a round goes the same whichever worker plays it and whatever was played before it, as long as `play` keeps no state of its own from one round to the next. To check that, each worker plays its first round once more after its others, and the run fails if that round goes another way. Rounds are shared out among worker threads, one per core the machine's configuration gives the lab. The run is a heavy one: it takes a heavy slot, waits for memory and runs under the guard.
+
+- `stagehand sim` holds each scenario to its record: it must pass at least as many rounds as the baseline file records (every round while it records none). Every hunted round in the baseline is played too, and one recorded as passed must still pass.
+- `--record` writes what the run measured into the baseline file, with the seed it was measured under, and the run is held to that new record. The report's `record` check lists what changed, a record that went down marked `(lowered)`.
+- `--hunt N` plays the N rounds past the recorded ones and names every one the mod loses; with `--record` they join the baseline as hunted rounds, open targets every plain run plays.
+- `--rounds N`, `--first R`, `--seed S` or `--set KEY=VALUE` (handed to `play` as `settings`) make a run off the record, in which every round played must pass. `--only <text>` keeps the scenarios whose name holds it.
+- `--compare <run>` checks every round this run and another both played (from another environment, machine, worker count or build of the mod) for the same outcome, fingerprint and metrics, and names the first round that differs in each scenario.
+- `--workers N`, `--instructions N` (a limit for each worker), `--deadline <s>`, `--no-wait`, `--wait-max <s>` and `--profile <name>` work as they do elsewhere.
+
+Each run writes its evidence into `--evidence <dir>` (default `.lab/sim-<time>`): `sim.json` (every round: outcome, seed, milliseconds, fingerprint, metrics, note, worker), `sim.log` (everything the workers printed), `report.json` and `report.md`. It exits 0 when every check passed, 1 when one failed, 75 when it did not run or the guard stopped it, and 130 when it was interrupted.
 
 ### Game sessions
 
