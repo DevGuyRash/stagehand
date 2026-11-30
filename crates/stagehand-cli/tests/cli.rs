@@ -1,0 +1,389 @@
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+//! `stagehand` as a user or another project's script runs it. Memory levels are rehearsed through
+//! `STAGEHAND_AVAILABLE_FILE`, so these tests never depend on, or press on, the machine's real memory.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+struct Lab {
+    dir: tempfile::TempDir,
+}
+
+/// A configuration that answers quickly: memory read ten times a second, two seconds' grace.
+const QUICK: &str = "[memory]\npoll_ms = 100\ngrace_s = 2\n";
+
+impl Lab {
+    fn new(config: &str, available: f64) -> Lab {
+        let lab = Lab { dir: tempfile::tempdir().unwrap() };
+        std::fs::write(lab.path("machine.toml"), config).unwrap();
+        std::fs::create_dir_all(lab.path("run")).unwrap();
+        lab.set_available(available);
+        lab
+    }
+
+    fn quick(available: f64) -> Lab {
+        Lab::new(&format!("{QUICK}\n"), available)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn set_available(&self, gib: f64) {
+        let tmp = self.path("available.tmp");
+        std::fs::write(&tmp, gib.to_string()).unwrap();
+        std::fs::rename(tmp, self.path("available")).unwrap();
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_stagehand"));
+        c.env("STAGEHAND_MACHINE", self.path("machine.toml"))
+            .env("STAGEHAND_RUN_DIR", self.path("run"))
+            .env("STAGEHAND_AVAILABLE_FILE", self.path("available"))
+            .current_dir(self.dir.path());
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.cmd().args(args).output().unwrap()
+    }
+
+    fn spawn(&self, args: &[&str]) -> Child {
+        self.cmd().args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    }
+
+    /// The pid a run wrote to `name`, once it has.
+    fn pid(&self, name: &str) -> u32 {
+        let path = self.path(name);
+        wait_for(|| std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse().ok()), Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("no pid in {name}"))
+    }
+}
+
+fn wait_for<T>(mut f: impl FnMut() -> Option<T>, within: Duration) -> Option<T> {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(v) = f() {
+            return Some(v);
+        }
+        if Instant::now() > deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Whether `pid` is gone (or only a zombie waiting to be reaped).
+fn gone(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => stat.rsplit(')').next().is_some_and(|rest| rest.trim_start().starts_with('Z')),
+    }
+}
+
+fn all_gone(pids: &[u32]) -> bool {
+    wait_for(|| pids.iter().all(|p| gone(*p)).then_some(()), Duration::from_secs(5)).is_some()
+}
+
+fn finish(child: Child, within: Duration) -> (Output, Duration) {
+    let started = Instant::now();
+    let mut child = child;
+    let status = wait_for(|| child.try_wait().unwrap(), within);
+    if status.is_none() {
+        let _ = child.kill();
+        panic!("stagehand did not finish within {within:?}");
+    }
+    (child.wait_with_output().unwrap(), started.elapsed())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_held_command_runs_on_the_lab_cores_at_low_priority_and_its_status_passes_through() {
+    let lab = Lab::quick(20.0);
+    let out = lab.run(&[
+        "hold",
+        "--",
+        "sh",
+        "-c",
+        "grep Cpus_allowed_list /proc/self/status; cut -d' ' -f19 /proc/self/stat; exit 3",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    // The defaults: CPUs 0 and 1, niceness 19.
+    assert!(stdout.contains("Cpus_allowed_list:\t0-1"), "{stdout}");
+    assert_eq!(stdout.lines().nth(1), Some("19"), "{stdout}");
+    assert!(text(&out.stderr).contains("heavy run under soft: the watchdog"), "{}", text(&out.stderr));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_heavy_run_with_too_little_memory_does_not_run() {
+    let lab = Lab::quick(10.0);
+    let out = lab.run(&["hold", "--no-wait", "--", "touch", "ran"]);
+    assert_eq!(out.status.code(), Some(75));
+    assert!(
+        text(&out.stderr).contains("NOT RUN (memory: 10.0 GiB available, a heavy run starts above 14)"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!lab.path("ran").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_heavy_run_waits_for_memory_and_gives_up_at_its_limit() {
+    let lab = Lab::quick(10.0);
+    let child = lab.spawn(&["hold", "--wait-max", "30", "--", "touch", "ran"]);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!lab.path("ran").exists(), "it must wait while memory is short");
+    lab.set_available(20.0);
+    let (out, _) = finish(child, Duration::from_secs(10));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(lab.path("ran").exists());
+    assert!(text(&out.stderr).contains("waiting: memory: 10.0 GiB available"), "{}", text(&out.stderr));
+
+    lab.set_available(10.0);
+    let out = lab.run(&["hold", "--wait-max", "1", "--", "true"]);
+    assert_eq!(out.status.code(), Some(75));
+    assert!(text(&out.stderr).contains("(after waiting 1 s)"), "{}", text(&out.stderr));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn low_memory_stops_the_whole_tree_gently() {
+    let lab = Lab::quick(20.0);
+    let child = lab.spawn(&["hold", "--", "sh", "-c", "echo $$ > fg; sleep 300 & echo $! > bg; wait"]);
+    let (fg, bg) = (lab.pid("fg"), lab.pid("bg"));
+    lab.set_available(7.0);
+    let (out, took) = finish(child, Duration::from_secs(10));
+    assert_eq!(out.status.code(), Some(75));
+    assert!(text(&out.stderr).contains("STOPPED (memory: 7.0 GiB available, below 8)"), "{}", text(&out.stderr));
+    // Asked to end, the shell and its sleep end well within the two seconds' grace.
+    assert!(took < Duration::from_secs(2), "took {took:?}");
+    assert!(all_gone(&[fg, bg]), "the run's processes outlived it");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_that_ignores_the_request_to_end_is_killed_after_the_grace() {
+    let lab = Lab::quick(20.0);
+    let child = lab.spawn(&["hold", "--", "sh", "-c", "trap '' TERM; echo $$ > fg; while :; do sleep 0.1; done"]);
+    let fg = lab.pid("fg");
+    lab.set_available(7.0);
+    let (out, took) = finish(child, Duration::from_secs(10));
+    assert_eq!(out.status.code(), Some(75));
+    assert!(took >= Duration::from_secs(2), "killed before its two seconds' grace: {took:?}");
+    assert!(all_gone(&[fg]));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn critical_memory_kills_at_once() {
+    let lab = Lab::new("[memory]\npoll_ms = 100\ngrace_s = 30\n", 20.0);
+    let child = lab.spawn(&["hold", "--", "sh", "-c", "trap '' TERM; echo $$ > fg; while :; do sleep 0.1; done"]);
+    let fg = lab.pid("fg");
+    lab.set_available(4.0);
+    let (out, took) = finish(child, Duration::from_secs(10));
+    assert_eq!(out.status.code(), Some(75));
+    assert!(
+        text(&out.stderr).contains("STOPPED (memory: 4.0 GiB available, below 5: killed at once)"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(took < Duration::from_secs(3), "waited for the grace: {took:?}");
+    assert!(all_gone(&[fg]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_over_its_cap_is_stopped() {
+    // A cap of 0.05 GiB (51 MiB) against a run that writes 150 MiB.
+    let lab = Lab::new("enforce = \"soft\"\n[memory]\npoll_ms = 100\ngrace_s = 2\nrun_max_gib = 0.05\n", 20.0);
+    let out = lab
+        .cmd()
+        .args(["hold", "--", "python3", "-c", "b = b'x' * (150 * 1024 * 1024)\nimport time\ntime.sleep(60)"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(75), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("STOPPED (memory cap: the run used") && stderr.contains("above its 0.05 GiB)"), "{stderr}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_cap_is_held_by_the_kernel_where_systemd_can() {
+    let systemd = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=64M", "--", "true"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !systemd {
+        eprintln!("skipped: this user's systemd cannot run a capped scope");
+        return;
+    }
+    let lab = Lab::new("[memory]\npoll_ms = 100\nrun_max_gib = 0.25\n", 20.0);
+    let out = lab.run(&[
+        "hold",
+        "--light",
+        "--",
+        "sh",
+        "-c",
+        r#"cat "/sys/fs/cgroup$(grep '^0::' /proc/self/cgroup | cut -d: -f3)/memory.max""#,
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    // 0.25 GiB and half a GiB of margin: 0.75 GiB, 805306368 bytes.
+    assert_eq!(text(&out.stdout).trim(), "805306368");
+    assert!(text(&out.stderr).contains("hard: systemd scope (MemoryMax 0.75 GiB, no swap)"), "{}", text(&out.stderr));
+}
+
+#[cfg(unix)]
+#[test]
+fn one_heavy_run_at_a_time_while_light_runs_go_on() {
+    let lab = Lab::quick(20.0);
+    let first = lab.spawn(&["hold", "--", "sleep", "3"]);
+    let holder = lab.path("run/heavy-0.holder");
+    assert!(wait_for(|| holder.exists().then_some(()), Duration::from_secs(10)).is_some());
+    let out = lab.run(&["hold", "--no-wait", "--", "true"]);
+    assert_eq!(out.status.code(), Some(75));
+    let expected = format!("NOT RUN (every heavy slot is held: pid {} (sleep 3))", first.id());
+    assert!(text(&out.stderr).contains(&expected), "{}", text(&out.stderr));
+    let status = lab.run(&["status"]);
+    assert!(
+        text(&status.stdout).contains(&format!("heavy slot 0: held by pid {} (sleep 3)", first.id())),
+        "{}",
+        text(&status.stdout)
+    );
+    assert_eq!(lab.run(&["hold", "--light", "--", "true"]).status.code(), Some(0));
+    // A second heavy run that waits starts once the first is done.
+    let out = lab.run(&["hold", "--wait-max", "30", "--", "true"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let (first, _) = finish(first, Duration::from_secs(10));
+    assert_eq!(first.status.code(), Some(0));
+    assert!(!holder.exists(), "the holder's note is removed with its slot");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn another_tools_lock_file_is_honoured() {
+    let lab = Lab::quick(20.0);
+    let theirs = lab.path("heavy.lock");
+    std::fs::write(&theirs, "").unwrap();
+    let missing = lab.path("absent.lock");
+    std::fs::write(
+        lab.path("machine.toml"),
+        format!(
+            "{QUICK}\n[locks]\nextra = [{:?}, {:?}]\n",
+            theirs.display().to_string(),
+            missing.display().to_string()
+        ),
+    )
+    .unwrap();
+    // As ZedWatch's lab takes its own `heavy.lock`: with flock(1).
+    let mut other = Command::new("flock").arg(&theirs).args(["sleep", "2"]).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let out = lab.run(&["hold", "--no-wait", "--", "true"]);
+    assert_eq!(out.status.code(), Some(75));
+    assert!(
+        text(&out.stderr).contains(&format!("{} is held by another tool", theirs.display())),
+        "{}",
+        text(&out.stderr)
+    );
+    other.wait().unwrap();
+    let out = lab.run(&["hold", "--no-wait", "--", "true"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains(&format!("extra lock {} does not exist; not held", missing.display())),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupting_the_lab_stops_its_run() {
+    let lab = Lab::quick(20.0);
+    let child = lab.spawn(&["hold", "--", "sh", "-c", "echo $$ > fg; sleep 300 & echo $! > bg; wait"]);
+    let (fg, bg) = (lab.pid("fg"), lab.pid("bg"));
+    assert!(Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap().success());
+    let (out, _) = finish(child, Duration::from_secs(10));
+    assert_eq!(out.status.code(), Some(130), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("STOPPED (interrupted)"));
+    assert!(all_gone(&[fg, bg]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deadline_stops_a_run_still_going() {
+    let lab = Lab::quick(20.0);
+    let out = lab.run(&["hold", "--light", "--deadline", "1", "--", "sleep", "30"]);
+    assert_eq!(out.status.code(), Some(75));
+    assert!(text(&out.stderr).contains("STOPPED (deadline: still running after 1 s)"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn status_says_why_a_heavy_run_would_wait() {
+    let lab = Lab::quick(10.0);
+    let out = lab.run(&["status"]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = text(&out.stdout);
+    for line in [
+        format!("config: {}", lab.path("machine.toml").display()),
+        "memory: 10.0 GiB available; heavy runs start above 14, everything is stopped below 8 and killed below 5; per-run cap none".into(),
+        "heavy run now: would wait (10.0 GiB is not above 14)".into(),
+        "heavy slot 0: free".into(),
+    ] {
+        assert!(stdout.contains(&line), "missing `{line}` in\n{stdout}");
+    }
+}
+
+#[test]
+fn a_bad_configuration_is_refused_with_its_reason() {
+    let lab = Lab::new("[memory]\nstop_below_gib = 15\n", 20.0);
+    let out = lab.run(&["hold", "--", "true"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("kill_below_gib <= stop_below_gib <= start_above_gib"), "{}", text(&out.stderr));
+}
+
+fn fake_game(root: &Path) -> PathBuf {
+    let dir = root.join("projectzomboid");
+    std::fs::create_dir_all(dir.join("jre64/bin")).unwrap();
+    std::fs::write(dir.join("projectzomboid.jar"), "").unwrap();
+    std::fs::write(dir.join(format!("jre64/bin/{}", if cfg!(windows) { "java.exe" } else { "java" })), "").unwrap();
+    dir.canonicalize().unwrap()
+}
+
+#[test]
+fn the_game_is_found_given_named_or_in_a_steam_library() {
+    let lab = Lab::quick(20.0);
+    let given = lab.path("given");
+    let dir = fake_game(&given);
+    let out = lab.cmd().env_remove("PZ_GAME_DIR").args(["game", "--game"]).arg(&given).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains(&format!("game: {}", dir.display())));
+    assert!(text(&out.stdout).contains(&format!("java: {}", dir.join("jre64/bin/java").display())));
+
+    // A second Steam library, listed in the main one's libraryfolders.vdf.
+    let home = lab.path("home");
+    let steam = home.join(".local/share/Steam/steamapps");
+    std::fs::create_dir_all(&steam).unwrap();
+    let library = lab.path("Steam Library");
+    let dir = fake_game(&library.join("steamapps/common/ProjectZomboid"));
+    std::fs::write(
+        steam.join("libraryfolders.vdf"),
+        format!("\"libraryfolders\" {{ \"1\" {{ \"path\" \"{}\" }} }}", library.display()),
+    )
+    .unwrap();
+    let out = lab.cmd().env_remove("PZ_GAME_DIR").env("HOME", &home).args(["game"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains(&format!("game: {}", dir.display())), "{}", text(&out.stdout));
+
+    let out = lab.cmd().env("PZ_GAME_DIR", lab.path("nowhere")).args(["game"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("no Project Zomboid"), "{}", text(&out.stderr));
+}
