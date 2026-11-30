@@ -369,17 +369,25 @@ fn the_game_is_found_given_named_or_in_a_steam_library() {
     assert!(text(&out.stdout).contains(&format!("java: {}", dir.join("jre64/bin/java").display())));
 
     // A second Steam library, listed in the main one's libraryfolders.vdf.
+    // Steam's own folder is where each platform keeps it: under HOME on Linux and macOS, under Program Files on Windows.
     let home = lab.path("home");
-    let steam = home.join(".local/share/Steam/steamapps");
+    let steam = if cfg!(windows) { home.join("Steam/steamapps") } else { home.join(".local/share/Steam/steamapps") };
     std::fs::create_dir_all(&steam).unwrap();
     let library = lab.path("Steam Library");
     let dir = fake_game(&library.join("steamapps/common/ProjectZomboid"));
+    // (A .vdf escapes its backslashes, as in a Windows path.)
+    let listed = library.display().to_string().replace('\\', "\\\\");
     std::fs::write(
         steam.join("libraryfolders.vdf"),
-        format!("\"libraryfolders\" {{ \"1\" {{ \"path\" \"{}\" }} }}", library.display()),
+        format!("\"libraryfolders\" {{ \"1\" {{ \"path\" \"{listed}\" }} }}"),
     )
     .unwrap();
-    let out = lab.cmd().env_remove("PZ_GAME_DIR").env("HOME", &home).args(["game"]).output().unwrap();
+    let mut find = lab.cmd();
+    find.env_remove("PZ_GAME_DIR").env("HOME", &home);
+    for key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+        find.env(key, &home);
+    }
+    let out = find.args(["game"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(text(&out.stdout).contains(&format!("game: {}", dir.display())), "{}", text(&out.stdout));
 
