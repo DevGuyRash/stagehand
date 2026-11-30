@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Every limit the lab keeps to on this machine. A file may set any part of it; what it leaves out keeps its default.
@@ -12,6 +13,42 @@ pub struct Config {
     pub cpu: Cpu,
     pub locks: Locks,
     pub enforce: Enforce,
+    /// Named sets of limits a run may ask for by name (`stagehand hold --profile <name>`), each over the limits above.
+    /// They live in the user's own file, so only the user can loosen the machine's limits for a kind of run.
+    pub profiles: BTreeMap<String, Profile>,
+}
+
+/// Limits for one kind of run, each over the machine's own; what it leaves out is the machine's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Profile {
+    pub start_above_gib: Option<f64>,
+    pub stop_below_gib: Option<f64>,
+    pub kill_below_gib: Option<f64>,
+    pub run_max_gib: Option<f64>,
+    pub grace_s: Option<u64>,
+    pub cores: Option<String>,
+    pub nice: Option<i32>,
+}
+
+impl Profile {
+    /// What it sets, as `status` shows it.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        let mut add = |name: &str, v: Option<String>| {
+            if let Some(v) = v {
+                parts.push(format!("{name} {v}"));
+            }
+        };
+        add("start above", self.start_above_gib.map(|v| v.to_string()));
+        add("stop below", self.stop_below_gib.map(|v| v.to_string()));
+        add("kill below", self.kill_below_gib.map(|v| v.to_string()));
+        add("cap", self.run_max_gib.map(|v| format!("{v} GiB")));
+        add("grace", self.grace_s.map(|v| format!("{v} s")));
+        add("cores", self.cores.clone());
+        add("nice", self.nice.map(|v| v.to_string()));
+        if parts.is_empty() { "the machine's own limits".into() } else { parts.join(", ") }
+    }
 }
 
 /// The memory guards, in GiB of memory the operating system reports available (Linux's `MemAvailable`).
@@ -138,7 +175,39 @@ impl Config {
         Ok(config)
     }
 
+    /// The limits with the profile `name` laid over them.
+    pub fn with_profile(&self, name: &str) -> Result<Config> {
+        let Some(p) = self.profiles.get(name) else {
+            let known: Vec<&str> = self.profiles.keys().map(String::as_str).collect();
+            bail!(
+                "no profile `{name}` in the machine's configuration (it has {})",
+                if known.is_empty() { "none".to_string() } else { known.join(", ") }
+            );
+        };
+        let mut c = self.clone();
+        let m = &mut c.memory;
+        m.start_above_gib = p.start_above_gib.unwrap_or(m.start_above_gib);
+        m.stop_below_gib = p.stop_below_gib.unwrap_or(m.stop_below_gib);
+        m.kill_below_gib = p.kill_below_gib.unwrap_or(m.kill_below_gib);
+        m.run_max_gib = p.run_max_gib.or(m.run_max_gib);
+        m.grace_s = p.grace_s.unwrap_or(m.grace_s);
+        if let Some(cores) = &p.cores {
+            c.cpu.cores = cores.clone();
+        }
+        c.cpu.nice = p.nice.unwrap_or(c.cpu.nice);
+        Ok(c)
+    }
+
+    /// Check the limits, and every profile laid over them.
     pub fn validate(&self) -> Result<()> {
+        self.validate_limits()?;
+        for name in self.profiles.keys() {
+            self.with_profile(name)?.validate_limits().with_context(|| format!("profile `{name}`"))?;
+        }
+        Ok(())
+    }
+
+    fn validate_limits(&self) -> Result<()> {
         let m = &self.memory;
         for (name, v) in [
             ("start_above_gib", m.start_above_gib),
@@ -227,5 +296,23 @@ mod tests {
         let bad: Config = toml::from_str("[memory]\nstop_below_gib = 15\n").unwrap();
         assert!(bad.validate().is_err(), "stop below 15 is above the start at 14");
         assert!(toml::from_str::<Config>("[memory]\nstart_above = 20\n").is_err(), "unknown keys are refused");
+    }
+
+    #[test]
+    fn a_profile_lays_its_own_limits_over_the_machines() {
+        let c: Config = toml::from_str(
+            "[memory]\ngrace_s = 5\n[profiles.arena]\nstart_above_gib = 6\nstop_below_gib = 3\nkill_below_gib = 3\ncores = \"2-3\"\n",
+        )
+        .unwrap();
+        c.validate().unwrap();
+        let arena = c.with_profile("arena").unwrap();
+        assert_eq!(
+            (arena.memory.start_above_gib, arena.memory.stop_below_gib, arena.memory.kill_below_gib),
+            (6.0, 3.0, 3.0)
+        );
+        assert_eq!((arena.memory.grace_s, arena.cpu.cores.as_str(), arena.cpu.nice), (5, "2-3", 19));
+        assert!(c.with_profile("other").unwrap_err().to_string().contains("it has arena"));
+        let bad: Config = toml::from_str("[profiles.bad]\nstop_below_gib = 20\n").unwrap();
+        assert!(format!("{:#}", bad.validate().unwrap_err()).contains("profile `bad`"));
     }
 }

@@ -24,6 +24,10 @@ enum Cmd {
     /// configured), enough memory to start, the configured CPUs and priority, and the memory guards while it runs.
     /// Exits with the command's own status, or 75 when it did not run or the guard stopped it.
     Hold {
+        /// Hold the run to this named profile of the machine's configuration (`[profiles.<name>]`) instead of the
+        /// machine's own limits.
+        #[arg(long)]
+        profile: Option<String>,
         /// A light run: no heavy slot and no start gate, only the CPUs, the priority and the guards (a build, say).
         #[arg(long)]
         light: bool,
@@ -41,7 +45,11 @@ enum Cmd {
         command: Vec<String>,
     },
     /// Show the machine's limits, its memory now, how firmly limits can be held, and who holds the lock.
-    Status,
+    Status {
+        /// Show the limits as this profile sets them.
+        #[arg(long)]
+        profile: Option<String>,
+    },
     /// Find the installed game and show what the lab would launch.
     Game {
         /// The folder holding projectzomboid.jar (default: $PZ_GAME_DIR, then the Steam libraries).
@@ -64,8 +72,10 @@ fn main() {
 
 fn run(cli: Cli) -> Result<i32> {
     match cli.command {
-        Cmd::Hold { light, no_wait, wait_max, deadline, command } => hold(light, no_wait, wait_max, deadline, &command),
-        Cmd::Status => status(),
+        Cmd::Hold { profile, light, no_wait, wait_max, deadline, command } => {
+            hold(profile.as_deref(), light, no_wait, wait_max, deadline, &command)
+        }
+        Cmd::Status { profile } => status(profile.as_deref()),
         Cmd::Game { game } => {
             let game = stagehand::game::find(game.as_deref())?;
             println!("game: {}", game.dir.display());
@@ -76,8 +86,19 @@ fn run(cli: Cli) -> Result<i32> {
     }
 }
 
-fn hold(light: bool, no_wait: bool, wait_max: Option<u64>, deadline: Option<u64>, command: &[String]) -> Result<i32> {
+fn hold(
+    profile: Option<&str>,
+    light: bool,
+    no_wait: bool,
+    wait_max: Option<u64>,
+    deadline: Option<u64>,
+    command: &[String],
+) -> Result<i32> {
     let (config, _) = Config::load()?;
+    let config = match profile {
+        Some(name) => config.with_profile(name)?,
+        None => config,
+    };
     let limits = Limits::from_config(&config)?;
     guard::catch_interrupts();
     let line = command.join(" ");
@@ -125,12 +146,19 @@ fn hold(light: bool, no_wait: bool, wait_max: Option<u64>, deadline: Option<u64>
     })
 }
 
-fn status() -> Result<i32> {
-    let (config, source) = Config::load()?;
+fn status(profile: Option<&str>) -> Result<i32> {
+    let (machine, source) = Config::load()?;
+    let config = match profile {
+        Some(name) => machine.with_profile(name)?,
+        None => machine.clone(),
+    };
     match (&source, machine::config::config_path()) {
         (Some(path), _) => println!("config: {}", path.display()),
         (None, Some(path)) => println!("config: defaults (no file at {})", path.display()),
         (None, None) => println!("config: defaults"),
+    }
+    if let Some(name) = profile {
+        println!("limits: profile {name}");
     }
     let m = &config.memory;
     let available = memory::Probe::new().available_gib();
@@ -170,6 +198,9 @@ fn status() -> Result<i32> {
     }
     for (path, what) in &state.extra {
         println!("extra lock {}: {what}", path.display());
+    }
+    for (name, p) in &machine.profiles {
+        println!("profile {name}: {}", p.summary());
     }
     Ok(0)
 }

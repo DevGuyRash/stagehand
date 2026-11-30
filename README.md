@@ -16,8 +16,8 @@ That puts `stagehand` in `~/.cargo/bin`.
 
 ## Commands
 
-- `stagehand hold -- <command> [args...]` runs a command under the machine's limits. A heavy run (a game session or a JVM tool) first takes a heavy slot of the machine-wide lock, and any other lock files configured, and starts only once enough memory is available. `--light` skips the slot and the start gate, which suits a build. Every run is kept to the configured CPUs at the configured priority and watched by the memory guards. `--no-wait`, `--wait-max <s>` and `--deadline <s>` bound the wait and the run.
-- `stagehand status` shows the limits, the memory available now, whether a heavy run could start, how firmly limits can be held on this machine, and who holds the lock.
+- `stagehand hold -- <command> [args...]` runs a command under the machine's limits. A heavy run (a game session or a JVM tool) first takes a heavy slot of the machine-wide lock, and any other lock files configured, and starts only once enough memory is available. `--light` skips the slot and the start gate, which suits a build. Every run is kept to the configured CPUs at the configured priority and watched by the memory guards. `--profile <name>` holds the run to a named profile of the machine's configuration instead of its own limits. `--no-wait`, `--wait-max <s>` and `--deadline <s>` bound the wait and the run.
+- `stagehand status [--profile <name>]` shows the limits (as a profile sets them, if one is named), the profiles there are, the memory available now, whether a heavy run could start, how firmly limits can be held on this machine, and who holds the lock.
 - `stagehand game [--game <dir>]` finds the installed game: in `--game`, else in `$PZ_GAME_DIR`, else in the Steam libraries that `libraryfolders.vdf` lists.
 
 `hold` exits with the command's own status. It exits with 75 when the run did not start (`NOT RUN`, with the reason) or the guard stopped it (`STOPPED`, with the reason), and with 130 when it was interrupted. A 75 is the machine's doing, not the run's, so a script may try again later.
@@ -45,6 +45,14 @@ nice = 19                   # Unix niceness
 [locks]
 heavy_slots = 1             # heavy runs at once, across every project on the machine
 extra = []                  # other tools' lock files (taken with flock or LockFileEx) to honour too
+
+# Named profiles: limits for one kind of run, each over the machine's own, chosen with `hold --profile <name>`.
+# They live in this file only, so only the user can loosen the machine's limits, and only for the runs they name.
+# [profiles.arena]
+# start_above_gib = 6
+# stop_below_gib = 3
+# kill_below_gib = 3
+# run_max_gib = 2           # also grace_s, cores and nice
 ```
 
 How firmly each platform holds the limits:

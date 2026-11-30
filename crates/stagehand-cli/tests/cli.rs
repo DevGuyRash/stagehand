@@ -387,3 +387,44 @@ fn the_game_is_found_given_named_or_in_a_steam_library() {
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).contains("no Project Zomboid"), "{}", text(&out.stderr));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_profile_in_the_users_file_carries_its_own_lines() {
+    // The machine's lines, and looser ones for one kind of run, as the user set them for an arena.
+    let lab = Lab::new(
+        &format!("{QUICK}[profiles.arena]\nstart_above_gib = 6\nstop_below_gib = 3\nkill_below_gib = 3\n"),
+        5.0,
+    );
+    let out = lab.run(&["hold", "--no-wait", "--", "true"]);
+    assert_eq!(out.status.code(), Some(75), "5 GiB is under the machine's 14");
+    let out = lab.run(&["status", "--profile", "arena"]);
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("limits: profile arena"), "{stdout}");
+    assert!(stdout.contains("heavy runs start above 6, everything is stopped below 3 and killed below 3"), "{stdout}");
+    assert!(stdout.contains("profile arena: start above 6, stop below 3, kill below 3"), "{stdout}");
+    assert!(stdout.contains("would wait (5.0 GiB is not above 6)"), "{stdout}");
+
+    // Above the profile's 6, the run starts; under its 3, it is killed at once (its stop and kill lines are one).
+    lab.set_available(7.0);
+    let child =
+        lab.spawn(&["hold", "--profile", "arena", "--", "sh", "-c", "echo $$ > fg; while :; do sleep 0.1; done"]);
+    let fg = lab.pid("fg");
+    lab.set_available(2.5);
+    let (out, _) = finish(child, Duration::from_secs(10));
+    assert_eq!(out.status.code(), Some(75));
+    assert!(
+        text(&out.stderr).contains("STOPPED (memory: 2.5 GiB available, below 3: killed at once)"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(all_gone(&[fg]) || cfg!(not(target_os = "linux")));
+
+    let out = lab.run(&["hold", "--profile", "nightly", "--", "true"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("no profile `nightly` in the machine's configuration (it has arena)"),
+        "{}",
+        text(&out.stderr)
+    );
+}
