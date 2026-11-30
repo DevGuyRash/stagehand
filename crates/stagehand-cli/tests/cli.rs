@@ -560,3 +560,44 @@ fn a_package_holds_only_what_is_allowed_and_is_the_same_every_time() {
         text(&out.stderr)
     );
 }
+
+#[test]
+fn lint_reads_lua_5_1_only_and_knows_the_projects_own_globals() {
+    let lab = Lab::quick(20.0);
+    let root = lab.path("proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    // `goto` is not Lua 5.1: a syntax error, as in the game.
+    std::fs::write(root.join("src/a.lua"), "for i = 1, 3 do\n  goto skip\nend\n").unwrap();
+    // A global no library defines, and a local never used.
+    std::fs::write(root.join("src/b.lua"), "local unused = 1\nreturn getPlayer()\n").unwrap();
+    let out = lab.cmd().args(["lint", "--root"]).arg(&root).arg(root.join("src")).output().unwrap();
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("a.lua:2:") && stdout.contains("error [syntax]"), "{stdout}");
+    assert!(stdout.contains("b.lua:2:8: error [undefined_variable]"), "{stdout}");
+    assert!(stdout.contains("b.lua:1:7: warning [unused_variable]"), "{stdout}");
+
+    // The project's own library (selene's format, beside selene.toml) defines the game's global.
+    std::fs::write(root.join("selene.toml"), "std = \"lua51+pz\"\n").unwrap();
+    std::fs::write(root.join("pz.yml"), "base: lua51\nname: pz\nglobals:\n  getPlayer:\n    args: []\n").unwrap();
+    let out = lab.cmd().args(["lint", "--root"]).arg(&root).arg(root.join("src/b.lua")).output().unwrap();
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{}", text(&out.stderr));
+    assert!(stdout.contains("lint: 1 file(s), 0 error(s), 1 warning(s)"), "{stdout}");
+}
+
+#[test]
+fn fmt_checks_then_formats() {
+    let lab = Lab::quick(20.0);
+    let root = lab.path("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("x.lua");
+    std::fs::write(&file, "local x=1\n").unwrap();
+    let out = lab.cmd().args(["fmt", "--check", "--root"]).arg(&root).arg(&file).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stdout).contains("not formatted: "), "{}", text(&out.stdout));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "local x=1\n", "--check changes nothing");
+    let out = lab.cmd().args(["fmt", "--root"]).arg(&root).arg(&file).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "local x = 1\n");
+}

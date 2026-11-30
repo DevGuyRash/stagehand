@@ -2,12 +2,14 @@
 //!
 //! - [`machine`]: the user's limits on this machine, held for every project's lab together (memory guards, the
 //!   machine-wide lock, CPUs and priority).
+//! - [`check`]: lint (selene) and format (StyLua) for a mod's Lua, linked in, reading Lua 5.1 only.
 //! - [`game`]: finding the installed game and launching its own JVM.
 //! - [`package`]: a mod's Workshop package, built the same way every time, with a manifest of hashes.
 //! - [`scenario`]: scenarios written as TOML steps, and the lab's own selftest.
 //! - [`session`]: a disposable loopback multiplayer session with the lab's fixture, and its event log.
 //! - [`verify`]: running a check, judging it by its markers, and the report it ends in.
 
+pub mod check;
 pub mod game;
 pub mod machine;
 pub mod package;

@@ -57,6 +57,23 @@ enum Cmd {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
+    /// Lint a mod's Lua with selene (linked in) under the project's selene.toml, reading Lua 5.1 only. Exits 1 on any
+    /// error.
+    Lint {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Files or folders (default: the mod folder stagehand.toml names).
+        paths: Vec<PathBuf>,
+    },
+    /// Format a mod's Lua with StyLua (linked in) under the project's stylua.toml. With --check, change nothing and
+    /// exit 1 if any file is not formatted.
+    Fmt {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        check: bool,
+        paths: Vec<PathBuf>,
+    },
     /// Find the installed game and show what the lab would launch.
     Game {
         /// The folder holding projectzomboid.jar (default: $PZ_GAME_DIR, then the Steam libraries).
@@ -233,6 +250,30 @@ fn run(cli: Cli) -> Result<i32> {
             let m = stagehand::package::build(&root)?;
             println!("package: {} ({} files) sha256 {}", m.zip, m.files.len(), m.zip_sha256);
             Ok(0)
+        }
+        Cmd::Lint { root, paths } => {
+            let files = stagehand::check::lua_files(&root, &paths)?;
+            let findings = stagehand::check::lint(&root, &files)?;
+            for f in &findings {
+                println!("{f}");
+            }
+            let errors = findings.iter().filter(|f| f.error).count();
+            println!("lint: {} file(s), {errors} error(s), {} warning(s)", files.len(), findings.len() - errors);
+            Ok(if errors > 0 { 1 } else { 0 })
+        }
+        Cmd::Fmt { root, check, paths } => {
+            let files = stagehand::check::lua_files(&root, &paths)?;
+            let changed = stagehand::check::format(&root, &files, check)?;
+            for f in &changed {
+                println!("{}{}", if check { "not formatted: " } else { "formatted: " }, f.display());
+            }
+            println!(
+                "fmt: {} file(s), {} {}",
+                files.len(),
+                changed.len(),
+                if check { "not formatted" } else { "rewritten" }
+            );
+            Ok(if check && !changed.is_empty() { 1 } else { 0 })
         }
         Cmd::Game { game } => {
             let game = stagehand::game::find(game.as_deref())?;
