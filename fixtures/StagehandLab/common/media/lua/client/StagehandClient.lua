@@ -209,13 +209,9 @@ S.register("act", function(args)
     return "acting " .. args[1]
 end, "start one of the game's own long actions")
 
--- enter [seat]: into the nearest vehicle within eight tiles by that seat's door (0 the driver's, 1 the front
--- passenger's: the default), the game's own way (ISEnterVehicle, from the seat's outside place).
-S.register("enter", function(args)
-    local p = player()
-    local seat = tonumber(args[1] or 1)
-    -- The squares about the survivor, each asked for the vehicle on it (IsoCell's own list is a Java Set, which Lua
-    -- cannot index), as the game's own debug menu finds one.
+-- The nearest vehicle within eight tiles of `p`: the squares about it, each asked for the vehicle on it (IsoCell's own
+-- list is a Java Set, which Lua cannot index), as the game's own debug menu finds one.
+local function nearestVehicle(p)
     local best, bestD
     local px, py, pz = math.floor(p:getX()), math.floor(p:getY()), math.floor(p:getZ())
     for dy = -8, 8 do
@@ -228,15 +224,45 @@ S.register("enter", function(args)
             end
         end
     end
-    if not best then error("no vehicle within 8 tiles") end
-    local outside = best:getPassengerPosition(seat, "outside")
+    return best
+end
+
+local function climbIn(p, car, seat)
+    local outside = car:getPassengerPosition(seat, "outside")
     if not outside then error("no seat " .. seat) end
-    local at = best:getWorldPos(outside:getOffset(), Vector3f.new())
+    local at = car:getWorldPos(outside:getOffset(), Vector3f.new())
     p:setX(at:x()); p:setY(at:y()); p:setLastX(at:x()); p:setLastY(at:y())
     ISTimedActionQueue.clear(p)
-    ISTimedActionQueue.add(ISEnterVehicle:new(p, best, seat))
+    ISTimedActionQueue.add(ISEnterVehicle:new(p, car, seat))
     return "entering seat " .. seat
+end
+
+-- enter [seat]: into the nearest vehicle within eight tiles by that seat's door (0 the driver's, 1 the front
+-- passenger's: the default), the game's own way (ISEnterVehicle, from the seat's outside place). A vehicle the server
+-- has only just made reaches the client a moment later: it is looked for each tick for up to fifteen seconds.
+local boarding = {}
+S.register("enter", function(args)
+    local seat = tonumber(args[1] or 1)
+    local car = nearestVehicle(player())
+    if car then return climbIn(player(), car, seat) end
+    boarding[#boarding + 1] = { seq = S.current, seat = seat, until_ = getTimestampMs() + 15000 }
+    return S.LATER
 end, "get into the nearest vehicle")
+
+Events.OnTick.Add(function()
+    for i = #boarding, 1, -1 do
+        local b = boarding[i]
+        local car = nearestVehicle(player())
+        if car then
+            table.remove(boarding, i)
+            local ok, result = pcall(climbIn, player(), car, b.seat)
+            S.answer(b.seq, ok, "enter", result)
+        elseif getTimestampMs() > b.until_ then
+            table.remove(boarding, i)
+            S.answer(b.seq, false, "enter", "no vehicle within 8 tiles in 15 s")
+        end
+    end
+end)
 
 -- terrain [radius]: what lies about the survivor (for finding places to stage).
 S.register("terrain", function(args)
