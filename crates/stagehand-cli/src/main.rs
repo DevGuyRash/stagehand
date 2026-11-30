@@ -56,6 +56,106 @@ enum Cmd {
         #[arg(long)]
         game: Option<PathBuf>,
     },
+    /// Start a disposable loopback session (the game's own server and headless clients, with the lab's fixture and
+    /// the mods named) and keep it until `stagehand stop`, Ctrl-C or the machine's guard ends it.
+    Session {
+        #[command(flatten)]
+        session: SessionArgs,
+    },
+    /// Send one command to a running session: `server <verb> ...`, `client<N> <verb> ...`, `console <admin command>`,
+    /// or `lab speed <N>` / `lab status`. Prints its answer; exits 1 if the answer is a failure.
+    Send {
+        #[arg(long)]
+        evidence: PathBuf,
+        target: String,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        line: Vec<String>,
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+    },
+    /// Stop a running session: through its owner, or (where the owner is gone) the processes it recorded.
+    Stop {
+        #[arg(long)]
+        evidence: PathBuf,
+    },
+    /// Read a session's event log: every command and answer, the fixtures' events, the guard's decisions.
+    Log {
+        #[arg(long)]
+        evidence: PathBuf,
+        /// Only these kinds (ack, send, beat, error, guard-stop, ...).
+        #[arg(long)]
+        kind: Vec<String>,
+        /// Only from this source (lab, server, client0, ...).
+        #[arg(long)]
+        source: Option<String>,
+        /// Keep following the log as the session writes it.
+        #[arg(long)]
+        follow: bool,
+        /// Print the events as JSON lines.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Play scenario files (TOML steps) in one fresh session and write report.json and report.md beside its log.
+    Scenario {
+        #[command(flatten)]
+        session: SessionArgs,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Play the lab's own scenario: every built-in verb on both sides, the clock at 1000x, and the render levels.
+    Selftest {
+        #[command(flatten)]
+        session: SessionArgs,
+    },
+}
+
+#[derive(clap::Args)]
+struct SessionArgs {
+    /// The session's evidence folder (it must not exist yet; keep it under .lab/).
+    #[arg(long)]
+    evidence: PathBuf,
+    /// The folder holding projectzomboid.jar (default: $PZ_GAME_DIR, then the Steam libraries).
+    #[arg(long)]
+    game: Option<PathBuf>,
+    /// A mod under test (a folder with 42/mod.info); repeat for more.
+    #[arg(long = "mod")]
+    mods: Vec<PathBuf>,
+    /// How many headless clients (the first is the server's admin).
+    #[arg(long, default_value_t = 1)]
+    clients: u32,
+    /// Hold the session to this profile of the machine's configuration.
+    #[arg(long)]
+    profile: Option<String>,
+    /// Fail at once (75, NOT RUN) instead of waiting for a heavy slot and memory.
+    #[arg(long, conflicts_with = "wait_max")]
+    no_wait: bool,
+    /// Wait at most this many seconds for a heavy slot and memory.
+    #[arg(long)]
+    wait_max: Option<u64>,
+    /// The clients' window, WIDTHxHEIGHT (it may be smaller than the game's options allow).
+    #[arg(long, default_value = "800x600")]
+    window: String,
+    /// Draw the clients with Mesa's software renderer on the lab's own cores.
+    #[arg(long)]
+    software_gl: bool,
+    /// Start the clients with the game's -debug flag.
+    #[arg(long)]
+    debug: bool,
+    /// The world's generation seed.
+    #[arg(long, default_value = "stagehand")]
+    seed: String,
+    /// A server setting laid over the lab's, KEY=VALUE; repeat for more.
+    #[arg(long = "server-ini")]
+    server_ini: Vec<String>,
+    /// The world's sandbox settings, as a SandboxVars file (default: a quiet world with no zombies of its own).
+    #[arg(long)]
+    sandbox: Option<PathBuf>,
+    /// The server's JVM heap, in MiB.
+    #[arg(long, default_value_t = 3072)]
+    server_heap: u32,
+    /// Each client's JVM heap, in MiB.
+    #[arg(long, default_value_t = 4096)]
+    client_heap: u32,
 }
 
 fn main() {
@@ -76,6 +176,56 @@ fn run(cli: Cli) -> Result<i32> {
             hold(profile.as_deref(), light, no_wait, wait_max, deadline, &command)
         }
         Cmd::Status { profile } => status(profile.as_deref()),
+        Cmd::Session { session } => {
+            let mut s = match start_session(&session)? {
+                Ok(s) => s,
+                Err(code) => return Ok(code),
+            };
+            eprintln!(
+                "stagehand: session ready in {}; `stagehand send --evidence {} ...`",
+                s.dir.display(),
+                s.dir.display()
+            );
+            let why = s.serve()?;
+            eprintln!("stagehand: session ending ({why})");
+            Ok(0)
+        }
+        Cmd::Send { evidence, target, line, timeout } => {
+            let (ok, result) =
+                stagehand::session::request(&evidence, &target, &line.join(" "), Duration::from_secs(timeout))?;
+            println!("{} {result}", if ok { "ok" } else { "fail" });
+            Ok(if ok { 0 } else { 1 })
+        }
+        Cmd::Stop { evidence } => {
+            match stagehand::session::request(&evidence, "lab", "stop", Duration::from_secs(15)) {
+                Ok(_) => {
+                    // The owner stops its processes as it ends; wait for it to be gone.
+                    let owner = std::fs::read_to_string(evidence.join("session.json")).ok().and_then(|t| {
+                        serde_json::from_str::<serde_json::Value>(&t).ok().and_then(|v| v["owner_pid"].as_u64())
+                    });
+                    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+                    while let Some(pid) = owner
+                        && std::path::Path::new(&format!("/proc/{pid}")).exists()
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    println!("stopped");
+                    Ok(0)
+                }
+                Err(_) => {
+                    let pids = stagehand::session::stop_recorded(&evidence)?;
+                    println!("stopped {} recorded processes", pids.len());
+                    Ok(0)
+                }
+            }
+        }
+        Cmd::Log { evidence, kind, source, follow, json } => log(&evidence, &kind, source.as_deref(), follow, json),
+        Cmd::Scenario { session, files } => {
+            let scenarios = files.iter().map(|f| stagehand::scenario::Scenario::read(f)).collect::<Result<Vec<_>>>()?;
+            play(&session, &scenarios)
+        }
+        Cmd::Selftest { session } => play(&session, &[stagehand::scenario::selftest()]),
         Cmd::Game { game } => {
             let game = stagehand::game::find(game.as_deref())?;
             println!("game: {}", game.dir.display());
@@ -203,4 +353,143 @@ fn status(profile: Option<&str>) -> Result<i32> {
         println!("profile {name}: {}", p.summary());
     }
     Ok(0)
+}
+
+fn session_spec(a: &SessionArgs) -> Result<stagehand::session::Spec> {
+    let (w, h) = a.window.split_once('x').ok_or_else(|| anyhow::anyhow!("--window is WIDTHxHEIGHT"))?;
+    let mut server_ini = Vec::new();
+    for kv in &a.server_ini {
+        let (k, v) = kv.split_once('=').ok_or_else(|| anyhow::anyhow!("--server-ini is KEY=VALUE"))?;
+        server_ini.push((k.to_string(), v.to_string()));
+    }
+    let mut spec = stagehand::session::Spec {
+        mods: a.mods.clone(),
+        clients: a.clients,
+        server_ini,
+        seed: a.seed.clone(),
+        window: (w.parse()?, h.parse()?),
+        software_gl: a.software_gl,
+        debug: a.debug,
+        server_heap_mb: a.server_heap,
+        client_heap_mb: a.client_heap,
+        ..Default::default()
+    };
+    if let Some(path) = &a.sandbox {
+        spec.sandbox = std::fs::read_to_string(path)?;
+    }
+    Ok(spec)
+}
+
+/// Start the session the arguments describe, or the exit code of why it did not start (75: NOT RUN).
+fn start_session(a: &SessionArgs) -> Result<std::result::Result<stagehand::session::Session, i32>> {
+    let (config, _) = Config::load()?;
+    let config = match &a.profile {
+        Some(name) => config.with_profile(name)?,
+        None => config,
+    };
+    guard::catch_interrupts();
+    let game = stagehand::game::find(a.game.as_deref())?;
+    let spec = session_spec(a)?;
+    let wait = if a.no_wait {
+        Wait::No
+    } else if let Some(s) = a.wait_max {
+        Wait::Up(Duration::from_secs(s))
+    } else {
+        Wait::from_config(&config)
+    };
+    match stagehand::session::Session::start(&game, &a.evidence, &spec, &config, wait, |note| {
+        eprintln!("stagehand: {note}")
+    })? {
+        Ok(session) => Ok(Ok(session)),
+        Err(not_run) => {
+            eprintln!("stagehand: NOT RUN ({not_run})");
+            Ok(Err(TEMPFAIL))
+        }
+    }
+}
+
+/// Play scenarios in one fresh session and write the report beside its log: 0 all passed, 1 one failed, 75 the
+/// machine had no room or its guard stopped the run.
+fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<i32> {
+    use stagehand::verify::{Report, Status};
+    let mut report = Report::new();
+    let started = std::time::Instant::now();
+    let session = start_session(a);
+    let mut session = match session {
+        Ok(Ok(s)) => s,
+        Ok(Err(code)) => return Ok(code),
+        Err(e) => {
+            std::fs::create_dir_all(&a.evidence)?;
+            report.checks.push(stagehand::verify::Check {
+                name: "session".into(),
+                status: Status::Failed,
+                detail: format!("{e:#}"),
+                seconds: started.elapsed().as_secs_f64(),
+                log: None,
+            });
+            report.write(&a.evidence)?;
+            eprintln!("stagehand: the session did not start: {e:#}");
+            return Ok(1);
+        }
+    };
+    report.checks.push(stagehand::verify::Check {
+        name: "session".into(),
+        status: Status::Passed,
+        detail: format!("{} client(s) in the game", a.clients),
+        seconds: started.elapsed().as_secs_f64(),
+        log: Some(session.dir.join("events.jsonl")),
+    });
+    for scenario in scenarios {
+        for check in stagehand::scenario::run(&mut session, scenario) {
+            eprintln!("{:<8} {} {}", check.status.word(), check.name, check.detail);
+            report.checks.push(check);
+            report.write(&session.dir)?;
+        }
+    }
+    let dir = session.dir.clone();
+    drop(session);
+    report.write(&dir)?;
+    eprintln!("stagehand: report in {}", dir.join("report.md").display());
+    Ok(if report.passed() {
+        0
+    } else if report.count(Status::Failed) > 0 {
+        1
+    } else {
+        TEMPFAIL
+    })
+}
+
+fn log(evidence: &std::path::Path, kinds: &[String], source: Option<&str>, follow: bool, json: bool) -> Result<i32> {
+    let path = evidence.join("events.jsonl");
+    let mut offset = 0usize;
+    loop {
+        let text = std::fs::read(&path).map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
+        let fresh = String::from_utf8_lossy(&text[offset.min(text.len())..]).into_owned();
+        let complete = fresh.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        for line in fresh[..complete].lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            let kind = v["kind"].as_str().unwrap_or("");
+            if !kinds.is_empty() && !kinds.iter().any(|k| k == kind) {
+                continue;
+            }
+            if source.is_some_and(|s| v["source"].as_str() != Some(s)) {
+                continue;
+            }
+            if json {
+                println!("{line}");
+            } else {
+                let mut rest = v.clone();
+                for key in ["t_ms", "since_ms", "source", "kind"] {
+                    rest.as_object_mut().map(|o| o.remove(key));
+                }
+                let since = v["since_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
+                println!("{since:>9.3}s {:<8} {:<16} {rest}", v["source"].as_str().unwrap_or(""), kind);
+            }
+        }
+        offset += complete;
+        if !follow {
+            return Ok(0);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }

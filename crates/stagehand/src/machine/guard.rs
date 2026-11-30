@@ -163,6 +163,19 @@ pub fn prepare(command: &Command, limits: &Limits) -> (Command, Enforcement) {
     (out, enforcement)
 }
 
+/// Keep `command` to the configured CPUs at the configured priority, in a process group of its own, ended (on Linux)
+/// if the lab dies first: what `prepare` does, for a command whose streams or hooks the caller sets itself.
+pub fn confine(command: &mut Command, limits: &Limits) {
+    os::confine(command, limits);
+}
+
+/// Ask the process group that `pid` leads to end, or kill it (`kill`): the way the guard stops a run.
+pub fn signal_group(pid: u32, kill: bool) {
+    let mut probe = Probe::new();
+    let tree: Vec<u32> = probe.tree(pid).into_keys().collect();
+    os::signal_tree(pid, &tree, kill, &mut probe);
+}
+
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 /// Have Ctrl-C and terminate signals stop the guarded runs gently instead of killing the lab outright (its runs are

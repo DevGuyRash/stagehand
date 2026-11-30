@@ -1,0 +1,277 @@
+//! Scenarios written as data (TOML), for mods with no Rust of their own: steps sent to a running session, each judged,
+//! and the run ending in the same report every check does.
+//!
+//! ```toml
+//! name = "fed for a day"
+//! [[step]]
+//! send = "server stat HUNGER 0.6"     # `<target> <line>`: server, client<N>
+//! expect = "HUNGER=0.6"               # the answer must hold this (and be ok, unless `fails = true`)
+//! [[step]]
+//! speed = 100                         # the world's clock a hundred times as fast
+//! [[step]]
+//! event = { kind = "beat", source = "client0", field = "multiplier", at_least = 50 }
+//! timeout_s = 30
+//! ```
+
+use crate::session::{Session, Side};
+use crate::verify::{Check, Status};
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use serde_json::Value;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scenario {
+    pub name: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, rename = "step")]
+    pub steps: Vec<Step>,
+}
+
+/// One step: exactly one of `send`, `console`, `speed`, `wait_s` or `event`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    pub name: Option<String>,
+    pub send: Option<String>,
+    pub expect: Option<String>,
+    #[serde(default)]
+    pub fails: bool,
+    pub console: Option<String>,
+    pub speed: Option<u64>,
+    pub wait_s: Option<f64>,
+    pub event: Option<EventWait>,
+    pub timeout_s: Option<f64>,
+}
+
+/// An event to wait for in the session's log, from the time the step starts.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventWait {
+    pub kind: String,
+    pub source: Option<String>,
+    pub field: Option<String>,
+    pub at_least: Option<f64>,
+    pub contains: Option<String>,
+}
+
+impl Scenario {
+    pub fn read(path: &Path) -> Result<Scenario> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let scenario: Scenario = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        scenario.check().with_context(|| format!("check {}", path.display()))?;
+        Ok(scenario)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        for (i, s) in self.steps.iter().enumerate() {
+            let kinds =
+                [s.send.is_some(), s.console.is_some(), s.speed.is_some(), s.wait_s.is_some(), s.event.is_some()];
+            if kinds.iter().filter(|k| **k).count() != 1 {
+                bail!("step {} must be exactly one of send, console, speed, wait_s or event", i + 1);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Step {
+    pub fn label(&self, index: usize) -> String {
+        if let Some(name) = &self.name {
+            return name.clone();
+        }
+        let what = if let Some(s) = &self.send {
+            s.clone()
+        } else if let Some(c) = &self.console {
+            format!("console {c}")
+        } else if let Some(n) = self.speed {
+            format!("speed {n}")
+        } else if let Some(w) = self.wait_s {
+            format!("wait {w} s")
+        } else if let Some(e) = &self.event {
+            format!("event {}", e.kind)
+        } else {
+            String::new()
+        };
+        format!("{}. {what}", index + 1)
+    }
+}
+
+fn matches(event: &Value, wait: &EventWait) -> bool {
+    if event["kind"].as_str() != Some(wait.kind.as_str()) {
+        return false;
+    }
+    if let Some(source) = &wait.source
+        && event["source"].as_str() != Some(source.as_str())
+    {
+        return false;
+    }
+    let Some(field) = &wait.field else { return true };
+    let value = &event[field.as_str()];
+    if let Some(min) = wait.at_least
+        && !value.as_f64().is_some_and(|v| v >= min)
+    {
+        return false;
+    }
+    if let Some(text) = &wait.contains {
+        let shown = value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string());
+        if !shown.contains(text.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Wait until an event of the session's log written after byte `from` matches `wait`.
+fn await_event(log: &Path, from: u64, wait: &EventWait, timeout: Duration) -> Result<Value> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = std::fs::read(log).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text[(from as usize).min(text.len())..]).into_owned();
+        for line in text.lines() {
+            if let Ok(event) = serde_json::from_str::<Value>(line)
+                && matches(&event, wait)
+            {
+                return Ok(event);
+            }
+        }
+        if Instant::now() > deadline {
+            bail!("no `{}` event within {} s", wait.kind, timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
+    let timeout = Duration::from_secs_f64(s.timeout_s.unwrap_or(60.0));
+    if let Some(send) = &s.send {
+        let (target, line) = send.split_once(' ').context("send is `<target> <line>`")?;
+        let side = Side::parse(target).with_context(|| format!("no target `{target}` (server, client<N>)"))?;
+        let ack = session.send(side, line, timeout)?;
+        let shown =
+            format!("{} {} ({} ms)", if ack.ok { "ok" } else { "fail" }, ack.result, ack.round_trip.as_millis());
+        if ack.ok == s.fails {
+            return Ok((false, format!("expected {}: {shown}", if s.fails { "a failure" } else { "ok" })));
+        }
+        if let Some(expect) = &s.expect
+            && !ack.result.contains(expect.as_str())
+        {
+            return Ok((false, format!("no `{expect}` in: {shown}")));
+        }
+        return Ok((true, shown));
+    }
+    if let Some(line) = &s.console {
+        session.console(line)?;
+        return Ok((true, "sent".into()));
+    }
+    if let Some(n) = s.speed {
+        let ack = session.speed(n)?;
+        return Ok((ack.ok, ack.result));
+    }
+    if let Some(w) = s.wait_s {
+        std::thread::sleep(Duration::from_secs_f64(w));
+        return Ok((true, String::new()));
+    }
+    if let Some(wait) = &s.event {
+        let log = session.dir.join("events.jsonl");
+        let from = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+        let event = await_event(&log, from, wait, timeout)?;
+        return Ok((true, event.to_string()));
+    }
+    bail!("an empty step")
+}
+
+/// Play `scenario` in `session`: one check per step, every step after a failed one NOT RUN, and a check for the whole
+/// scenario first. A step the session could not carry out (it was stopped, a process ended) is STOPPED.
+pub fn run(session: &mut Session, scenario: &Scenario) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let started = Instant::now();
+    let mut failed = false;
+    let mut stopped = false;
+    for (i, s) in scenario.steps.iter().enumerate() {
+        let name = format!("{} / {}", scenario.name, s.label(i));
+        if failed || stopped {
+            checks.push(Check {
+                name,
+                status: Status::NotRun,
+                detail: "an earlier step did not pass".into(),
+                seconds: 0.0,
+                log: None,
+            });
+            continue;
+        }
+        let at = Instant::now();
+        let (status, detail) = match step(session, s) {
+            Ok((true, detail)) => (Status::Passed, detail),
+            Ok((false, detail)) => {
+                failed = true;
+                (Status::Failed, detail)
+            }
+            Err(e) => {
+                let text = format!("{e:#}");
+                if text.contains("stopped") || text.contains("exited") {
+                    stopped = true;
+                    (Status::Stopped, text)
+                } else {
+                    failed = true;
+                    (Status::Failed, text)
+                }
+            }
+        };
+        session.log.emit("lab", "step", serde_json::json!({ "scenario": scenario.name, "step": s.label(i), "status": status.word(), "detail": detail }));
+        checks.push(Check { name, status, detail, seconds: at.elapsed().as_secs_f64(), log: None });
+    }
+    let status = if stopped {
+        Status::Stopped
+    } else if failed {
+        Status::Failed
+    } else {
+        Status::Passed
+    };
+    let whole = Check {
+        name: scenario.name.clone(),
+        status,
+        detail: scenario.summary.clone(),
+        seconds: started.elapsed().as_secs_f64(),
+        log: None,
+    };
+    let mut out = vec![whole];
+    out.extend(checks);
+    out
+}
+
+/// The lab's own scenario: every built-in ability on both sides, the clock's speed and drawing as little as the game
+/// lets it.
+pub fn selftest() -> Scenario {
+    let scenario: Scenario = toml::from_str(include_str!("selftest.toml")).expect("the built-in selftest parses");
+    scenario.check().expect("the built-in selftest is well formed");
+    scenario
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_is_exactly_one_thing_and_events_match_by_kind_source_and_field() {
+        assert!(!selftest().steps.is_empty());
+        let bad: Scenario = toml::from_str("name = \"x\"\n[[step]]\nsend = \"server ping\"\nwait_s = 1\n").unwrap();
+        assert!(bad.check().is_err());
+        let beat: Value =
+            serde_json::json!({ "kind": "beat", "source": "client0", "multiplier": 998.0, "side": "client" });
+        let wait = |field: &str, at_least: Option<f64>, contains: Option<&str>| EventWait {
+            kind: "beat".into(),
+            source: Some("client0".into()),
+            field: Some(field.into()),
+            at_least,
+            contains: contains.map(str::to_string),
+        };
+        assert!(matches(&beat, &wait("multiplier", Some(100.0), None)));
+        assert!(!matches(&beat, &wait("multiplier", Some(1000.0), None)));
+        assert!(matches(&beat, &wait("side", None, Some("cli"))));
+        assert!(!matches(&beat, &EventWait { source: Some("server".into()), ..wait("side", None, None) }));
+    }
+}

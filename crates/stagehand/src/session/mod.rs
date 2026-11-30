@@ -1,0 +1,926 @@
+//! A disposable loopback multiplayer session: the game's own dedicated server and any number of headless clients, each
+//! on a private display and in a cache of its own, with the lab's fixture mod loaded beside the mods under test.
+//!
+//! The fixture reads one command at a time from `Lua/stagehand-cmd.txt` in each side's cache and answers on that
+//! side's console. A tail thread per console keeps the whole console (the game starts it anew every few megabytes),
+//! turns every `[STAGEHAND]` line into an event of `events.jsonl`, and hands acknowledgements back to the sender. One
+//! process owns a session: other stagehand processes reach it through request files in `<evidence>/control`.
+
+pub mod events;
+
+use crate::game::{self, Game};
+use crate::machine::{self, Config, Held, Limits, NotRun, Wait, guard, memory};
+use anyhow::{Context, Result, bail};
+use events::{EventLog, Said, fields};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// The lab's own fixture mod, carried in the binary so an installed `stagehand` needs no checkout.
+const FIXTURE: &[(&str, &str)] = &[
+    ("mod.info", include_str!("../../../../fixtures/StagehandLab/mod.info")),
+    ("42/mod.info", include_str!("../../../../fixtures/StagehandLab/42/mod.info")),
+    ("common/mod.info", include_str!("../../../../fixtures/StagehandLab/common/mod.info")),
+    (
+        "common/media/lua/shared/Stagehand.lua",
+        include_str!("../../../../fixtures/StagehandLab/common/media/lua/shared/Stagehand.lua"),
+    ),
+    (
+        "common/media/lua/client/StagehandClient.lua",
+        include_str!("../../../../fixtures/StagehandLab/common/media/lua/client/StagehandClient.lua"),
+    ),
+    (
+        "common/media/lua/server/StagehandServer.lua",
+        include_str!("../../../../fixtures/StagehandLab/common/media/lua/server/StagehandServer.lua"),
+    ),
+];
+pub const FIXTURE_ID: &str = "StagehandLab";
+
+/// A world with no natural population (a scenario places every zombie it wants), starting at 9 AM, no starter kit.
+pub const QUIET_SANDBOX: &str = "SandboxVars = { VERSION = 6, Zombies = 4, StartTime = 2, StarterKit = false,\n\
+  ZombieConfig = { PopulationMultiplier = 0.0, PopulationStartMultiplier = 0.0,\n\
+    PopulationPeakMultiplier = 0.0, RespawnHours = 0.0, RedistributeHours = 0.0 } }\n";
+
+/// The client's options at the cheap end of every range the game's own code gives them (only how the world looks).
+const LOW_GRAPHICS: &str = "bloodDecals=0\nmaxTextureSize=1\nmaxVehicleTextureSize=1\n3DGroundItem=false\ncorpseShadows=false\n\
+    perfSkybox=2\nperfPuddles=3\nbPerfReflections=false\nfogQuality=1\npuddles=2\nwater=2\nuiRenderFPS=10\n\
+    doVideoEffects=false\ndoWindSpriteEffects=false\ndoDoorSpriteEffects=false\nsimpleWeaponTextures=true\nhighResPlacedItems=false\n";
+
+/// What a session is made of.
+#[derive(Debug, Clone)]
+pub struct Spec {
+    /// Mods under test (each a folder with `42/mod.info`), loaded on the server and every client after the fixture.
+    pub mods: Vec<PathBuf>,
+    /// Headless clients: the first joins as the server's admin, the others as ordinary players.
+    pub clients: u32,
+    /// Server settings laid over the lab's (`Map`, `PVP`, `SafetySystem`, ...).
+    pub server_ini: Vec<(String, String)>,
+    /// The world's sandbox settings, as the game's `SandboxVars` file; a quiet world by default.
+    pub sandbox: String,
+    /// The world's generation seed, so that what world generation places is the same in every session.
+    pub seed: String,
+    /// The clients' window, in pixels (it may be smaller than the game's options allow).
+    pub window: (u32, u32),
+    /// Draw the clients with Mesa's software renderer on the lab's own cores, off the graphics card.
+    pub software_gl: bool,
+    /// Start the clients with the game's `-debug` flag (debug-only options then take effect).
+    pub debug: bool,
+    pub server_heap_mb: u32,
+    pub client_heap_mb: u32,
+}
+
+impl Default for Spec {
+    fn default() -> Self {
+        Spec {
+            mods: Vec::new(),
+            clients: 1,
+            server_ini: Vec::new(),
+            sandbox: QUIET_SANDBOX.into(),
+            seed: "stagehand".into(),
+            window: (800, 600),
+            software_gl: false,
+            debug: false,
+            server_heap_mb: 3072,
+            client_heap_mb: 4096,
+        }
+    }
+}
+
+/// Which side a command goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Side {
+    Server,
+    Client(u32),
+}
+
+impl Side {
+    pub fn source(self) -> String {
+        match self {
+            Side::Server => "server".into(),
+            Side::Client(n) => format!("client{n}"),
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Side> {
+        if text == "server" {
+            return Some(Side::Server);
+        }
+        if text == "client" {
+            return Some(Side::Client(0));
+        }
+        text.strip_prefix("client").and_then(|n| n.parse().ok()).map(Side::Client)
+    }
+}
+
+/// A side's answer to a command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ack {
+    pub ok: bool,
+    pub verb: String,
+    pub result: String,
+    pub round_trip: Duration,
+}
+
+#[derive(Default)]
+struct Shared {
+    acks: HashMap<(String, u64), (bool, String, String)>,
+    ready: HashMap<String, String>,
+    flags: HashSet<(String, &'static str)>,
+    stopped: Option<String>,
+}
+
+type State = Arc<(Mutex<Shared>, Condvar)>;
+
+fn free_port() -> Result<u16> {
+    Ok(std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+fn token() -> Result<String> {
+    let mut bytes = [0u8; 12];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The terms-of-service acceptance the user recorded in their own game; the lab never accepts terms itself.
+fn accepted_terms() -> Result<String> {
+    let home = std::env::var_os("HOME").context("HOME")?;
+    let options = std::fs::read_to_string(PathBuf::from(home).join("Zomboid/options.ini"))
+        .context("read ~/Zomboid/options.ini (launch the game once yourself first)")?;
+    options
+        .lines()
+        .find(|l| l.starts_with("termsOfServiceVersion="))
+        .map(|l| format!("{l}\n"))
+        .context("accept the game's terms of service in your own game before using the lab")
+}
+
+/// Every file under `root`, sorted, refusing symbolic links (a cache holds real bytes).
+fn files(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+            let path = entry?.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                bail!("symbolic link in a mod: {}", path.display());
+            }
+            if meta.is_dir() { stack.push(path) } else { out.push(path) }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    for path in files(from)? {
+        let target = to.join(path.strip_prefix(from)?);
+        std::fs::create_dir_all(target.parent().expect("a file has a folder"))?;
+        std::fs::copy(&path, &target).with_context(|| format!("copy {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// The fixture and the mods under test, installed into a cache's `mods` folder; their IDs, the fixture's first.
+fn install_mods(mods_dir: &Path, spec: &Spec) -> Result<Vec<String>> {
+    let fixture = mods_dir.join(FIXTURE_ID);
+    for (path, text) in FIXTURE {
+        let target = fixture.join(path);
+        std::fs::create_dir_all(target.parent().expect("a file has a folder"))?;
+        std::fs::write(&target, text)?;
+    }
+    let mut ids = vec![FIXTURE_ID.to_string()];
+    for m in &spec.mods {
+        let id = game::mod_id(m)?;
+        copy_tree(m, &mods_dir.join(&id))?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn server_ini(spec: &Spec, port: u16, udp: u16, ids: &[String]) -> String {
+    let mut ini: BTreeMap<String, String> = [
+        ("DefaultPort", port.to_string()),
+        ("UDPPort", udp.to_string()),
+        ("Mods", ids.join(";")),
+        ("WorkshopItems", String::new()),
+        ("DoLuaChecksum", "false".into()),
+        ("Public", "false".into()),
+        ("UPnP", "false".into()),
+        ("Open", "true".into()),
+        ("AutoCreateUserInWhiteList", "true".into()),
+        ("MaxPlayers", (spec.clients + 2).to_string()),
+        ("PVP", "false".into()),
+        ("PauseEmpty", "false".into()),
+        ("Map", "Muldraugh, KY".into()),
+        ("Password", String::new()),
+        ("RCONPassword", String::new()),
+        ("SleepAllowed", "false".into()),
+        ("SpawnPoint", "0,0,0".into()),
+        ("BackupsOnStart", "false".into()),
+        ("BackupsOnVersionChange", "false".into()),
+        ("Seed", spec.seed.clone()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    for (k, v) in &spec.server_ini {
+        ini.insert(k.clone(), v.clone());
+    }
+    ini.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+}
+
+/// What `log` has added since `offset`, `offset` brought to its end, and whether the game started it anew (it is
+/// shorter than what was read: then it is read from its start).
+fn tail(log: &Path, offset: &mut u64) -> Result<Option<(String, bool)>> {
+    let Ok(mut file) = File::open(log) else { return Ok(None) };
+    let anew = file.metadata()?.len() < *offset;
+    if anew {
+        *offset = 0;
+    }
+    file.seek(SeekFrom::Start(*offset))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    *offset += bytes.len() as u64;
+    Ok(Some((String::from_utf8_lossy(&bytes).into_owned(), anew)))
+}
+
+/// Follow `console` for `source` until `done`: keep all of it in `full`, and turn its fixture lines into events.
+fn follow(console: PathBuf, full: PathBuf, source: String, log: Arc<EventLog>, state: State, done: Arc<AtomicBool>) {
+    let mut offset = 0;
+    let mut carry = String::new();
+    let mut kept = File::options().create(true).append(true).open(&full).ok();
+    loop {
+        let last = done.load(Ordering::SeqCst);
+        if let Ok(Some((text, anew))) = tail(&console, &mut offset) {
+            if anew {
+                log.emit("lab", "console-restarted", json!({ "of": source }));
+            }
+            if let Some(k) = kept.as_mut() {
+                let _ = k.write_all(text.as_bytes());
+            }
+            carry.push_str(&text);
+            while let Some(end) = carry.find('\n') {
+                let line: String = carry.drain(..=end).collect();
+                read_line(&source, line.trim_end(), &log, &state);
+            }
+        }
+        if last {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn read_line(source: &str, line: &str, log: &EventLog, state: &State) {
+    let (lock, signal) = &**state;
+    let flag = |name: &'static str| {
+        if let Ok(mut s) = lock.lock() {
+            s.flags.insert((source.to_string(), name));
+        }
+        signal.notify_all();
+    };
+    if line.contains("SERVER STARTED") {
+        log.emit(source, "server-started", json!({}));
+        flag("started");
+    }
+    if line.contains("exit zombie.gameStates.LoadingQueueState") {
+        flag("loaded");
+    }
+    if line.contains("Exception") || line.contains("ERROR:") || line.contains("STACK TRACE") {
+        log.emit(source, "error", json!({ "line": line }));
+    }
+    let Some(said) = events::parse(line) else { return };
+    match said {
+        Said::Ack { seq, ok, verb, result } => {
+            log.emit(source, "ack", json!({ "seq": seq, "ok": ok, "verb": verb, "result": result }));
+            if let Ok(mut s) = lock.lock() {
+                s.acks.insert((source.to_string(), seq), (ok, verb, result));
+            }
+            signal.notify_all();
+        }
+        Said::Event { kind, text } => log.emit(source, &kind, Value::Object(fields(&text))),
+        Said::Ready(status) => {
+            log.emit(source, "ready", json!({ "status": status }));
+            if let Ok(mut s) = lock.lock() {
+                s.ready.insert(source.to_string(), status);
+            }
+            signal.notify_all();
+        }
+        Said::Other(text) => log.emit(source, "said", json!({ "text": text })),
+    }
+}
+
+/// Start Xvfb on a free display (`-displayfd`, kept to the lab's CPUs): the child and its display's name.
+#[cfg(target_os = "linux")]
+fn start_display(log: &Path, window: (u32, u32), limits: &Limits) -> Result<(Child, String)> {
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        bail!("pipe failed");
+    }
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let write_fd = write.as_raw_fd();
+    let mut command = Command::new("Xvfb");
+    command
+        .args(["-displayfd", &write_fd.to_string(), "-screen", "0", &format!("{}x{}x24", window.0, window.1)])
+        .args(["-nolisten", "tcp"])
+        .stdin(Stdio::null())
+        .stdout(File::create(log)?)
+        .stderr(Stdio::from(File::options().append(true).open(log)?));
+    guard::confine(&mut command, limits);
+    unsafe {
+        command.pre_exec(move || {
+            // The write end survives exec, for the child only.
+            if libc::fcntl(write_fd, libc::F_SETFD, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().context("start Xvfb")?;
+    drop(write);
+    let mut line = String::new();
+    BufReader::new(File::from(read)).read_line(&mut line)?;
+    let number = line.trim();
+    if number.is_empty() {
+        bail!("Xvfb did not report a display");
+    }
+    Ok((child, format!(":{number}")))
+}
+
+/// A running session.
+pub struct Session {
+    pub dir: PathBuf,
+    pub log: Arc<EventLog>,
+    pub clients: u32,
+    state: State,
+    server: Child,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    others: Vec<(String, Child)>,
+    groups: Arc<Mutex<Vec<u32>>>,
+    displays: Vec<String>,
+    window: (u32, u32),
+    seq: u64,
+    done: Arc<AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    _held: Held,
+}
+
+fn wait_until<T>(state: &State, timeout: Duration, mut check: impl FnMut(&Shared) -> Option<T>) -> Result<T> {
+    let (lock, signal) = &**state;
+    let deadline = Instant::now() + timeout;
+    let mut shared = lock.lock().map_err(|_| anyhow::anyhow!("session state poisoned"))?;
+    loop {
+        if let Some(v) = check(&shared) {
+            return Ok(v);
+        }
+        if let Some(reason) = &shared.stopped {
+            bail!("the session was stopped: {reason}");
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            bail!("timed out");
+        }
+        let (next, _) = signal
+            .wait_timeout(shared, (deadline - now).min(Duration::from_millis(250)))
+            .map_err(|_| anyhow::anyhow!("poisoned"))?;
+        shared = next;
+    }
+}
+
+impl Session {
+    /// Take a heavy slot (as `wait` allows), then start the server and the clients and wait until every client is in
+    /// the game. `config` is the machine's configuration (with any profile laid over it).
+    pub fn start(
+        game: &Game,
+        dir: &Path,
+        spec: &Spec,
+        config: &Config,
+        wait: Wait,
+        note: impl FnMut(&str),
+    ) -> Result<std::result::Result<Session, NotRun>> {
+        if !cfg!(target_os = "linux") {
+            bail!("game sessions need Linux for now (a private X display per client)");
+        }
+        for tool in ["Xvfb", "xdotool"] {
+            if Command::new("sh")
+                .args(["-c", &format!("command -v {tool}")])
+                .stdout(Stdio::null())
+                .status()
+                .map(|s| !s.success())
+                .unwrap_or(true)
+            {
+                bail!("{tool} is needed for game sessions");
+            }
+        }
+        if dir.exists() {
+            bail!("evidence folder already exists: {}", dir.display());
+        }
+        let terms = accepted_terms()?;
+        let held = match machine::start_heavy(config, &format!("session {}", dir.display()), wait, note)? {
+            Ok(held) => held,
+            Err(not_run) => return Ok(Err(not_run)),
+        };
+        std::fs::create_dir_all(dir.join("control"))?;
+        let dir = dir.canonicalize()?;
+        let log = Arc::new(EventLog::create(&dir.join("events.jsonl"))?);
+        let limits = Limits::from_config(config)?;
+        log.emit("lab", "session-start", json!({ "clients": spec.clients, "mods": spec.mods, "seed": spec.seed, "window": [spec.window.0, spec.window.1] }));
+        let state: State = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let groups = Arc::new(Mutex::new(Vec::new()));
+        let stdin = Arc::new(Mutex::new(None));
+
+        // The server.
+        let server_cache = dir.join("server-cache");
+        let ids = install_mods(&server_cache.join("mods"), spec)?;
+        let port = free_port()?;
+        let mut udp = free_port()?;
+        while udp == port {
+            udp = free_port()?;
+        }
+        let admin = format!("labadmin{}", &token()?[..6]);
+        let password = token()?;
+        std::fs::create_dir_all(server_cache.join("Server"))?;
+        std::fs::create_dir_all(server_cache.join("Lua"))?;
+        std::fs::write(server_cache.join("Server/stagehand.ini"), server_ini(spec, port, udp, &ids))?;
+        std::fs::write(server_cache.join("Server/stagehand_SandboxVars.lua"), &spec.sandbox)?;
+        let mut java = game::java(game, &limits);
+        java.args([
+            "-Xms512m",
+            &format!("-Xmx{}m", spec.server_heap_mb),
+            "-Djava.awt.headless=true",
+            "-Dzomboid.steam=0",
+        ])
+        .args(["-cp", ".:projectzomboid.jar", "zombie.network.GameServer"])
+        .arg(format!("-cachedir={}", server_cache.display()))
+        .args(["-nosteam", "-servername", "stagehand", "-ip", "127.0.0.1"])
+        .args(["-port", &port.to_string(), "-udpport", &udp.to_string()])
+        .args(["-adminusername", &admin, "-adminpassword", &password]);
+        let (mut command, enforcement) = guard::prepare(&java, &limits);
+        command
+            .stdin(Stdio::piped())
+            .stdout(File::create(dir.join("server.log"))?)
+            .stderr(Stdio::from(File::options().append(true).open(dir.join("server.log"))?));
+        let mut server = command.spawn().context("start the dedicated server")?;
+        *stdin.lock().expect("fresh lock") = server.stdin.take();
+        groups.lock().expect("fresh lock").push(server.id());
+        log.emit(
+            "lab",
+            "spawn",
+            json!({ "what": "server", "pid": server.id(), "port": port, "enforcement": enforcement.to_string() }),
+        );
+        let mut threads = vec![{
+            let (log, state, done) = (log.clone(), state.clone(), done.clone());
+            let (console, full) = (server_cache.join("server-console.txt"), dir.join("server-full.log"));
+            std::thread::spawn(move || follow(console, full, "server".into(), log, state, done))
+        }];
+        let watchdog = {
+            let (log, state, done, groups, stdin, limits) =
+                (log.clone(), state.clone(), done.clone(), groups.clone(), stdin.clone(), limits.clone());
+            std::thread::spawn(move || watch(limits, log, state, done, groups, stdin))
+        };
+        threads.push(watchdog);
+        let mut session = Session {
+            dir: dir.clone(),
+            log: log.clone(),
+            clients: spec.clients,
+            state: state.clone(),
+            server,
+            stdin,
+            others: Vec::new(),
+            groups,
+            displays: Vec::new(),
+            window: spec.window,
+            seq: 0,
+            done,
+            threads,
+            _held: held,
+        };
+        session.record(port)?;
+        wait_until(&state, Duration::from_secs(600), |s| {
+            s.flags.contains(&("server".to_string(), "started")).then_some(())
+        })
+        .context("the server did not start")?;
+
+        // The clients, each on a display of its own.
+        for n in 0..spec.clients {
+            let source = format!("client{n}");
+            #[cfg(target_os = "linux")]
+            {
+                let (display, name) = start_display(&dir.join(format!("display{n}.log")), spec.window, &limits)?;
+                session.groups.lock().expect("lock").push(display.id());
+                session.log.emit(
+                    "lab",
+                    "spawn",
+                    json!({ "what": format!("display{n}"), "pid": display.id(), "display": name }),
+                );
+                session.displays.push(name);
+                session.others.push((format!("display{n}"), display));
+            }
+            let cache = dir.join(format!("{source}-cache"));
+            let ids = install_mods(&cache.join("mods"), spec)?;
+            std::fs::create_dir_all(cache.join("Lua"))?;
+            let (user, pass) =
+                if n == 0 { (admin.clone(), password.clone()) } else { (format!("labplayer{n}"), token()?) };
+            std::fs::write(cache.join("Lua/stagehand-connect.txt"), format!("127.0.0.1\n{port}\n{user}\n{pass}\n"))?;
+            std::fs::write(
+                cache.join("options.ini"),
+                format!(
+                    "version=8\nwidth={}\nheight={}\nfullScreen=false\nborderless=false\ntutorialDone=true\n\
+                     doneNewSaveFolder=true\nshowFirstTimeSneakTutorial=false\nshowFirstTimeSearchTutorial=false\nshowSurvivalGuide=false\n{LOW_GRAPHICS}{terms}",
+                    spec.window.0, spec.window.1
+                ),
+            )?;
+            std::fs::write(cache.join("mods/reset-mods-42_00.txt"), "disposable lab cache\n")?;
+            let menu: String = ids.iter().map(|id| format!("    mod = {id},\n")).collect();
+            std::fs::write(
+                cache.join("mods/default.txt"),
+                format!("VERSION = 1,\nmods\n{{\n{menu}}}\nmaps\n{{\n}}\n"),
+            )?;
+            let mut java = game::java(game, &limits);
+            if spec.software_gl {
+                java.env("__GLX_VENDOR_LIBRARY_NAME", "mesa")
+                    .env("LIBGL_ALWAYS_SOFTWARE", "1")
+                    .env("GALLIUM_DRIVER", "llvmpipe")
+                    .env("LP_NUM_THREADS", "1");
+            }
+            java.args([
+                "-Xms1024m",
+                &format!("-Xmx{}m", spec.client_heap_mb),
+                "-Dzomboid.steam=0",
+                "-Djava.awt.headless=true",
+            ])
+            .arg(format!("-Xlog:gc:file={}:uptime,time", dir.join(format!("{source}-gc.log")).display()))
+            .args(["-cp", ".:projectzomboid.jar", "zombie.gameStates.MainScreenState"])
+            .arg(format!("-cachedir={}", cache.display()))
+            .args(["-nosteam", "-nosound", "-novoip", "-modfolders", "mods"])
+            .env("DISPLAY", session.displays.last().cloned().unwrap_or_default());
+            if spec.debug {
+                java.arg("-debug");
+            }
+            let (mut command, enforcement) = guard::prepare(&java, &limits);
+            command
+                .stdin(Stdio::null())
+                .stdout(File::create(dir.join(format!("{source}.log")))?)
+                .stderr(Stdio::from(File::options().append(true).open(dir.join(format!("{source}.log")))?));
+            let client = command.spawn().context("start a client")?;
+            session.groups.lock().expect("lock").push(client.id());
+            session.log.emit(
+                "lab",
+                "spawn",
+                json!({ "what": source, "pid": client.id(), "user": user, "enforcement": enforcement.to_string() }),
+            );
+            session.others.push((source.clone(), client));
+            let (log, state, done) = (session.log.clone(), session.state.clone(), session.done.clone());
+            let (console, full) = (cache.join("console.txt"), dir.join(format!("{source}-full.log")));
+            let thread_source = source.clone();
+            session.threads.push(std::thread::spawn(move || follow(console, full, thread_source, log, state, done)));
+            session.record(port)?;
+            session.wait_ready(n, Duration::from_secs(900))?;
+        }
+        session.log.emit("lab", "session-ready", json!({ "clients": spec.clients }));
+        Ok(Ok(session))
+    }
+
+    fn record(&self, port: u16) -> Result<()> {
+        let pids: Vec<Value> = self.others.iter().map(|(what, c)| json!({ "what": what, "pid": c.id() })).collect();
+        let state = json!({ "owner_pid": std::process::id(), "server_pid": self.server.id(), "others": pids, "port": port, "evidence": self.dir });
+        std::fs::write(self.dir.join("session.json"), serde_json::to_string_pretty(&state)? + "\n")?;
+        Ok(())
+    }
+
+    /// Wait until client `n` is in the game. The loading screen waits for a click, and reads the mouse once per
+    /// (slow, software) frame, so the lab holds a press on the client's own display for longer than a frame.
+    fn wait_ready(&mut self, n: u32, timeout: Duration) -> Result<String> {
+        let source = format!("client{n}");
+        let deadline = Instant::now() + timeout;
+        let display = self.displays.get(n as usize).cloned().unwrap_or_default();
+        loop {
+            self.check_alive()?;
+            let state = self.state.clone();
+            if let Ok(status) = wait_until(&state, Duration::from_secs(5), |s| s.ready.get(&source).cloned()) {
+                return Ok(status);
+            }
+            if Instant::now() > deadline {
+                bail!("{source} never reached the game");
+            }
+            let loaded = self.state.0.lock().map(|s| s.flags.contains(&(source.clone(), "loaded"))).unwrap_or(false);
+            if loaded {
+                let (w, h) = self.window;
+                let _ = Command::new("xdotool")
+                    .env("DISPLAY", &display)
+                    .args(["mousemove", &(w / 2).to_string(), &(h / 2).to_string(), "mousedown", "1"])
+                    .status();
+                std::thread::sleep(Duration::from_millis(1500));
+                let _ = Command::new("xdotool").env("DISPLAY", &display).args(["mouseup", "1"]).status();
+            }
+        }
+    }
+
+    fn check_alive(&mut self) -> Result<()> {
+        if let Some(reason) = self.state.0.lock().ok().and_then(|s| s.stopped.clone()) {
+            bail!("the session was stopped: {reason}");
+        }
+        if let Some(status) = self.server.try_wait()? {
+            bail!("the server exited: {status}");
+        }
+        for (what, child) in &mut self.others {
+            if let Some(status) = child.try_wait()? {
+                bail!("{what} exited: {status}");
+            }
+        }
+        Ok(())
+    }
+
+    fn cache(&self, side: Side) -> PathBuf {
+        match side {
+            Side::Server => self.dir.join("server-cache"),
+            Side::Client(n) => self.dir.join(format!("client{n}-cache")),
+        }
+    }
+
+    /// Send one command to a side and wait for its answer.
+    pub fn send(&mut self, side: Side, line: &str, timeout: Duration) -> Result<Ack> {
+        if let Side::Client(n) = side
+            && n >= self.clients
+        {
+            bail!("there is no client{n} (the session has {})", self.clients);
+        }
+        let now = events::now_ms() as u64;
+        self.seq = (self.seq + 1).max(now);
+        let seq = self.seq;
+        let path = self.cache(side).join("Lua/stagehand-cmd.txt");
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, format!("{seq} {line}\n"))?;
+        std::fs::rename(&tmp, &path)?;
+        let source = side.source();
+        self.log.emit("lab", "send", json!({ "to": source, "seq": seq, "line": line }));
+        let started = Instant::now();
+        let key = (source.clone(), seq);
+        let state = self.state.clone();
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.check_alive()?;
+            match wait_until(&state, Duration::from_secs(1), |s| s.acks.get(&key).cloned()) {
+                Ok((ok, verb, result)) => return Ok(Ack { ok, verb, result, round_trip: started.elapsed() }),
+                Err(e) if !e.to_string().contains("timed out") => return Err(e),
+                Err(_) if Instant::now() > deadline => {
+                    bail!("{source} did not answer `{line}` within {} s", timeout.as_secs())
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Write a line to the dedicated server's own console (its admin commands: `setTimeSpeed 100`, `save`, ...).
+    pub fn console(&self, line: &str) -> Result<()> {
+        let mut stdin = self.stdin.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        let stdin = stdin.as_mut().context("the server's console is closed")?;
+        stdin.write_all(format!("{line}\n").as_bytes())?;
+        stdin.flush()?;
+        self.log.emit("lab", "console", json!({ "line": line }));
+        Ok(())
+    }
+
+    /// The world's clock speed: the server's own `setTimeSpeed` (no ceiling; the clients follow), confirmed by what the
+    /// server's clock then reports.
+    pub fn speed(&mut self, multiplier: u64) -> Result<Ack> {
+        self.console(&format!("setTimeSpeed {multiplier}"))?;
+        std::thread::sleep(Duration::from_millis(300));
+        let ack = self.send(Side::Server, "clock", Duration::from_secs(30))?;
+        self.log.emit("lab", "speed", json!({ "asked": multiplier, "clock": ack.result }));
+        Ok(ack)
+    }
+
+    /// Serve other stagehand processes' requests (`<evidence>/control/*.req`, each `<target> <line>`, target `server`,
+    /// `client<N>`, `console` or `lab`) until a `lab stop`, the guard stops the session, a process ends or the lab is
+    /// interrupted. Answers go to the matching `*.res` as JSON.
+    pub fn serve(&mut self) -> Result<String> {
+        let control = self.dir.join("control");
+        loop {
+            if guard::interrupted() {
+                return Ok("interrupted".into());
+            }
+            if let Err(e) = self.check_alive() {
+                return Ok(e.to_string());
+            }
+            let mut requests: Vec<PathBuf> = std::fs::read_dir(&control)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "req"))
+                .collect();
+            requests.sort();
+            for path in requests {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let _ = std::fs::remove_file(&path);
+                let (target, line) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
+                let answer = match (target, line) {
+                    ("lab", "stop") => {
+                        write_answer(&path, true, "stopping");
+                        return Ok("stopped on request".into());
+                    }
+                    ("lab", l) if l.starts_with("speed ") => match l[6..].trim().parse::<u64>() {
+                        Ok(n) => self.speed(n).map(|a| (a.ok, a.result)),
+                        Err(_) => Ok((false, "speed <whole multiplier>".into())),
+                    },
+                    ("lab", "status") => {
+                        Ok((true, format!("clients={} evidence={}", self.clients, self.dir.display())))
+                    }
+                    ("console", l) => self.console(l).map(|_| (true, "sent".into())),
+                    (t, l) => match Side::parse(t) {
+                        Some(side) => self.send(side, l, Duration::from_secs(120)).map(|a| (a.ok, a.result)),
+                        None => Ok((false, format!("no target `{t}` (server, client<N>, console, lab)"))),
+                    },
+                };
+                match answer {
+                    Ok((ok, result)) => write_answer(&path, ok, &result),
+                    Err(e) => write_answer(&path, false, &format!("{e:#}")),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn write_answer(request: &Path, ok: bool, result: &str) {
+    let path = request.with_extension("res");
+    let tmp = request.with_extension("restmp");
+    let _ = std::fs::write(&tmp, json!({ "ok": ok, "result": result }).to_string());
+    let _ = std::fs::rename(&tmp, &path);
+}
+
+/// The session's watchdog: the machine's memory lines and the per-run cap, for the whole session at once.
+fn watch(
+    limits: Limits,
+    log: Arc<EventLog>,
+    state: State,
+    done: Arc<AtomicBool>,
+    groups: Arc<Mutex<Vec<u32>>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+) {
+    let mut probe = memory::Probe::new();
+    let mut kill_at: Option<Instant> = None;
+    while !done.load(Ordering::SeqCst) {
+        let stopped = state.0.lock().map(|s| s.stopped.is_some()).unwrap_or(true);
+        if !stopped {
+            let available = probe.available_gib();
+            let pids: Vec<u32> = groups.lock().map(|g| g.clone()).unwrap_or_default();
+            let mut found: Option<(machine::Stop, bool)> = None;
+            if available < limits.kill_below_gib {
+                found = Some((
+                    machine::Stop::Critical { available_gib: available, below_gib: limits.kill_below_gib },
+                    true,
+                ));
+            } else if available < limits.stop_below_gib {
+                found =
+                    Some((machine::Stop::Low { available_gib: available, below_gib: limits.stop_below_gib }, false));
+            } else if let Some(max) = limits.run_max_gib {
+                let used: u64 = pids.iter().map(|p| probe.tree(*p).values().sum::<u64>()).sum();
+                let used = used as f64 / memory::GIB;
+                if used > max {
+                    found = Some((machine::Stop::Cap { used_gib: used, max_gib: max }, false));
+                }
+            }
+            if let Some((stop, at_once)) = found {
+                log.emit("lab", "guard-stop", json!({ "reason": stop.to_string(), "at_once": at_once }));
+                if let Ok(mut s) = state.0.lock() {
+                    s.stopped = Some(stop.to_string());
+                }
+                state.1.notify_all();
+                if at_once {
+                    for p in &pids {
+                        guard::signal_group(*p, true);
+                    }
+                } else {
+                    if let Ok(mut i) = stdin.lock()
+                        && let Some(i) = i.as_mut()
+                    {
+                        let _ = i.write_all(b"quit\n");
+                        let _ = i.flush();
+                    }
+                    for p in pids.iter().skip(1) {
+                        guard::signal_group(*p, false);
+                    }
+                    kill_at = Some(Instant::now() + limits.grace);
+                }
+            }
+        } else if kill_at.is_some_and(|t| Instant::now() >= t) {
+            for p in groups.lock().map(|g| g.clone()).unwrap_or_default() {
+                guard::signal_group(p, true);
+            }
+            kill_at = None;
+        }
+        std::thread::sleep(limits.poll);
+    }
+}
+
+fn stop_child(child: &mut Child, grace: Duration) {
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    guard::signal_group(child.id(), false);
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    guard::signal_group(child.id(), true);
+    let _ = child.wait();
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Clients first, then the server through its own `quit` (it saves and ends), then the displays.
+        for (what, child) in self.others.iter_mut().filter(|(w, _)| w.starts_with("client")) {
+            stop_child(child, Duration::from_secs(10));
+            self.log.emit("lab", "stopped", json!({ "what": what }));
+        }
+        let _ = self.console("quit");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && self.server.try_wait().ok().flatten().is_none() {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        stop_child(&mut self.server, Duration::from_secs(10));
+        for (_, child) in self.others.iter_mut() {
+            stop_child(child, Duration::from_secs(5));
+        }
+        self.done.store(true, Ordering::SeqCst);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+        self.log.emit("lab", "session-end", json!({}));
+    }
+}
+
+/// Ask the session that owns `dir` to carry out `target line` and wait for its answer.
+pub fn request(dir: &Path, target: &str, line: &str, timeout: Duration) -> Result<(bool, String)> {
+    let control = dir.join("control");
+    if !control.is_dir() {
+        bail!("no session in {}", dir.display());
+    }
+    let name = format!("{:020}-{}", events::now_ms(), std::process::id());
+    let tmp = control.join(format!("{name}.reqtmp"));
+    std::fs::write(&tmp, format!("{target} {line}"))?;
+    std::fs::rename(&tmp, control.join(format!("{name}.req")))?;
+    let answer = control.join(format!("{name}.res"));
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(&answer) {
+            let _ = std::fs::remove_file(&answer);
+            let v: Value = serde_json::from_str(&text)?;
+            return Ok((v["ok"].as_bool().unwrap_or(false), v["result"].as_str().unwrap_or("").to_string()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = std::fs::remove_file(control.join(format!("{name}.req")));
+    bail!("no answer within {} s (is the session still running?)", timeout.as_secs())
+}
+
+/// End a session whose owner is gone: every process `session.json` records, and only those (each checked to be the
+/// session's own before it is signalled, so a reused process number is never touched).
+pub fn stop_recorded(dir: &Path) -> Result<Vec<u32>> {
+    let text = std::fs::read_to_string(dir.join("session.json")).context("read session.json")?;
+    let v: Value = serde_json::from_str(&text)?;
+    let evidence = v["evidence"].as_str().unwrap_or_default().to_string();
+    let mut pids: Vec<(u32, bool)> = Vec::new();
+    if let Some(p) = v["server_pid"].as_u64() {
+        pids.push((p as u32, true));
+    }
+    for o in v["others"].as_array().into_iter().flatten() {
+        if let Some(p) = o["pid"].as_u64() {
+            pids.push((p as u32, o["what"].as_str().is_some_and(|w| w.starts_with("client"))));
+        }
+    }
+    let ours = |pid: u32, java: bool| -> bool {
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
+        let cmdline = String::from_utf8_lossy(&cmdline);
+        if java { cmdline.contains(&evidence) } else { cmdline.starts_with("Xvfb") }
+    };
+    let mut stopped = Vec::new();
+    for (pid, java) in &pids {
+        if ours(*pid, *java || *pid == v["server_pid"].as_u64().unwrap_or(0) as u32) {
+            guard::signal_group(*pid, false);
+            stopped.push(*pid);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && stopped.iter().any(|p| std::path::Path::new(&format!("/proc/{p}")).exists()) {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    for p in &stopped {
+        if std::path::Path::new(&format!("/proc/{p}")).exists() {
+            guard::signal_group(*p, true);
+        }
+    }
+    Ok(stopped)
+}

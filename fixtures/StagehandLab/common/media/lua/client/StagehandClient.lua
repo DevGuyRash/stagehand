@@ -1,0 +1,274 @@
+-- stagehand's lab fixture, client side: joins the lab's loopback server, makes a character through the screens' own
+-- handlers, says READY, and adds the verbs only a client can carry out (its own survivor's actions).
+-- Development only: never shipped.
+
+local S = Stagehand
+
+local function player() return getSpecificPlayer(0) end
+S.player = player
+
+-- Joining and making a character -------------------------------------------------------------
+
+local connecting = false
+Events.OnMainMenuEnter.Add(function()
+    if connecting then return end
+    local lines = S.readLines("stagehand-connect.txt")
+    if not lines or #lines < 4 then return end
+    connecting = true
+    S.say("CONNECTING", lines[1], lines[2])
+    ConnectToServer.instance:connect(MainScreen.instance.bottomPanel, "", lines[3], lines[4], lines[1], lines[1],
+        lines[2], "", false, true, 1)
+end)
+
+local lastScreen
+Events.OnFETick.Add(function()
+    local main = MainScreen.instance
+    if not main then return end
+    local screen
+    if MapSpawnSelect.instance and MapSpawnSelect.instance:isVisible() then
+        screen = "spawn"
+        MapSpawnSelect.instance:useDefaultSpawnRegion()
+        MapSpawnSelect.instance:onOptionMouseDown({ internal = "NEXT" })
+    elseif WorldSelect.instance and WorldSelect.instance:isVisible() then
+        screen = "world"
+        WorldSelect.instance:onOptionMouseDown({ internal = "NEXT" })
+    elseif main.charCreationProfession and main.charCreationProfession:isVisible() then
+        screen = "profession"
+        main.charCreationProfession:onOptionMouseDown({ internal = "NEXT" })
+    elseif main.charCreationMain and main.charCreationMain:isVisible() then
+        screen = "character"
+        main.charCreationMain:onOptionMouseDown({ internal = "RANDOM" })
+        main.charCreationMain:onOptionMouseDown({ internal = "NEXT" })
+    end
+    if screen and screen ~= lastScreen then S.event("screen", { name = screen }) end
+    lastScreen = screen or lastScreen
+end)
+
+function S.status()
+    local p = player()
+    if not p then return "no player" end
+    return string.format("x=%.2f y=%.2f z=%d hp=%.1f dead=%s zombies=%d fps=%s", p:getX(), p:getY(), math.floor(p:getZ()),
+        p:getBodyDamage():getOverallBodyHealth(), tostring(p:isDead()), getCell():getZombieList():size(), tostring(S.fps()))
+end
+
+local ready = false
+Events.OnPlayerUpdate.Add(function(p)
+    if ready or p ~= player() then return end
+    ready = true
+    -- The lab's click past the loading screen can open the character panel; keep the view clear.
+    local info = getPlayerInfoPanel and getPlayerInfoPanel(0)
+    if info and info:isVisible() then info:setVisible(false) end
+    S.say("READY", S.status())
+end)
+
+-- After a death, a new random character, so that a run of scenarios can go on.
+Events.OnPlayerDeath.Add(function(p)
+    if p ~= player() then return end
+    S.respawnAt = getTimestampMs() + 3000
+    S.event("death", { at = S.status() })
+end)
+
+Events.OnTick.Add(function()
+    if not S.respawnAt or getTimestampMs() < S.respawnAt then return end
+    local post = ISPostDeathUI.instance[0]
+    if post and post:isVisible() then post:onRespawn() end
+    local creation = CoopCharacterCreation.instance
+    if creation then
+        if CoopMapSpawnSelect.instance and not CoopMapSpawnSelect.instance.selectedRegion
+            and CoopMapSpawnSelect.instance.useDefaultSpawnRegion then
+            CoopMapSpawnSelect.instance:useDefaultSpawnRegion()
+        end
+        creation:accept()
+    end
+    local p = player()
+    if p and not p:isDead() then
+        S.respawnAt = nil
+        S.event("respawned", { at = S.status() })
+    end
+end)
+
+-- Verbs ---------------------------------------------------------------------------------------
+
+S.register("status", function() return S.status() end, "where the survivor is and how it is")
+
+-- tp <x> <y> [z]: move the survivor there, and answer once the square it stands on is loaded.
+local arriving = {}
+S.register("tp", function(args)
+    local x, y, z = tonumber(args[1]), tonumber(args[2]), tonumber(args[3] or 0)
+    if not (x and y and z) then error("tp <x> <y> [z]") end
+    player():teleportTo(x, y, z)
+    arriving[#arriving + 1] = { seq = S.current, x = x, y = y, z = z, until_ = getTimestampMs() + 60000 }
+    return S.LATER
+end, "move the survivor and wait for the ground to load")
+
+Events.OnTick.Add(function()
+    for i = #arriving, 1, -1 do
+        local a = arriving[i]
+        local sq = getCell():getGridSquare(math.floor(a.x), math.floor(a.y), a.z)
+        if sq then
+            table.remove(arriving, i)
+            S.answer(a.seq, true, "tp", string.format("%.1f,%.1f,%d", a.x, a.y, a.z))
+        elseif getTimestampMs() > a.until_ then
+            table.remove(arriving, i)
+            S.answer(a.seq, false, "tp", "the square never loaded")
+        end
+    end
+end)
+
+-- equip <fullType> / wear <fullType>: a carried item equipped or worn the vanilla way (inventories are the server's:
+-- `give` it there first).
+S.register("equip", function(args)
+    local p = player()
+    local item = p:getInventory():getFirstTypeRecurse(args[1])
+    if not item then error("not carried") end
+    ISTimedActionQueue.add(ISEquipWeaponAction:new(p, item, 20, true, item:isTwoHandWeapon()))
+    return item:getFullType()
+end, "equip a carried item")
+
+S.register("wear", function(args)
+    local p = player()
+    local item = p:getInventory():getFirstTypeRecurse(args[1])
+    if not item then error("not carried") end
+    ISTimedActionQueue.add(ISWearClothing:new(p, item))
+    return item:getFullType()
+end, "wear a carried garment or bag")
+
+S.register("unequip", function()
+    local p = player()
+    ISTimedActionQueue.clear(p)
+    p:setPrimaryHandItem(nil)
+    p:setSecondaryHandItem(nil)
+    return "ok"
+end, "empty both hands")
+
+-- A generic stationary timed action that no mod knows (stands in for any long job).
+StagehandBusyAction = ISBaseTimedAction:derive("StagehandBusyAction")
+function StagehandBusyAction:isValid() return true end
+function StagehandBusyAction:update() self.character:setMetabolicTarget(Metabolics.HeavyWork) end
+function StagehandBusyAction:start() self:setActionAnim("Loot") end
+function StagehandBusyAction:perform() ISBaseTimedAction.perform(self) end
+function StagehandBusyAction:new(character, ticks)
+    local o = ISBaseTimedAction.new(self, character)
+    o.maxTime = ticks
+    o.stopOnWalk = false
+    o.stopOnRun = false
+    return o
+end
+
+S.register("busy", function(args)
+    local p = player()
+    ISTimedActionQueue.clear(p)
+    ISTimedActionQueue.add(StagehandBusyAction:new(p, tonumber(args[1] or 100000)))
+    return "busy"
+end, "start a long stationary action")
+
+S.register("sit", function()
+    local p = player()
+    ISTimedActionQueue.clear(p)
+    ISTimedActionQueue.add(ISSitOnGround:new(p))
+    return "sitting"
+end, "sit on the ground")
+
+S.register("idle", function()
+    local p = player()
+    ISTimedActionQueue.clear(p)
+    if p:isSitOnGround() or p:isSittingOnFurniture() then p:setVariable("forceGetUp", true) end
+    return "idle"
+end, "stop and stand")
+
+S.register("activity", function()
+    local p = player()
+    local q = ISTimedActionQueue.getTimedActionQueue(p).queue
+    return string.format("sit=%s action=%s queued=%d", tostring(p:isSitOnGround()), tostring(q[1] and q[1].Type), #q)
+end, "what the survivor is doing")
+
+S.register("aim", function(args)
+    local on = args[1] ~= "off"
+    player():setForceAim(on)
+    return tostring(on)
+end, "hold aim on or off")
+
+-- terrain [radius]: what lies about the survivor (for finding places to stage).
+S.register("terrain", function(args)
+    local p = player()
+    local r = tonumber(args[1] or 10)
+    local cx, cy, cz = math.floor(p:getX()), math.floor(p:getY()), math.floor(p:getZ())
+    local total, trees, bushes, inside, loaded = 0, 0, 0, 0, 0
+    for dy = -r, r do
+        for dx = -r, r do
+            total = total + 1
+            local sq = getCell():getGridSquare(cx + dx, cy + dy, cz)
+            if sq then
+                loaded = loaded + 1
+                if sq:HasTree() then trees = trees + 1 elseif sq:hasBush() then bushes = bushes + 1 end
+                if sq:getBuilding() then inside = inside + 1 end
+            end
+        end
+    end
+    return string.format("trees=%.0f%% bushes=%.0f%% buildings=%.0f%% loaded=%.0f%% here=%s", 100 * trees / total,
+        100 * bushes / total, 100 * inside / total, 100 * loaded / total, p:getCurrentBuilding() and "indoors" or "outdoors")
+end, "a survey of the ground about the survivor")
+
+-- Drawing as little as the game lets it -------------------------------------------------------------
+-- Each of these changes only what is drawn, never what the game does.
+
+-- debug <Option.Name> [true|false]: read or set one of the engine's DebugOptions by its full name.
+S.register("debug", function(a)
+    local option = getDebugOptions():getOptionByName(a[1] or "")
+    if not option then error("no debug option " .. tostring(a[1])) end
+    if a[2] then getDebugOptions():setBoolean(a[1], a[2] == "true") end
+    return a[1] .. "=" .. tostring(getDebugOptions():getBoolean(a[1]))
+end, "read or set an engine debug option")
+
+-- The debug switches that stop the world's pieces being drawn: (name, the value that stops it being drawn).
+S.BARE = {
+    { "IsoSprite.Render.Sprites", false }, { "IsoSprite.Render.Models", false },
+    { "Model.Render.SkipVehicles", true }, { "Character.Debug.Render.SkipCharacters", true },
+    { "Terrain.RenderTiles.Enable", false }, { "Terrain.RenderTiles.Shadows", false },
+    { "Terrain.RenderTiles.BloodDecals", false }, { "Terrain.RenderTiles.Water", false },
+    { "Weather.Fog", false }, { "Weather.Fx", false }, { "Weather.Snow", false }, { "Weather.WaterPuddles", false },
+    { "OffscreenBuffer.Render", false }, { "WorldItemAtlas.Enable", false },
+}
+
+local function setAll(list, drawn)
+    local set, unknown = 0, {}
+    for _, entry in ipairs(list) do
+        local name, off = entry[1], entry[2]
+        if getDebugOptions():getOptionByName(name) then
+            local value = off
+            if drawn then value = not off end
+            getDebugOptions():setBoolean(name, value)
+            set = set + 1
+        else
+            unknown[#unknown + 1] = name
+        end
+    end
+    return set, unknown
+end
+
+-- render <full|bare|none>: everything drawn; the world's pieces not drawn (the debug switches above); or no world
+-- drawn at all (IsoWorld.setDrawWorld, as the game's own map screen does), for runs that only simulate.
+S.register("render", function(a)
+    local level = a[1] or "full"
+    if level ~= "full" and level ~= "bare" and level ~= "none" then error("render <full|bare|none>") end
+    local set, unknown = setAll(S.BARE, level == "full")
+    getWorld():setDrawWorld(level ~= "none")
+    S.render = level
+    S.event("render", { level = level, switches = set, unknown = #unknown })
+    return string.format("render=%s switches=%d unknown=%s", level, set, #unknown > 0 and table.concat(unknown, ",") or "-")
+end, "draw everything, the bare world, or no world")
+
+-- frames <uncapped|N>: lift the frame limiter, or cap frames at N a second.
+S.register("frames", function(a)
+    local perf = getPerformance()
+    if a[1] == "uncapped" then
+        perf:setFramerateUncapped(true)
+    else
+        local n = tonumber(a[1])
+        if not n then error("frames <uncapped|N>") end
+        perf:setFramerateUncapped(false)
+        perf:setLockFPS(n)
+    end
+    return string.format("uncapped=%s lock=%s fps=%s", tostring(perf:isFramerateUncapped()), tostring(perf:getLockFPS()),
+        tostring(S.fps()))
+end, "lift or set the frame limiter")

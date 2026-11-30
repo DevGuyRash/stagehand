@@ -1,0 +1,5 @@
+name=Stagehand Lab (test fixture)
+id=StagehandLab
+description=Development-only fixture for the stagehand lab: stages scenes and answers the lab. Never shipped.
+modversion=0.1.0
+versionMin=42.22
