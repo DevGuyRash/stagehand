@@ -258,6 +258,11 @@ impl Guarded {
         self.child.id()
     }
 
+    /// The run's standard output, where it was piped: for a caller that reads it while the run goes on.
+    pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
     /// Wait for the run to end, stopping it when a limit is crossed. Whatever is left of its process group when it
     /// ends is stopped as well, so no process it started outlives it.
     pub fn watch(mut self, deadline: Option<Duration>) -> Result<Outcome> {
