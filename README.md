@@ -2,7 +2,7 @@
 
 stagehand is a shared, Rust-first lab for Project Zomboid (Build 42) mods. It stages the scenes a mod is tested in: the game's own dedicated server and a headless client, fixtures that set up the world, scenarios and their judges, the game's own Kahlua interpreter for unit runs, and the packaging that ships. It keeps every project's lab to the same limits on the machine they share. In-game fixtures stay Lua, because the game runs only Lua; everything around them is Rust.
 
-The design is in [docs/design.md](docs/design.md). This first stage is the machine governor, game discovery and the verifier core. Sessions, fixtures, scenarios, Kahlua runs, lint and packaging come next, in that order. The fast Lua runtime is a repository of its own.
+The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Kahlua unit runs, lint, format and packaging come next. The fast Lua runtime is a repository of its own.
 
 ## Install
 
@@ -19,6 +19,41 @@ That puts `stagehand` in `~/.cargo/bin`.
 - `stagehand hold -- <command> [args...]` runs a command under the machine's limits. A heavy run (a game session or a JVM tool) first takes a heavy slot of the machine-wide lock, and any other lock files configured, and starts only once enough memory is available. `--light` skips the slot and the start gate, which suits a build. Every run is kept to the configured CPUs at the configured priority and watched by the memory guards. `--profile <name>` holds the run to a named profile of the machine's configuration instead of its own limits. `--no-wait`, `--wait-max <s>` and `--deadline <s>` bound the wait and the run.
 - `stagehand status [--profile <name>]` shows the limits (as a profile sets them, if one is named), the profiles there are, the memory available now, whether a heavy run could start, how firmly limits can be held on this machine, and who holds the lock.
 - `stagehand game [--game <dir>]` finds the installed game: in `--game`, else in `$PZ_GAME_DIR`, else in the Steam libraries that `libraryfolders.vdf` lists.
+
+### Game sessions
+
+A session is the game's own dedicated server and any number of headless clients on loopback. Each process has a private X display, its own cache, free ports and a random admin password. The lab's fixture mod (`StagehandLab`, carried in the binary) is loaded beside the mods under test. A session is a heavy run: it waits for a heavy slot and for memory, and the guard watches all of its processes together. It needs Linux with `Xvfb` and `xdotool`, a local install of the game, and the game's terms accepted once in your own game. The lab copies that recorded acceptance and never accepts terms itself.
+
+- `stagehand session --evidence .lab/run1 [--mod <dir>]... [--clients N] [--profile <name>]` starts a session and keeps it until `stagehand stop`, Ctrl-C or the guard ends it. Other options:
+  - `--window WxH`: the clients' window, which may be smaller than the game's options allow.
+  - `--software-gl`: Mesa on the lab's own cores, off the graphics card.
+  - `--debug`: the game's `-debug` flag.
+  - `--server-ini KEY=VALUE` and `--sandbox <SandboxVars file>`: settings for the server and the world (by default, a quiet world with no zombies of its own).
+  - `--server-heap` and `--client-heap`: the JVM heap sizes, in MiB.
+  - `--seed`: the world's generation seed.
+- `stagehand send --evidence <dir> <target> <verb> [args]` sends one command and prints its answer. The target is `server`, `client<N>`, `console` (the server's own admin console) or `lab` (`lab speed <N>`, `lab status`).
+- `stagehand stop --evidence <dir>` ends a session through its owner. If the owner is gone, it signals the processes the session recorded, each checked to be the session's own first.
+- `stagehand log --evidence <dir> [--kind K]... [--source S] [--follow] [--json]` reads the session's event log, `events.jsonl`:
+  - every command and answer, with sequence numbers;
+  - the fixtures' events, with a heartbeat of the clock, its speed and the frame rate every five seconds;
+  - errors from the consoles;
+  - every guard decision.
+  Every process's whole console is also kept as `<source>-full.log`, though the game starts its console anew every few megabytes.
+- `stagehand scenario --evidence <dir> <file.toml>...` plays scenario files in one fresh session. Each step is one of `send`, `console`, `speed`, `wait_s` or an `event` to wait for, judged by `expect` (and `fails`). The run writes `report.json` and `report.md`. See `crates/stagehand/src/scenario.rs` for the format.
+- `stagehand selftest --evidence <dir>` plays the lab's own scenario: every built-in verb on both sides, the world's clock at 1000x, and every render level.
+
+The fixture's verbs (`verbs` lists them on each side; a mod adds its own with `Stagehand.register("verb", fn)` from a fixture mod of its own):
+
+| Side | Verbs |
+|---|---|
+| both | `ping`, `verbs`, `lua <chunk>`, `run <file>`, `clock` |
+| server | `players`, `spawn <dx> <dy> <n> [shambler/fast/sprinter/crawler] [spread] [dz]`, `clear [radius]`, `heal`, `stat <NAME> [value]`, `injure <BodyPartType> <kind> [value]`, `give <fullType> [n] [condition]`, `drop <fullType>`, `door`, `window`, `rope`, `alarm`, `hour <0-24>`, `sandbox <Option> [value]` |
+| client | `status`, `tp <x> <y> [z]` (answers once the ground has loaded), `equip`, `wear`, `unequip`, `busy [ticks]`, `sit`, `idle`, `activity`, `aim`, `terrain [radius]`, `render <full/bare/none>`, `frames <uncapped/N>`, `debug <Option.Name> [true/false]` |
+
+World speed and drawing:
+- **Clock speed:** `stagehand send --evidence <dir> lab speed 1000` uses the server's own `setTimeSpeed`. It has no ceiling, and the clients follow. Needs, the clock, growth and decay run faster per tick, so it suits survival and time; each tick's step grows, so it does not suit fights.
+- **Drawing:** `render bare` turns off the engine's own render switches (models, sprites, characters, vehicles, terrain layers, weather), and its answer names any switch the running game does not know. `render none` draws no world at all, as the game's own map screen does. `frames uncapped` lifts the client's frame limiter.
+- **Tick speed:** the dedicated server's loop runs 10 updates a second, and the game has no setting that changes that.
 
 `hold` exits with the command's own status. It exits with 75 when the run did not start (`NOT RUN`, with the reason) or the guard stopped it (`STOPPED`, with the reason), and with 130 when it was interrupted. A 75 is the machine's doing, not the run's, so a script may try again later.
 
