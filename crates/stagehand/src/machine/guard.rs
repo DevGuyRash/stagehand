@@ -193,6 +193,15 @@ pub fn start_time(pid: u32) -> Option<u64> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
 }
 
+/// The processor time `pid` and the children it waited for have used so far, in clock ticks (Linux: fields 14 to 17
+/// of `/proc/<pid>/stat`): what tells a slow process from a stuck one.
+pub fn cpu_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    // (After the name: state is field 3, so fields 14 to 17 are at 11 to 14.)
+    fields.get(11..15)?.iter().map(|v| v.parse::<u64>().ok()).sum()
+}
+
 /// End what is left of the process group `pid` led, just after its leader ended: asked to end, then killed.
 pub fn end_group(pid: u32) {
     os::reap_group(pid);
@@ -492,6 +501,22 @@ mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn processor_time_grows_while_a_process_works_and_a_start_time_names_it() {
+        let me = std::process::id();
+        let before = cpu_ticks(me).expect("this process's own ticks");
+        let until = std::time::Instant::now() + Duration::from_millis(300);
+        let mut x = 0u64;
+        while std::time::Instant::now() < until {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+        }
+        assert!(x != 7);
+        assert!(cpu_ticks(me).expect("ticks") > before, "300 ms of work shows as processor time");
+        assert_eq!(start_time(me), start_time(me));
+        assert_eq!(cpu_ticks(u32::MAX), None);
+    }
 
     #[test]
     fn the_kernel_cap_leaves_the_watchdog_room_to_stop_a_run_first() {

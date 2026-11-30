@@ -74,6 +74,10 @@ World speed and drawing:
 - **Clock speed:** `stagehand send --evidence <dir> lab speed 1000` uses the server's own `setTimeSpeed`. It has no ceiling, and the clients follow. Needs, the clock, growth and decay run faster per tick, so it suits survival and time; each tick's step grows, so it does not suit fights.
 - **Drawing:** `render bare` turns off the engine's own render switches (models, sprites, characters, vehicles, terrain layers, weather), and its answer names any switch the running game does not know. `render none` draws no world at all, as the game's own map screen does. `frames uncapped` lifts the client's frame limiter.
 - **Tick speed:** the dedicated server's loop runs 10 updates a second, and the game has no setting that changes that.
+- **Seen in a live run (Build 42.22, the first selftest):**
+  - At 1000x, `setTimeSpeed 1000` took effect at once and the client's clock followed, with its frame rate down from about 20 to about 6.
+  - The server's own loop crawled to seconds a frame, and it carried out the next console command about 3 s after reading it. `speed` therefore waits until the server's clock reports the new speed.
+  - A client follows the server's clock at the server's next clock sync, a few seconds behind. After `hour`, give the clients a moment before judging their clock.
 
 `hold` exits with the command's own status. It exits with 75 when the run did not start (`NOT RUN`, with the reason) or the guard stopped it (`STOPPED`, with the reason), and with 130 when it was interrupted. A 75 is the machine's doing, not the run's, so a script may try again later.
 

@@ -556,10 +556,7 @@ impl Session {
             _held: held,
         };
         session.record(port)?;
-        wait_until(&state, Duration::from_secs(600), |s| {
-            s.flags.contains(&("server".to_string(), "started")).then_some(())
-        })
-        .context("the server did not start")?;
+        session.wait_progressing("server", Side::Server).context("the server did not start")?;
 
         // The clients, each on a display of its own.
         for n in 0..spec.clients {
@@ -638,7 +635,7 @@ impl Session {
                 .threads
                 .push(std::thread::spawn(move || follow(console, full, out, thread_source, log, state, done)));
             session.record(port)?;
-            session.wait_ready(n, Duration::from_secs(900))?;
+            session.wait_progressing(&source, Side::Client(n))?;
         }
         session.log.emit("lab", "session-ready", json!({ "clients": spec.clients }));
         Ok(Ok(session))
@@ -662,29 +659,63 @@ impl Session {
 
     /// Wait until client `n` is in the game. The loading screen waits for a click, and reads the mouse once per
     /// (slow, software) frame, so the lab holds a press on the client's own display for longer than a frame.
-    fn wait_ready(&mut self, n: u32, timeout: Duration) -> Result<String> {
-        let source = format!("client{n}");
-        let deadline = Instant::now() + timeout;
-        let display = self.displays.get(n as usize).cloned().unwrap_or_default();
+    /// Wait until `side` is up (the server started, or a client in the game), for as long as the process keeps
+    /// using processor time: a lab run at the lowest priority on a busy machine can take many minutes to start, and
+    /// only a process that has done nothing for five minutes (or not started within an hour) is given up on.
+    fn wait_progressing(&mut self, what: &str, side: Side) -> Result<String> {
+        const STILL: Duration = Duration::from_secs(300);
+        const AT_MOST: Duration = Duration::from_secs(3600);
+        let pid = match side {
+            Side::Server => self.server.id(),
+            Side::Client(n) => {
+                self.others.iter().find(|(w, _)| *w == format!("client{n}")).map(|(_, c)| c.id()).unwrap_or(0)
+            }
+        };
+        let started = Instant::now();
+        let (mut ticks, mut moved) = (guard::cpu_ticks(pid), Instant::now());
         loop {
             self.check_alive()?;
             let state = self.state.clone();
-            if let Ok(status) = wait_until(&state, Duration::from_secs(5), |s| s.ready.get(&source).cloned()) {
+            let source = side.source();
+            let up = wait_until(&state, Duration::from_secs(5), |s| match side {
+                Side::Server => s.flags.contains(&(source.clone(), "started")).then(|| "started".to_string()),
+                Side::Client(_) => s.ready.get(&source).cloned(),
+            });
+            if let Ok(status) = up {
+                self.log.emit("lab", "up", json!({ "what": what, "after_ms": started.elapsed().as_millis() as u64 }));
                 return Ok(status);
             }
-            if Instant::now() > deadline {
-                bail!("{source} never reached the game");
+            let now = guard::cpu_ticks(pid);
+            if now != ticks {
+                ticks = now;
+                moved = Instant::now();
             }
-            let loaded = self.state.0.lock().map(|s| s.flags.contains(&(source.clone(), "loaded"))).unwrap_or(false);
-            if loaded {
-                let (w, h) = self.window;
-                let _ = Command::new("xdotool")
-                    .env("DISPLAY", &display)
-                    .args(["mousemove", &(w / 2).to_string(), &(h / 2).to_string(), "mousedown", "1"])
-                    .status();
-                std::thread::sleep(Duration::from_millis(1500));
-                let _ = Command::new("xdotool").env("DISPLAY", &display).args(["mouseup", "1"]).status();
+            if moved.elapsed() > STILL {
+                bail!("{what} used no processor time for {} s", STILL.as_secs());
             }
+            if started.elapsed() > AT_MOST {
+                bail!("{what} was not up within {} s", AT_MOST.as_secs());
+            }
+            if let Side::Client(n) = side {
+                self.click_through(n);
+            }
+        }
+    }
+
+    /// The loading screen waits for a click, and reads the mouse once per (slow, software) frame: once the client has
+    /// loaded, hold a press on its own display for longer than a frame.
+    fn click_through(&mut self, n: u32) {
+        let source = format!("client{n}");
+        let display = self.displays.get(n as usize).cloned().unwrap_or_default();
+        let loaded = self.state.0.lock().map(|s| s.flags.contains(&(source.clone(), "loaded"))).unwrap_or(false);
+        if loaded {
+            let (w, h) = self.window;
+            let _ = Command::new("xdotool")
+                .env("DISPLAY", &display)
+                .args(["mousemove", &(w / 2).to_string(), &(h / 2).to_string(), "mousedown", "1"])
+                .status();
+            std::thread::sleep(Duration::from_millis(1500));
+            let _ = Command::new("xdotool").env("DISPLAY", &display).args(["mouseup", "1"]).status();
         }
     }
 
