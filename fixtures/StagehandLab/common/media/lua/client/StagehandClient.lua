@@ -214,12 +214,19 @@ end, "start one of the game's own long actions")
 S.register("enter", function(args)
     local p = player()
     local seat = tonumber(args[1] or 1)
+    -- The squares about the survivor, each asked for the vehicle on it (IsoCell's own list is a Java Set, which Lua
+    -- cannot index), as the game's own debug menu finds one.
     local best, bestD
-    local cars = getCell():getVehicles()
-    for i = 0, cars:size() - 1 do
-        local c = cars:get(i)
-        local d = c:DistTo(p)
-        if d < 8 and (not bestD or d < bestD) then best, bestD = c, d end
+    local px, py, pz = math.floor(p:getX()), math.floor(p:getY()), math.floor(p:getZ())
+    for dy = -8, 8 do
+        for dx = -8, 8 do
+            local sq = getCell():getGridSquare(px + dx, py + dy, pz)
+            local c = sq and sq:getVehicleContainer()
+            if c then
+                local d = c:DistTo(p)
+                if d < 8 and (not bestD or d < bestD) then best, bestD = c, d end
+            end
+        end
     end
     if not best then error("no vehicle within 8 tiles") end
     local outside = best:getPassengerPosition(seat, "outside")
@@ -303,6 +310,7 @@ end, "draw everything, the bare world, or no world")
 
 -- frames <uncapped|N>: lift the frame limiter, or cap frames at N a second.
 S.register("frames", function(a)
+    -- (Whether frames are uncapped is the settings object's; the lock is a static of its class.)
     local perf = getPerformance()
     if a[1] == "uncapped" then
         perf:setFramerateUncapped(true)
@@ -310,8 +318,8 @@ S.register("frames", function(a)
         local n = tonumber(a[1])
         if not n then error("frames <uncapped|N>") end
         perf:setFramerateUncapped(false)
-        perf:setLockFPS(n)
+        PerformanceSettings.setLockFPS(n)
     end
-    return string.format("uncapped=%s lock=%s fps=%s", tostring(perf:isFramerateUncapped()), tostring(perf:getLockFPS()),
-        tostring(S.fps()))
+    return string.format("uncapped=%s lock=%s fps=%s", tostring(perf:isFramerateUncapped()),
+        tostring(PerformanceSettings.getLockFPS()), tostring(S.fps()))
 end, "lift or set the frame limiter")
