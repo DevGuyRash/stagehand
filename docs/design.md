@@ -4,38 +4,27 @@ This is the design stagehand is built to. It came out of a survey of how several
 
 ## Design
 
-### The interpreter: interchangeable runtimes, one Kahlua profile, chosen by measurement
+### The interpreter: a Rust port of Kahlua2
 
-stagehand is Rust-first, and its fast Lua runtime is to be a Rust one if one measures up. So no runtime is settled up front. The runtimes sit behind one interface and are made to behave like Kahlua through one shared layer. The runtime is then chosen by running real mods' code under each one. The game's own Kahlua stays the judge and the measure of in-game cost.
+The fast Lua runtime is a Rust port of upstream Kahlua2 (krka/kahlua2, MIT), the interpreter the game embeds, in a repository of its own. It is a port, not an imitation: Kahlua2's own compiler, VM and libraries, ported, and checked against Kahlua2's own Lua test suite.
 
-- **One `Runtime` interface** in `stagehand-lua`. Each runtime can load a chunk, call into it, register Rust functions, and report the per-round fingerprint. A run names its runtime (`--runtime rilua|luna|piccolo|luajit|kahlua`).
-- **One Kahlua profile, applied over any runtime.** What makes code behave as it does in the game lives here once, not inside a VM:
-  - **Syntax gate:** every chunk is parsed with `full_moon` in Lua 5.1 mode before it is loaded, whatever the runtime. `goto`, LuaJIT's literals and Lua 5.2+ syntax fail in every runtime as they do in Kahlua. `full_moon` is also what selene and StyLua parse with.
-  - **Environment:** only the globals the game and Kahlua define, read from the jar. `next` is absent, as Build 42 lacks it. There is no `ffi`, `bit`, `jit`, `io`, `os` or `debug`.
-  - **Behaviour ported from Kahlua's own Java:** `table.sort` (so equal elements fall in Kahlua's order: ZedWatch's `town-wave` survives 9 of 10 under Kahlua but 7 under LuaJIT on identical code), number-to-string conversion, `string.format`, and the `math` functions. The last-bit differences in `atan2`, `sin`, `exp` and `pow` that tip ZedWatch's boundary comparisons are dealt with by giving every runtime Kahlua's implementation. Whether Kahlua calls `StrictMath` (fdlibm, which can be reproduced exactly in Rust) or `Math` (whose intrinsics may differ by a last bit even between JVMs) is read from the jar first. If it is `Math`, an exact match may be impossible, and the parity check will say where.
-  - **Randomness and time:** `ZombRand`, `getTimestampMs` and `clock` come from the harness, seeded per round.
-- **Parity check:** every hermetic round's fingerprint (ZedWatch's `fp=` already exists) is compared with Kahlua's. `stagehand confirm` plays the rounds, all or a sample, in the game's Kahlua and names the first scenario whose fingerprint differs.
-- **Crash isolation follows the runtime.** Pure-Rust runtimes run one VM per worker thread, with panics caught per worker. The VM type need not be `Send`: luna's is not, and is pinned to its thread. A runtime with C in it (LuaJIT through `mlua`) runs one VM per worker process, so a C-side crash costs one worker, not the run. `--isolate` forces processes for any runtime.
+- **The game's changes are a separate crate.** The game's Kahlua differs from upstream: its tables are built on a Java `Map`, `next` is gone, and there are other changes. Those changes are not MIT and are not copied. A separate Project Zomboid crate reproduces them from the game's observed behaviour, checked against the game's real Kahlua.
+- **Parity check:** every hermetic round's fingerprint (a mod's own, such as ZedWatch's `fp=`) is compared with the game's real Kahlua running the same rounds. The check names the first scenario that differs.
+- **The known gap:** the game's math library calls `java.lang.Math`. On x86, `sin`, `exp` and `pow` are JIT intrinsics there and cannot be matched bit for bit without porting GPL code. `atan2` can be matched. The parity report says which scenarios differ, and why where it can tell. Mods keep their own Lua robust to last-bit differences.
+- **No C, so threads:** one interpreter per worker thread, with panics caught per worker. Stopping a run, an instruction budget, a memory count per interpreter and a call-depth limit (a Lua error, never a Rust stack overflow) let the guard reach workers.
+- **LuaJIT** is kept only as a one-off speed reference, run through its own command, never embedded.
+- **The game's Kahlua stays the judge** and the measure of in-game cost. Its runner (the game's JVM with a small Java host) is the runtime repository's too, handed to stagehand as a ready command that stagehand runs under its own guard and lock.
 
-The candidates, with what their own documentation says. None of this has been verified by running it.
-
-| Runtime | What it is | For | Against |
-|---|---|---|---|
-| [rilua](https://docs.rs/crate/rilua/latest) | pure-Rust Lua 5.1.1 interpreter, aiming at behavioural equivalence with PUC-Rio 5.1.1; zero dependencies; Linux, macOS, Windows, wasm | the closest semantics to Kahlua's of any Rust runtime; the natural base for a Kahlua twin if one is needed | young (0.1.x); its own comparison puts it at about 1.7 times slower than PUC-Rio 5.1 |
-| [luna-jit](https://docs.rs/crate/luna-jit/latest) | pure-Rust Lua 5.1 to 5.5 (5.5 primary) with a Cranelift JIT, and a zero-dependency interpreter in `luna-core` | the only pure-Rust candidate that claims speed near LuaJIT's | 5.1 is not its main dialect; its compiled loops skip the instruction budget; version numbering on docs.rs is inconsistent |
-| piccolo | pure-Rust stackless VM, no JIT | safe stack and memory model | experimental; aims at PUC-like semantics, not 5.1 or Kahlua |
-| LuaJIT through `mlua` (vendored) | C, the speed reference | fastest known (ZedWatch's arena: about 4 minutes against Kahlua's 40) | C toolchain, in-process crash risk; not Rust |
-| Kahlua (the game's, in its JVM) | the judge | exact by definition | slowest; takes the one-JVM slot |
-
-Two candidates were set aside: Lunacy (a hobby JIT) and ulua (Luau, not Lua 5.1).
-
-**How the choice is made:** run ZedWatch's arena under each candidate with the Kahlua profile. Compare its per-scenario fingerprints with Kahlua's and its wall time with Kahlua's and LuaJIT's, then do the same on the other mods' unit suites. Pick the fastest runtime whose fingerprints all match Kahlua's. LuaJIT is measured as the baseline whether or not it ships. If no pure-Rust runtime matches, fork rilua into a Kahlua twin. If rilua matches but is too slow, look at luna's JIT, or a Cranelift tier over rilua's bytecode, for the hot paths. The bake-off needs only the `Runtime` interface, the profile and the harness, so it comes early in the build.
-
-What the bake-off reads from ZedWatch's arena:
-
-- Each scenario prints a line `ARENA <name> <profile> <s>/<n> survived ... fp=<n>`. Its format and what the fingerprint hashes stay fixed.
-- With the two-worker runner these lines arrive in the order scenarios finish, not in catalog order, so the bake-off matches them by scenario name.
-- Each worker's totals arrive as `ARENA part survived=.. total=.. bites=.. bitten=.. kills=.. spawned=.. ratchet=..`, with `ARENA part-above` and `ARENA part-failed` lines alongside. ZedWatch's `lab/src/kahlua.rs` adds them up.
+What stagehand needs of the runtime's API:
+- `print` and error output delivered for each worker.
+- `interrupt()`, budgets and a memory cap.
+- Structured errors in Kahlua's own wording.
+- `check_syntax` and the globals each chunk reads and writes, for lint and packaging.
+- Globals, tables, functions and class-keyed objects from Rust, for generated game doubles that cannot invent the game's API.
+- Ordered `require` roots, including the installed game's own `media/lua`.
+- Injectable `ZombRand`, `clock` and `getTimestampMs`.
+- A worker pool sharing only `claim(name)`.
+- A Kahlua2 profile and a Project Zomboid profile.
 
 ### Repository layout (Cargo workspace, Rust-first)
 
@@ -52,7 +41,7 @@ Three crates are recommended rather than one per module, because three is the si
   - `harness`: hermetic rounds, fingerprints, ratchet, hunt, search and calibration plumbing.
   - `scenario`: the scenario model, the judge trait and runner.
   - `verify`: deadlines, markers and `report.json`.
-- The Lua runtime is not in this workspace: the `Runtime` interface, the Kahlua profile, the runtime adapters, the parity check, the bake-off and any Kahlua twin are a repository of their own (its name is still to be chosen). `stagehand` depends on it by git tag.
+- The Lua runtime is not in this workspace: the Kahlua2 port, its Project Zomboid crate, the game's Kahlua runner and the parity check are a repository of their own (its name is still to be chosen). `stagehand` depends on it by git tag.
 - `crates/cli`, the one binary.
 - `fixtures/`: the generic client and server fixture mods, written in Lua because the game runs only Lua.
 - `lua/`: the test helpers, plus game doubles generated from the game's API.
@@ -81,6 +70,8 @@ Several projects' labs, each with JVMs of several GiB, often share a machine wit
 - **One machine-wide lock:** Rust's `File::lock` (`flock` on Unix, `LockFileEx` on Windows), released by the operating system when its holder dies, so a crash never leaves a stale lock. It provides slots for the JVM count and the cores. It lives in `$XDG_RUNTIME_DIR/stagehand` on Linux (falling back to a per-user directory under the temporary folder), `$TMPDIR` on macOS, and `%LOCALAPPDATA%\stagehand\run` on Windows.
   - `extra_locks` in `machine.toml` names other projects' lock files (for example another project's own `heavy.lock`), so that `stagehand` honours them and they honour `stagehand`.
   - `stagehand hold -- <command>` runs any command under the lock and the guards. Labs written in other languages can respect the shared limits on the first day, before anything is ported.
+- **Profiles:** `[profiles.<name>]` in the user's `machine.toml` holds a kind of run to its own lines (an arena that must run while other labs hold memory, say), chosen with `hold --profile <name>`. Only the user's file can loosen the machine's limits, and only for the runs it names.
+- **A governor only its callers obey frees no memory while other labs run outside it.** `hold` grows in worth as each lab adopts it; until a lab is ported, its existing command run through `hold` (or its own lock file listed in `extra`) brings it under the same limits.
 - **A guard stop is not a loss:** a run stopped by a guard is reported as `STOPPED (memory: 7.4 GB available, below 8)`, never as a failure. Judges and baselines never count it.
 - **Never touched:** the user's own running game (`ProjectZomboid64`) and `~/Zomboid`, apart from reading the recorded terms acceptance. The guard counts the game's memory as the machine's, and only ever stops processes `stagehand` recorded starting. `stagehand` never accepts the game's terms.
 - **Sessions on Windows:** the private display (Xvfb) and OS input (`xdotool`) are X11-only, and they also work under a Wayland desktop. Input moves into the game first: the fixture drives keys, clicks and UI through the game's own input and UI objects, so OS input becomes optional. On Windows, the client window goes on a hidden desktop (`CreateDesktop`). Linux sessions come first. Unit tests, the interpreters, lint, packaging and the governor work on Windows from the start.
@@ -154,13 +145,13 @@ Several projects' labs, each with JVMs of several GiB, often share a machine wit
   1. Skeleton, governor, `hold`, discovery and verifier core.
   2. Sessions, fixtures with the registry, `send`, `stop`, and scenarios in Rust and TOML.
   3. The Kahlua runner, unit runs, generated doubles and std, `lint`, `fmt` and packaging.
-  4. The hermetic harness on the runtime repository's `Runtime` interface. The interface, profile, parity check and bake-off are built in that repository, in parallel.
+  4. The hermetic harness on the runtime repository's interpreter. The port and its parity check are built in that repository, in parallel.
   5. The facts, calibrate, tune and replay plumbing, and ZedWatch's adoption.
 
 ## Open choices
 
 1. The name: `stagehand`.
-2. The interpreter: to be chosen by the bake-off (see "The interpreter").
+2. The interpreter: a Rust port of Kahlua2 with a Project Zomboid crate (see "The interpreter"); its repository's name is still to be chosen.
 3. Machine limits: locks plus kernel scopes on many distributions and Windows, and tunable, OS-independent memory guards (see "Machine governor"). The defaults are still to be confirmed.
 4. The scenario format for the Python projects: TOML (recommended), or Lua scenario scripts run by the fixture.
 5. Hosting: public or private, under MIT like the mods.
