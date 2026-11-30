@@ -357,7 +357,8 @@ mod os {
             command.pre_exec(move || {
                 #[cfg(target_os = "linux")]
                 {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, 0, 0, 0) != 0 {
+                    // Killed, not asked: with the lab gone, nothing is left to wait out a run that ignores the request.
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                     let mut set: libc::cpu_set_t = std::mem::zeroed();

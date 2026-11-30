@@ -1,5 +1,6 @@
 name = "selftest"
 summary = "The lab's own verbs on both sides, the world's clock at a thousand times its speed, and drawing as little as the game lets it"
+keep_going = true
 
 [[step]]
 name = "the server answers"
@@ -49,6 +50,10 @@ expect = "acting eat"
 [[step]]
 send = "server stat HUNGER 0.5"
 expect = "HUNGER=0.5"
+
+[[step]]
+name = "no zombies about to begin with (a quiet world can still hold one the map placed)"
+send = "server clear 200"
 
 [[step]]
 send = "server spawn 6 0 3 shambler 1"

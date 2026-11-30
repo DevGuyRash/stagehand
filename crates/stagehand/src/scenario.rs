@@ -27,6 +27,10 @@ pub struct Scenario {
     pub name: String,
     #[serde(default)]
     pub summary: String,
+    /// Play every step even after one fails (each is judged on its own): for a smoke test whose steps do not build on
+    /// one another. A session that stopped still ends the run.
+    #[serde(default)]
+    pub keep_going: bool,
     #[serde(default, rename = "step")]
     pub steps: Vec<Step>,
 }
@@ -197,7 +201,7 @@ pub fn run(session: &mut Session, scenario: &Scenario) -> Vec<Check> {
     let mut stopped = false;
     for (i, s) in scenario.steps.iter().enumerate() {
         let name = format!("{} / {}", scenario.name, s.label(i));
-        if failed || stopped {
+        if stopped || (failed && !scenario.keep_going) {
             checks.push(Check {
                 name,
                 status: Status::NotRun,
@@ -278,5 +282,6 @@ mod tests {
         assert!(!matches(&beat, &wait("multiplier", Some(1000.0), None)));
         assert!(matches(&beat, &wait("side", None, Some("cli"))));
         assert!(!matches(&beat, &EventWait { source: Some("server".into()), ..wait("side", None, None) }));
+        assert!(selftest().keep_going, "the selftest reports every step");
     }
 }

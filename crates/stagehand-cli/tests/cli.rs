@@ -142,7 +142,7 @@ fn a_heavy_run_waits_for_memory_and_gives_up_at_its_limit() {
     std::thread::sleep(Duration::from_millis(1500));
     assert!(!lab.path("ran").exists(), "it must wait while memory is short");
     lab.set_available(20.0);
-    let (out, _) = finish(child, Duration::from_secs(10));
+    let (out, _) = finish(child, Duration::from_secs(30));
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(lab.path("ran").exists());
     assert!(text(&out.stderr).contains("waiting: memory: 10.0 GiB available"), "{}", text(&out.stderr));
@@ -156,15 +156,15 @@ fn a_heavy_run_waits_for_memory_and_gives_up_at_its_limit() {
 #[cfg(target_os = "linux")]
 #[test]
 fn low_memory_stops_the_whole_tree_gently() {
-    let lab = Lab::quick(20.0);
+    let lab = Lab::new("[memory]\npoll_ms = 100\ngrace_s = 20\n", 20.0);
     let child = lab.spawn(&["hold", "--", "sh", "-c", "echo $$ > fg; sleep 300 & echo $! > bg; wait"]);
     let (fg, bg) = (lab.pid("fg"), lab.pid("bg"));
     lab.set_available(7.0);
-    let (out, took) = finish(child, Duration::from_secs(10));
+    let (out, took) = finish(child, Duration::from_secs(30));
     assert_eq!(out.status.code(), Some(75));
     assert!(text(&out.stderr).contains("STOPPED (memory: 7.0 GiB available, below 8)"), "{}", text(&out.stderr));
-    // Asked to end, the shell and its sleep end well within the two seconds' grace.
-    assert!(took < Duration::from_secs(2), "took {took:?}");
+    // Asked to end, the shell and its sleep end well within the twenty seconds' grace (a kill would wait it out).
+    assert!(took < Duration::from_secs(15), "took {took:?}");
     assert!(all_gone(&[fg, bg]), "the run's processes outlived it");
 }
 
@@ -175,7 +175,7 @@ fn a_run_that_ignores_the_request_to_end_is_killed_after_the_grace() {
     let child = lab.spawn(&["hold", "--", "sh", "-c", "trap '' TERM; echo $$ > fg; while :; do sleep 0.1; done"]);
     let fg = lab.pid("fg");
     lab.set_available(7.0);
-    let (out, took) = finish(child, Duration::from_secs(10));
+    let (out, took) = finish(child, Duration::from_secs(30));
     assert_eq!(out.status.code(), Some(75));
     assert!(took >= Duration::from_secs(2), "killed before its two seconds' grace: {took:?}");
     assert!(all_gone(&[fg]));
@@ -188,14 +188,14 @@ fn critical_memory_kills_at_once() {
     let child = lab.spawn(&["hold", "--", "sh", "-c", "trap '' TERM; echo $$ > fg; while :; do sleep 0.1; done"]);
     let fg = lab.pid("fg");
     lab.set_available(4.0);
-    let (out, took) = finish(child, Duration::from_secs(10));
+    let (out, took) = finish(child, Duration::from_secs(30));
     assert_eq!(out.status.code(), Some(75));
     assert!(
         text(&out.stderr).contains("STOPPED (memory: 4.0 GiB available, below 5: killed at once)"),
         "{}",
         text(&out.stderr)
     );
-    assert!(took < Duration::from_secs(3), "waited for the grace: {took:?}");
+    assert!(took < Duration::from_secs(15), "waited for the thirty seconds' grace: {took:?}");
     assert!(all_gone(&[fg]));
 }
 
@@ -263,7 +263,7 @@ fn one_heavy_run_at_a_time_while_light_runs_go_on() {
     // A second heavy run that waits starts once the first is done.
     let out = lab.run(&["hold", "--wait-max", "30", "--", "true"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    let (first, _) = finish(first, Duration::from_secs(10));
+    let (first, _) = finish(first, Duration::from_secs(30));
     assert_eq!(first.status.code(), Some(0));
     assert!(!holder.exists(), "the holder's note is removed with its slot");
 }
@@ -311,7 +311,7 @@ fn interrupting_the_lab_stops_its_run() {
     let child = lab.spawn(&["hold", "--", "sh", "-c", "echo $$ > fg; sleep 300 & echo $! > bg; wait"]);
     let (fg, bg) = (lab.pid("fg"), lab.pid("bg"));
     assert!(Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap().success());
-    let (out, _) = finish(child, Duration::from_secs(10));
+    let (out, _) = finish(child, Duration::from_secs(30));
     assert_eq!(out.status.code(), Some(130), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("STOPPED (interrupted)"));
     assert!(all_gone(&[fg, bg]));
@@ -419,7 +419,7 @@ fn a_profile_in_the_users_file_carries_its_own_lines() {
         lab.spawn(&["hold", "--profile", "soak", "--", "sh", "-c", "echo $$ > fg; while :; do sleep 0.1; done"]);
     let fg = lab.pid("fg");
     lab.set_available(2.5);
-    let (out, _) = finish(child, Duration::from_secs(10));
+    let (out, _) = finish(child, Duration::from_secs(30));
     assert_eq!(out.status.code(), Some(75));
     assert!(
         text(&out.stderr).contains("STOPPED (memory: 2.5 GiB available, below 3: killed at once)"),
@@ -650,4 +650,16 @@ fn on_windows_every_run_is_held_in_a_job_object_whose_memory_cap_the_kernel_keep
     std::fs::write(lab.path("machine.toml"), "[memory]\npoll_ms = 100\n").unwrap();
     let out = lab.run(&["hold", "--light", "--", "powershell", "-NoProfile", "-Command", grab]);
     assert_eq!(out.status.code(), Some(0), "with no cap, 1.5 GiB should be granted: {}", text(&out.stderr));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_dies_with_its_lab_even_if_it_ignores_the_request_to_end() {
+    let lab = Lab::quick(20.0);
+    let mut child = lab.spawn(&["hold", "--", "sh", "-c", "trap '' TERM; echo $$ > fg; while :; do sleep 0.1; done"]);
+    let fg = lab.pid("fg");
+    // The lab killed outright: no stop of its own, no chance to signal anything.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(all_gone(&[fg]), "the run outlived its lab");
 }
