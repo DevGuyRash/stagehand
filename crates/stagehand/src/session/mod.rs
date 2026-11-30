@@ -761,12 +761,29 @@ impl Session {
 
     /// The world's clock speed: the server's own `setTimeSpeed` (no ceiling; the clients follow), confirmed by what the
     /// server's clock then reports.
+    ///
+    /// The server carries the command out on its own loop, which at a high speed takes seconds a frame: the clock is
+    /// read until it says that speed (its `true=` within a factor of two) or 30 s have passed, and the last reading is
+    /// the answer either way.
     pub fn speed(&mut self, multiplier: u64) -> Result<Ack> {
         self.console(&format!("setTimeSpeed {multiplier}"))?;
-        std::thread::sleep(Duration::from_millis(300));
-        let ack = self.send(Side::Server, "clock", Duration::from_secs(30))?;
-        self.log.emit("lab", "speed", json!({ "asked": multiplier, "clock": ack.result }));
-        Ok(ack)
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let started = Instant::now();
+        loop {
+            let ack = self.send(Side::Server, "clock", Duration::from_secs(30))?;
+            let reported =
+                ack.result.split_whitespace().find_map(|w| w.strip_prefix("true=")).and_then(|v| v.parse::<f64>().ok());
+            let there = reported.is_some_and(|r| r >= multiplier as f64 / 2.0 && r <= multiplier as f64 * 2.0);
+            if there || Instant::now() > deadline {
+                self.log.emit(
+                    "lab",
+                    "speed",
+                    json!({ "asked": multiplier, "clock": ack.result, "reached": there, "after_ms": started.elapsed().as_millis() as u64 }),
+                );
+                return Ok(ack);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
 
     /// Serve other stagehand processes' requests (`<evidence>/control/*.req`, each `<target> <line>`, target `server`,
