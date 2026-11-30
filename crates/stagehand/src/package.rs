@@ -15,6 +15,9 @@ pub struct Project {
     pub mod_: ModSection,
     #[serde(default)]
     pub package: PackageSection,
+    /// The mod's hermetic simulation, if it has one.
+    #[serde(default)]
+    pub sim: Option<crate::sim::SimSection>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

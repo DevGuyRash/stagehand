@@ -663,3 +663,334 @@ fn a_run_dies_with_its_lab_even_if_it_ignores_the_request_to_end() {
     child.wait().unwrap();
     assert!(all_gone(&[fg]), "the run outlived its lab");
 }
+
+/// A small world for the simulation's tests, in upstream Kahlua2's environment (no game needed). What each scenario
+/// does in a round is written out in `rules`, so every expected tally below is worked out from it by hand: `flaky`
+/// loses every round whose number leaves 2 when divided by 3 (2, 5, 8, 11, ...).
+const WORLD: &str = r#"
+local World = {}
+World.scenarios = { "steady", "flaky", { name = "drawn", draws = 3 } }
+local rules = {
+    steady = function(round) return true end,
+    flaky = function(round) return round % 3 ~= 2 end,
+    drawn = function(round) return true end,
+}
+function World.play(scenario, round, settings)
+    local name = type(scenario) == "table" and scenario.name or scenario
+    local draws = {}
+    for i = 1, 3 do draws[i] = ZombRand(1000) end
+    if settings.broken == name then error("no zombie here") end
+    if settings.spin == name then while true do end end
+    return { passed = rules[name](round), fingerprint = table.concat(draws, "-"), metrics = { kills = 2 } }
+end
+return World
+"#;
+
+fn sim_project(lab: &Lab, module: &str, environment: &str) -> PathBuf {
+    let root = lab.path("proj");
+    std::fs::create_dir_all(root.join("sim")).unwrap();
+    std::fs::create_dir_all(root.join("mod")).unwrap();
+    std::fs::write(
+        root.join("stagehand.toml"),
+        format!(
+            "[mod]\nsource = \"mod\"\n\n[sim]\nmodule = \"World\"\nroots = [\"sim\"]\nenvironment = \"{environment}\"\nrounds = 6\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(root.join("sim/World.lua"), module).unwrap();
+    root
+}
+
+fn sim(lab: &Lab, root: &Path, evidence: &str, args: &[&str]) -> Output {
+    lab.cmd().arg("sim").arg("--root").arg(root).arg("--evidence").arg(lab.path(evidence)).args(args).output().unwrap()
+}
+
+fn report_of(lab: &Lab, evidence: &str) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(lab.path(evidence).join("report.json")).unwrap()).unwrap()
+}
+
+fn sim_json(lab: &Lab, evidence: &str) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(lab.path(evidence).join("sim.json")).unwrap()).unwrap()
+}
+
+/// The fingerprint `sim.json` holds for a scenario's round.
+fn fingerprint(record: &serde_json::Value, scenario: &str, round: u64) -> String {
+    record["rounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["scenario"] == scenario && r["round"] == round)
+        .and_then(|r| r["fingerprint"].as_str())
+        .unwrap_or_else(|| panic!("no fingerprint for {scenario} round {round}"))
+        .to_string()
+}
+
+#[test]
+fn a_simulation_is_held_to_its_record_and_records_anew() {
+    let lab = Lab::quick(20.0);
+    let root = sim_project(&lab, WORLD, "kahlua2");
+    // No record yet: every round must pass, and flaky loses rounds 2 and 5 of 0 to 5.
+    let out = sim(&lab, &root, "e1", &[]);
+    assert_eq!(out.status.code(), Some(1), "{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("FAILED   flaky 4/6 passed, recorded 6; lost round 2, 5"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(text(&out.stdout).contains("sim: 16/18 rounds passed in 3 scenarios (held to the record)"));
+    assert!(text(&out.stdout).contains("sim: metrics summed over the rounds: kills=36"), "{}", text(&out.stdout));
+    assert_eq!(report_of(&lab, "e1")["checks"][0]["name"], "workers");
+    assert!(lab.path("e1/report.md").exists() && lab.path("e1/sim.log").exists());
+
+    // Recording keeps what was measured, and the run is held to it.
+    let out = sim(&lab, &root, "e2", &["--record"]);
+    assert_eq!(out.status.code(), Some(0), "{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(text(&out.stdout).contains("steady: 6; flaky: 4; drawn: 6"), "{}", text(&out.stdout));
+    let baseline = std::fs::read_to_string(root.join("sim-baseline.toml")).unwrap();
+    assert!(baseline.contains("rounds = 6") && baseline.contains("flaky = 4"), "{baseline}");
+    assert_eq!(sim(&lab, &root, "e3", &[]).status.code(), Some(0));
+
+    // Doing better passes and says so; doing worse than the record fails.
+    std::fs::write(root.join("sim/World.lua"), WORLD.replace("return round % 3 ~= 2", "return round ~= 5")).unwrap();
+    let out = sim(&lab, &root, "e4", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("sim: above the record: flaky (5, recorded 4)"), "{}", text(&out.stdout));
+    std::fs::write(
+        root.join("sim/World.lua"),
+        WORLD.replace("steady = function(round) return true", "steady = function(round) return round ~= 1"),
+    )
+    .unwrap();
+    let out = sim(&lab, &root, "e5", &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("FAILED   steady 5/6 passed, recorded 6; lost round 1"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(text(&out.stdout).contains("sim: below the record: steady (5, recorded 6)"), "{}", text(&out.stdout));
+}
+
+#[test]
+fn off_the_record_every_round_must_pass() {
+    let lab = Lab::quick(20.0);
+    let root = sim_project(&lab, WORLD, "kahlua2");
+    // Rounds 0 and 1: flaky loses neither.
+    let out = sim(&lab, &root, "e1", &["--rounds", "2"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("6/6 rounds passed in 3 scenarios (every round must pass)"),
+        "{}",
+        text(&out.stdout)
+    );
+    // Round 2 alone: flaky loses it.
+    let out = sim(&lab, &root, "e2", &["--first", "2", "--rounds", "1", "--only", "fla"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("FAILED   flaky 0/1 passed; lost round 2"), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("in 1 scenario (every"),
+        "only the scenarios --only names: {}",
+        text(&out.stdout)
+    );
+}
+
+#[test]
+fn the_hunt_keeps_the_rounds_it_finds_lost_and_every_plain_run_plays_them() {
+    let lab = Lab::quick(20.0);
+    let root = sim_project(&lab, WORLD, "kahlua2");
+    assert_eq!(sim(&lab, &root, "e1", &["--record"]).status.code(), Some(0));
+    // Rounds 6 to 11 past the record's six: flaky loses 8 and 11.
+    let out = sim(&lab, &root, "e2", &["--hunt", "6", "--record"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("sim: hunt: 2 of 18 new rounds lost (from round 6)"), "{}", text(&out.stdout));
+    let baseline = std::fs::read_to_string(root.join("sim-baseline.toml")).unwrap();
+    assert_eq!(baseline.matches("[[hunted]]").count(), 2, "{baseline}");
+    assert!(baseline.contains("round = 8") && baseline.contains("round = 11"), "{baseline}");
+
+    // A plain run plays them, open targets that do not fail it.
+    let out = sim(&lab, &root, "e3", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let hunted = report_of(&lab, "e3")["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "hunted rounds")
+        .cloned()
+        .unwrap();
+    assert_eq!(hunted["detail"], "0/2 passed");
+    fingerprint(&sim_json(&lab, "e3"), "flaky", 8);
+
+    // Once one passes and is recorded as passed, losing it again fails a plain run.
+    let better = WORLD.replace("return round % 3 ~= 2", "return round == 8 or round % 3 ~= 2");
+    std::fs::write(root.join("sim/World.lua"), &better).unwrap();
+    let out = sim(&lab, &root, "e4", &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let checks = report_of(&lab, "e4")["checks"].clone();
+    let hunted = checks.as_array().unwrap().iter().find(|c| c["name"] == "hunted rounds").unwrap();
+    assert!(
+        hunted["detail"].as_str().unwrap().contains("now passed (`stagehand sim --record` keeps it): flaky round 8")
+    );
+    assert_eq!(sim(&lab, &root, "e5", &["--record"]).status.code(), Some(0));
+    std::fs::write(root.join("sim/World.lua"), WORLD).unwrap();
+    let out = sim(&lab, &root, "e6", &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("lost again, recorded as passed: flaky round 8"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn a_round_plays_the_same_on_any_worker_and_runs_compare_round_by_round() {
+    let lab = Lab::quick(20.0);
+    let root = sim_project(&lab, WORLD, "kahlua2");
+    assert_eq!(sim(&lab, &root, "one", &["--only", "steady", "--workers", "1"]).status.code(), Some(0));
+    let out = lab
+        .cmd()
+        .arg("sim")
+        .arg("--root")
+        .arg(&root)
+        .arg("--evidence")
+        .arg(lab.path("three"))
+        .args(["--only", "steady", "--workers", "3", "--compare"])
+        .arg(lab.path("one"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let compare = report_of(&lab, "three")["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "compare")
+        .cloned()
+        .unwrap();
+    assert_eq!(compare["status"], "PASSED");
+    assert!(
+        compare["detail"].as_str().unwrap().starts_with("6 rounds compared with a kahlua2 run (all the same)"),
+        "{compare}"
+    );
+
+    // One round alone draws what it drew among the others.
+    assert_eq!(
+        sim(&lab, &root, "alone", &["--only", "steady", "--first", "4", "--rounds", "1"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(fingerprint(&sim_json(&lab, "alone"), "steady", 4), fingerprint(&sim_json(&lab, "one"), "steady", 4));
+
+    // Another seed draws other numbers, and the comparison names where they first differ.
+    let out = lab
+        .cmd()
+        .arg("sim")
+        .arg("--root")
+        .arg(&root)
+        .arg("--evidence")
+        .arg(lab.path("seeded"))
+        .args(["--only", "steady", "--seed", "9", "--compare"])
+        .arg(lab.path("one"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("FAILED   compare 6 rounds compared with a kahlua2 run (1 scenario differs): steady (first at round 0: fingerprint"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn a_round_that_raises_fails_with_its_message_and_the_rest_play_on() {
+    let lab = Lab::quick(20.0);
+    let root = sim_project(&lab, WORLD, "kahlua2");
+    let out = sim(&lab, &root, "e1", &["--set", "broken=drawn", "--only", "d"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("FAILED   drawn 0/6 passed; lost round 0, 1, 2, 3, 4, 5; round 0 raised: "), "{stderr}");
+    assert!(stderr.contains("no zombie here"), "{stderr}");
+    let out = sim(&lab, &root, "e2", &["--set", "broken=drawn"]);
+    let report = report_of(&lab, "e2");
+    let steady = report["checks"].as_array().unwrap().iter().find(|c| c["name"] == "steady").cloned().unwrap();
+    assert_eq!(steady["status"], "PASSED", "the other scenarios played on: {}", text(&out.stderr));
+}
+
+#[test]
+fn a_module_that_is_not_a_simulation_fails_the_workers_check_with_why() {
+    let lab = Lab::quick(20.0);
+    let root = sim_project(&lab, "return { scenarios = { 'a' } }", "kahlua2");
+    let out = sim(&lab, &root, "e1", &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains(
+            "FAILED   workers worker 0 ended with error: stagehand sim: the simulation module must return a table"
+        ),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn a_simulation_whose_play_keeps_state_between_rounds_fails_and_says_so() {
+    let lab = Lab::quick(20.0);
+    let module = "local n = 0\nreturn { scenarios = { 'a' }, play = function() n = n + 1 return { passed = true, fingerprint = n } end }";
+    let root = sim_project(&lab, module, "kahlua2");
+    let out = sim(&lab, &root, "e1", &["--workers", "1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("a round 0 went another way when its worker played it again after 5 other rounds"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn a_module_with_no_scenarios_never_records_over_the_baseline() {
+    let lab = Lab::quick(20.0);
+    let root = sim_project(&lab, WORLD, "kahlua2");
+    assert_eq!(sim(&lab, &root, "e1", &["--record"]).status.code(), Some(0));
+    let before = std::fs::read_to_string(root.join("sim-baseline.toml")).unwrap();
+    std::fs::write(root.join("sim/World.lua"), "return { scenarios = {}, play = function() return true end }").unwrap();
+    let out = sim(&lab, &root, "e2", &["--record"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("the module lists no scenarios"), "{}", text(&out.stderr));
+    assert_eq!(std::fs::read_to_string(root.join("sim-baseline.toml")).unwrap(), before);
+}
+
+#[test]
+fn a_simulation_past_its_limits_is_stopped() {
+    let lab = Lab::quick(20.0);
+    let root = sim_project(&lab, WORLD, "kahlua2");
+    // A worker past its instructions is that worker's failure, named.
+    let out = sim(&lab, &root, "e1", &["--set", "spin=steady", "--only", "steady", "--instructions", "200000"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("ended with limit"), "{}", text(&out.stderr));
+    // A run still going at its deadline is the guard's to stop: STOPPED, not the mod's failure.
+    let started = Instant::now();
+    let out = sim(&lab, &root, "e2", &["--set", "spin=steady", "--only", "steady", "--deadline", "2"]);
+    assert_eq!(out.status.code(), Some(75), "{}", text(&out.stderr));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(report_of(&lab, "e2")["checks"][0]["status"], "STOPPED");
+}
+
+#[test]
+fn a_simulation_waits_for_room_like_any_heavy_run() {
+    let lab = Lab::quick(3.0);
+    let root = sim_project(&lab, WORLD, "kahlua2");
+    let out = sim(&lab, &root, "e1", &["--no-wait"]);
+    assert_eq!(out.status.code(), Some(75), "{}", text(&out.stderr));
+    assert_eq!(report_of(&lab, "e1")["checks"][0]["status"], "NOT RUN");
+}
+
+#[test]
+fn the_pz_environment_is_the_games_own_kahlua() {
+    let lab = Lab::quick(20.0);
+    // Only where the game is installed (CI has none).
+    if !lab.cmd().arg("game").output().unwrap().status.success() {
+        eprintln!("skipped: no installed game");
+        return;
+    }
+    // The game's Kahlua makes the negation of 0 into 0, so 1 / -z is inf there and -inf in upstream Kahlua2.
+    let module = "return { scenarios = { 'zero' }, play = function() local z = 0 return 1 / (-z) == math.huge end }";
+    let root = sim_project(&lab, module, "pz");
+    let out = sim(&lab, &root, "pz", &["--rounds", "1"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let record = sim_json(&lab, "pz");
+    assert_eq!(record["environment"], "pz");
+    let detail = record["environment_detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("pz: the game's Kahlua from") && detail.contains("stdlib.lua is the one checked"),
+        "{detail}"
+    );
+    let root = sim_project(&lab, module, "kahlua2");
+    assert_eq!(sim(&lab, &root, "k2", &["--rounds", "1"]).status.code(), Some(1));
+}

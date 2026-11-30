@@ -11,9 +11,11 @@ publish = false
 [dependencies]
 anyhow = "1.0.105"
 full_moon = { version = "2.2.0", default-features = false }
+kahlua = { git = "https://github.com/DevGuyRash/kahlua-rs", rev = "ed9b978a0a1664c90c5f30fed1c72aee47c3253c" }
+kahlua-pz = { git = "https://github.com/DevGuyRash/kahlua-rs", rev = "ed9b978a0a1664c90c5f30fed1c72aee47c3253c" }
 selene-lib = { version = "0.31.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 serde_yaml = "0.9.16"
 sha2 = "0.11.2"
 stylua = { version = "2.6.0", default-features = false }
@@ -28,4 +30,5 @@ libc = "0.2.191"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
+kahlua-java = { git = "https://github.com/DevGuyRash/kahlua-rs", rev = "ed9b978a0a1664c90c5f30fed1c72aee47c3253c" }
 tempfile = "3.27.0"

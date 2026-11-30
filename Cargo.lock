@@ -613,6 +613,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "kahlua"
+version = "0.1.0"
+source = "git+https://github.com/DevGuyRash/kahlua-rs?rev=ed9b978a0a1664c90c5f30fed1c72aee47c3253c#ed9b978a0a1664c90c5f30fed1c72aee47c3253c"
+dependencies = [
+ "kahlua-compiler",
+ "kahlua-java",
+]
+
+[[package]]
+name = "kahlua-compiler"
+version = "0.1.0"
+source = "git+https://github.com/DevGuyRash/kahlua-rs?rev=ed9b978a0a1664c90c5f30fed1c72aee47c3253c#ed9b978a0a1664c90c5f30fed1c72aee47c3253c"
+dependencies = [
+ "kahlua-java",
+]
+
+[[package]]
+name = "kahlua-java"
+version = "0.1.0"
+source = "git+https://github.com/DevGuyRash/kahlua-rs?rev=ed9b978a0a1664c90c5f30fed1c72aee47c3253c#ed9b978a0a1664c90c5f30fed1c72aee47c3253c"
+
+[[package]]
+name = "kahlua-pz"
+version = "0.1.0"
+source = "git+https://github.com/DevGuyRash/kahlua-rs?rev=ed9b978a0a1664c90c5f30fed1c72aee47c3253c#ed9b978a0a1664c90c5f30fed1c72aee47c3253c"
+dependencies = [
+ "kahlua",
+ "kahlua-java",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -984,6 +1015,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "full_moon 2.2.0",
+ "kahlua",
+ "kahlua-java",
+ "kahlua-pz",
  "libc",
  "selene-lib",
  "serde",

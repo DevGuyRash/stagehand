@@ -144,6 +144,77 @@ enum Cmd {
         #[command(flatten)]
         session: SessionArgs,
     },
+    /// Play the mod's hermetic simulation (`[sim]` in stagehand.toml) in kahlua-rs: every scenario round by round in
+    /// worker threads, each round reseeded, judged against the baseline file's record. Writes sim.json, report.json and
+    /// report.md. Exits 0 when every check passed, 1 when one failed, 75 when it did not run or the guard stopped it.
+    Sim {
+        #[command(flatten)]
+        sim: SimArgs,
+    },
+    /// The child process `sim` starts under the machine's guard (not for use by hand).
+    #[command(hide = true)]
+    SimWorker {
+        #[arg(long)]
+        spec: PathBuf,
+    },
+}
+
+#[derive(clap::Args)]
+struct SimArgs {
+    /// The project's root (the folder with stagehand.toml).
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// The run's evidence folder (it must not exist yet; default: .lab/sim-<time> in the root).
+    #[arg(long)]
+    evidence: Option<PathBuf>,
+    /// Only the scenarios whose name holds this text.
+    #[arg(long)]
+    only: Option<String>,
+    /// Rounds per scenario (default: the baseline's). Any other than the baseline's, or a --first, --seed or --set,
+    /// makes a run in which every round must pass, instead of one held to the record.
+    #[arg(long)]
+    rounds: Option<u64>,
+    /// The first round (default 0).
+    #[arg(long)]
+    first: Option<u64>,
+    /// Search the N rounds past the recorded ones for rounds the mod loses (with --record, keep them in the baseline,
+    /// where every plain run then plays them).
+    #[arg(long, conflicts_with_all = ["rounds", "first"])]
+    hunt: Option<u64>,
+    /// The run's seed (default: stagehand.toml's).
+    #[arg(long)]
+    seed: Option<u32>,
+    /// A setting handed to the module's `play` in its third argument, KEY=VALUE; repeat for more.
+    #[arg(long = "set")]
+    set: Vec<String>,
+    /// Write what the run measured into the baseline file.
+    #[arg(long)]
+    record: bool,
+    /// Another run's sim.json (or its evidence folder): every round both played must have the same outcome,
+    /// fingerprint and metrics.
+    #[arg(long)]
+    compare: Option<PathBuf>,
+    /// Worker threads (default: one per core the machine's configuration gives the lab).
+    #[arg(long)]
+    workers: Option<usize>,
+    /// The folder holding projectzomboid.jar, for the pz environment (default: $PZ_GAME_DIR, then the Steam libraries).
+    #[arg(long)]
+    game: Option<PathBuf>,
+    /// Stop a worker after this many VM instructions.
+    #[arg(long)]
+    instructions: Option<u64>,
+    /// Hold the run to this profile of the machine's configuration.
+    #[arg(long)]
+    profile: Option<String>,
+    /// Fail at once (75, NOT RUN) instead of waiting for a heavy slot and memory.
+    #[arg(long, conflicts_with = "wait_max")]
+    no_wait: bool,
+    /// Wait at most this many seconds for a heavy slot and memory.
+    #[arg(long)]
+    wait_max: Option<u64>,
+    /// Stop the run if it is still going after this many seconds.
+    #[arg(long)]
+    deadline: Option<u64>,
 }
 
 #[derive(clap::Args)]
@@ -263,6 +334,11 @@ fn run(cli: Cli) -> Result<i32> {
             play(&session, &scenarios)
         }
         Cmd::Selftest { session } => play(&session, &[stagehand::scenario::selftest()]),
+        Cmd::Sim { sim: args } => sim(&args),
+        Cmd::SimWorker { spec } => {
+            let spec = stagehand::sim::worker::WorkerSpec::read(&spec)?;
+            Ok(if stagehand::sim::worker::work(&spec)? { 0 } else { 1 })
+        }
         Cmd::Package { root } => {
             let m = stagehand::package::build(&root)?;
             println!("package: {} ({} files) sha256 {}", m.zip, m.files.len(), m.zip_sha256);
@@ -375,6 +451,71 @@ fn hold(
             eprintln!("stagehand: STOPPED ({stop})");
             if stop == machine::Stop::Interrupted { 130 } else { TEMPFAIL }
         }
+    })
+}
+
+fn sim(a: &SimArgs) -> Result<i32> {
+    use stagehand::verify::Status;
+    let (config, _) = Config::load()?;
+    let config = match &a.profile {
+        Some(name) => config.with_profile(name)?,
+        None => config,
+    };
+    guard::catch_interrupts();
+    let mut set = Vec::new();
+    for kv in &a.set {
+        let (k, v) = kv.split_once('=').ok_or_else(|| anyhow::anyhow!("--set is KEY=VALUE"))?;
+        set.push((k.to_string(), v.to_string()));
+    }
+    let options = stagehand::sim::Options {
+        root: a.root.clone(),
+        evidence: a.evidence.clone(),
+        only: a.only.clone(),
+        rounds: a.rounds,
+        first: a.first,
+        hunt: a.hunt,
+        seed: a.seed,
+        set,
+        record: a.record,
+        compare: a.compare.clone(),
+        workers: a.workers,
+        game: a.game.clone(),
+        instructions: a.instructions,
+        wait: if a.no_wait {
+            Wait::No
+        } else if let Some(s) = a.wait_max {
+            Wait::Up(Duration::from_secs(s))
+        } else {
+            Wait::from_config(&config)
+        },
+        deadline: a.deadline.map(Duration::from_secs),
+    };
+    let mut worker = Command::new(std::env::current_exe()?);
+    worker.arg("sim-worker");
+    let finished = stagehand::sim::run(&options, &config, worker, |note| eprintln!("stagehand: {note}"))?;
+    for check in finished.report.checks.iter().filter(|c| c.status != Status::Passed) {
+        eprintln!("{:<8} {} {}", check.status.word(), check.name, check.detail);
+    }
+    for line in &finished.summary {
+        println!("{line}");
+    }
+    if let Some((path, changes)) = &finished.recorded {
+        if changes.is_empty() {
+            println!("sim: the record in {} already holds what this run measured", path.display());
+        } else {
+            println!("sim: recorded in {}: {}", path.display(), changes.join("; "));
+        }
+    }
+    println!("sim: report in {}", finished.dir.join("report.md").display());
+    let report = &finished.report;
+    Ok(if report.passed() {
+        0
+    } else if report.count(Status::Failed) > 0 {
+        1
+    } else if finished.interrupted {
+        130
+    } else {
+        TEMPFAIL
     })
 }
 
