@@ -132,8 +132,13 @@ struct Shared {
     acks: HashMap<(String, u64), (bool, String, String)>,
     ready: HashMap<String, String>,
     flags: HashSet<(String, &'static str)>,
+    /// A side's own fatal error while loading (its console's line), which no amount of waiting mends.
+    fatal: HashMap<String, String>,
     stopped: Option<String>,
 }
+
+/// The game's own words for a load it has given up on: once one is in a side's console, it will not come up.
+const FATAL: &[&str] = &["GameLoadingState$1.run> Exception thrown", "Timed out waiting for the server"];
 
 type State = Arc<(Mutex<Shared>, Condvar)>;
 /// The process groups a session started: each leader's number and the time the kernel started it.
@@ -332,6 +337,13 @@ fn read_line(source: &str, line: &str, log: &EventLog, state: &State) {
     }
     if line.contains("exit zombie.gameStates.LoadingQueueState") {
         flag("loaded");
+    }
+    if FATAL.iter().any(|f| line.contains(f)) {
+        log.emit(source, "fatal", json!({ "line": line }));
+        if let Ok(mut s) = lock.lock() {
+            s.fatal.entry(source.to_string()).or_insert_with(|| line.to_string());
+        }
+        signal.notify_all();
     }
     if line.contains("Exception") || line.contains("ERROR:") || line.contains("STACK TRACE") {
         log.emit(source, "error", json!({ "line": line }));
@@ -681,6 +693,9 @@ impl Session {
                 Side::Server => s.flags.contains(&(source.clone(), "started")).then(|| "started".to_string()),
                 Side::Client(_) => s.ready.get(&source).cloned(),
             });
+            if let Some(line) = self.state.0.lock().ok().and_then(|s| s.fatal.get(&side.source()).cloned()) {
+                bail!("{what}: the game gave up loading: {}", line.trim());
+            }
             if let Ok(status) = up {
                 self.log.emit("lab", "up", json!({ "what": what, "after_ms": started.elapsed().as_millis() as u64 }));
                 return Ok(status);
@@ -1046,4 +1061,32 @@ pub fn stop_recorded(dir: &Path) -> Result<Vec<u32>> {
         }
     }
     Ok(stopped.into_iter().map(|(p, _)| p).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_games_own_give_up_while_loading_is_fatal_and_an_answer_is_heard() {
+        let dir = std::env::temp_dir().join(format!("stagehand-session-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = EventLog::create(&dir.join("events.jsonl")).unwrap();
+        let state: State = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
+        // As selftest-6's client wrote them.
+        read_line("client0", "LOG  : General      f:0 st:0> Waiting for the server to send player data", &log, &state);
+        assert!(state.0.lock().unwrap().fatal.is_empty());
+        read_line("client0", "ERROR: General      f:0 st:0> GameLoadingState$1.run> Exception thrown", &log, &state);
+        read_line("server", "LOG  : Lua          f:1 st:5> [STAGEHAND] ACK 42 ok ping pong server", &log, &state);
+        let s = state.0.lock().unwrap();
+        assert!(s.fatal["client0"].contains("GameLoadingState$1.run> Exception thrown"));
+        assert_eq!(
+            s.acks.get(&("server".to_string(), 42)),
+            Some(&(true, "ping".to_string(), "pong server".to_string()))
+        );
+        drop(s);
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(events.contains(r#""kind":"fatal""#) && events.contains(r#""kind":"ack""#), "{events}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

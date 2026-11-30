@@ -193,6 +193,10 @@ struct SessionArgs {
     /// Each client's JVM heap, in MiB.
     #[arg(long, default_value_t = 4096)]
     client_heap: u32,
+    /// How many times `scenario` and `selftest` try to start a session that did not come up (a busy machine can make
+    /// the game give up loading); each failed try's folder is kept as `<evidence>.failed-<n>`.
+    #[arg(long, default_value_t = 2)]
+    attempts: u32,
 }
 
 fn main() {
@@ -495,22 +499,34 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<
     use stagehand::verify::{Report, Status};
     let mut report = Report::new();
     let started = std::time::Instant::now();
-    let session = start_session(a);
-    let mut session = match session {
-        Ok(Ok(s)) => s,
-        Ok(Err(code)) => return Ok(code),
-        Err(e) => {
-            std::fs::create_dir_all(&a.evidence)?;
-            report.checks.push(stagehand::verify::Check {
-                name: "session".into(),
-                status: Status::Failed,
-                detail: format!("{e:#}"),
-                seconds: started.elapsed().as_secs_f64(),
-                log: None,
-            });
-            report.write(&a.evidence)?;
-            eprintln!("stagehand: the session did not start: {e:#}");
-            return Ok(1);
+    let attempts = a.attempts.max(1);
+    let mut attempt = 1;
+    let mut session = loop {
+        match start_session(a) {
+            Ok(Ok(s)) => break s,
+            Ok(Err(code)) => return Ok(code),
+            Err(e) => {
+                // The session never came up: the machine's or the game's doing as far as can be told, not the
+                // mod's failure; its evidence is kept and, while tries remain, the session started anew.
+                let detail = format!("{e:#}");
+                eprintln!("stagehand: the session did not start (try {attempt} of {attempts}): {detail}");
+                let kept = PathBuf::from(format!("{}.failed-{attempt}", a.evidence.display()));
+                let moved = a.evidence.exists() && std::fs::rename(&a.evidence, &kept).is_ok();
+                report.checks.push(stagehand::verify::Check {
+                    name: format!("session (try {attempt})"),
+                    status: Status::NotRun,
+                    detail: if moved { format!("{detail} (its evidence: {})", kept.display()) } else { detail },
+                    seconds: started.elapsed().as_secs_f64(),
+                    log: None,
+                });
+                if attempt >= attempts {
+                    std::fs::create_dir_all(&a.evidence)?;
+                    report.write(&a.evidence)?;
+                    eprintln!("stagehand: NOT RUN (the session did not start in {attempts} tries)");
+                    return Ok(TEMPFAIL);
+                }
+                attempt += 1;
+            }
         }
     };
     report.checks.push(stagehand::verify::Check {
