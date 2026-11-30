@@ -642,15 +642,12 @@ fn on_windows_every_run_is_held_in_a_job_object_whose_memory_cap_the_kernel_keep
     let out = lab.run(&["hold", "--light", "--", "cmd", "/c", "exit", "3"]);
     assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("hard: job object (memory 0.75 GiB) and the watchdog"), "{}", text(&out.stderr));
-    // 2 GiB, which the runner has, is refused inside the job.
-    let out = lab.run(&[
-        "hold",
-        "--light",
-        "--",
-        "powershell",
-        "-NoProfile",
-        "-Command",
-        "$b = New-Object byte[] (2GB); exit 0",
-    ]);
-    assert_ne!(out.status.code(), Some(0), "the job let 2 GiB through: {}", text(&out.stderr));
+    // 1.5 GiB (a .NET array holds at most just under 2 GiB) is refused inside the job, whose limit is 0.75 GiB, and
+    // granted with no cap: the job, not the runner, refused it. Errors end the script, so a refusal is a failure.
+    let grab = "$ErrorActionPreference = 'Stop'; $b = New-Object byte[] 1610612736; exit 0";
+    let out = lab.run(&["hold", "--light", "--", "powershell", "-NoProfile", "-Command", grab]);
+    assert_ne!(out.status.code(), Some(0), "the job let 1.5 GiB through: {}", text(&out.stderr));
+    std::fs::write(lab.path("machine.toml"), "[memory]\npoll_ms = 100\n").unwrap();
+    let out = lab.run(&["hold", "--light", "--", "powershell", "-NoProfile", "-Command", grab]);
+    assert_eq!(out.status.code(), Some(0), "with no cap, 1.5 GiB should be granted: {}", text(&out.stderr));
 }
