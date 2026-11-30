@@ -75,32 +75,34 @@ fn place(text: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
+/// The library `names` makes (`lua51+pz`): each part laid over those before it, as selene does: `overlay.extend(base)`,
+/// where the overlay's own fields win and its `removed: true` fields take the base's away.
 fn standard_library(root: &Path, names: &str) -> Result<StandardLibrary> {
     let mut library: Option<StandardLibrary> = None;
     for name in names.split('+') {
-        let part = match StandardLibrary::from_name(name) {
+        let mut part = match StandardLibrary::from_name(name) {
             Some(builtin) => builtin,
             None => {
                 let path = root.join(format!("{name}.yml"));
                 let text = std::fs::read_to_string(&path)
                     .with_context(|| format!("std `{name}` is neither built in nor a file ({})", path.display()))?;
-                let mut own: StandardLibrary =
+                let own: StandardLibrary =
                     serde_yaml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-                if let Some(base) = own.base.clone() {
-                    let mut with_base = StandardLibrary::from_name(&base)
-                        .with_context(|| format!("{}: no built-in base `{base}`", path.display()))?;
-                    own.base = None;
-                    with_base.extend(own);
-                    with_base
-                } else {
-                    own
+                if library.is_none()
+                    && let Some(base) = &own.base
+                {
+                    library = Some(
+                        StandardLibrary::from_name(base)
+                            .with_context(|| format!("{}: no built-in base `{base}`", path.display()))?,
+                    );
                 }
+                own
             }
         };
-        match library.as_mut() {
-            Some(l) => l.extend(part),
-            None => library = Some(part),
+        if let Some(under) = library.take() {
+            part.extend(under);
         }
+        library = Some(part);
     }
     library.context("an empty std")
 }

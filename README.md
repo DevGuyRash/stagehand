@@ -23,6 +23,7 @@ That puts `stagehand` in `~/.cargo/bin`.
 ### Lint, format and package
 
 - `stagehand lint [--root <project>] [paths]` lints a mod's Lua with selene, linked in, under the project's `selene.toml`. It reads only Lua 5.1, so `goto`, LuaJIT's literals and later Lua's syntax are errors, as they are in the game. `std = "lua51+pz"` adds a library of the project's own, `pz.yml` in selene's format, beside `selene.toml`. It exits 1 on any error.
+- `stagehand std [--root <project>] [--game <dir>]` generates selene's library for the game from the installed game, reading its class files with no JVM. It covers the classes the game exposes to Lua, its global functions, the globals its Java sets and its own Lua defines, and the globals the mod's files share. It marks `next` as removed, since the game's Kahlua has none. The result is `pz.yml`, used as `std = "lua51+pz"`.
 - `stagehand fmt [--root <project>] [--check] [paths]` formats with StyLua, linked in, under the project's `stylua.toml`, reading Lua 5.1. With `--check` it changes nothing and exits 1 if any file is not formatted.
 - `stagehand package [--root <project>]` builds the mod's Workshop package from `stagehand.toml`. It holds only what `[package] allow` names (folders written as `**`), checks the Lua is ASCII if `ascii_lua` is set, and writes `<id>-<version>.zip` with fixed times and order plus `manifest.json` with every file's SHA-256. The same tree gives the same bytes.
 

@@ -7,6 +7,7 @@
 //! - [`package`]: a mod's Workshop package, built the same way every time, with a manifest of hashes.
 //! - [`scenario`]: scenarios written as TOML steps, and the lab's own selftest.
 //! - [`session`]: a disposable loopback multiplayer session with the lab's fixture, and its event log.
+//! - [`std_gen`]: selene's standard library for the game, generated from the installed game.
 //! - [`verify`]: running a check, judging it by its markers, and the report it ends in.
 
 pub mod check;
@@ -15,4 +16,5 @@ pub mod machine;
 pub mod package;
 pub mod scenario;
 pub mod session;
+pub mod std_gen;
 pub mod verify;

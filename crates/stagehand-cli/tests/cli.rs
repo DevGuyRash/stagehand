@@ -601,3 +601,35 @@ fn fmt_checks_then_formats() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "local x = 1\n");
 }
+
+#[test]
+fn the_games_library_is_read_from_the_installed_game() {
+    let lab = Lab::quick(20.0);
+    // Only where the game is installed (CI has none).
+    if !lab.cmd().arg("game").output().unwrap().status.success() {
+        eprintln!("skipped: no installed game");
+        return;
+    }
+    let root = lab.path("proj");
+    std::fs::create_dir_all(root.join("lua")).unwrap();
+    std::fs::write(root.join("selene.toml"), "std = \"lua51+pz\"\n").unwrap();
+    // Globals that work in the game (the lab's fixture uses them), one the mod itself defines in another file, and
+    // `next`, which the game's Kahlua lacks.
+    std::fs::write(root.join("lua/a.lua"), "Shared = {}\n").unwrap();
+    std::fs::write(
+        root.join("lua/b.lua"),
+        "Events.OnTick.Add(function() end)\nlocal p = getSpecificPlayer(0)\nShared.p = p\nreturn next({})\n",
+    )
+    .unwrap();
+    let out = lab.cmd().args(["std", "--root"]).arg(&root).arg(root.join("lua")).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("2 of the mod's") || text(&out.stdout).contains("1 of the mod's"),
+        "{}",
+        text(&out.stdout)
+    );
+    let out = lab.cmd().args(["lint", "--root"]).arg(&root).arg(root.join("lua")).output().unwrap();
+    let stdout = text(&out.stdout);
+    assert_eq!(stdout.matches("error [").count(), 1, "{stdout}");
+    assert!(stdout.contains("b.lua:4:8: error [undefined_variable] `next` is not defined"), "{stdout}");
+}

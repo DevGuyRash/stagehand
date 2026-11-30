@@ -74,6 +74,19 @@ enum Cmd {
         check: bool,
         paths: Vec<PathBuf>,
     },
+    /// Generate selene's standard library for the game from the installed game (no JVM): the classes it exposes to
+    /// Lua, its global functions, the globals its own Lua defines and the mod's own. Use it as `std = "lua51+pz"`.
+    Std {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        game: Option<PathBuf>,
+        /// Where to write it (default: pz.yml in the project's root).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// The mod's Lua (default: the mod folder stagehand.toml names).
+        paths: Vec<PathBuf>,
+    },
     /// Find the installed game and show what the lab would launch.
     Game {
         /// The folder holding projectzomboid.jar (default: $PZ_GAME_DIR, then the Steam libraries).
@@ -274,6 +287,22 @@ fn run(cli: Cli) -> Result<i32> {
                 if check { "not formatted" } else { "rewritten" }
             );
             Ok(if check && !changed.is_empty() { 1 } else { 0 })
+        }
+        Cmd::Std { root, game, out, paths } => {
+            let game = stagehand::game::find(game.as_deref())?;
+            let files = stagehand::check::lua_files(&root, &paths)?;
+            let lib = stagehand::std_gen::generate(&game, &files)?;
+            let out = out.unwrap_or_else(|| root.join("pz.yml"));
+            std::fs::write(&out, &lib.yaml)?;
+            println!(
+                "std: {} exposed classes, {} global functions, {} globals of the game's Lua, {} of the mod's -> {}",
+                lib.exposed.len(),
+                lib.functions.len(),
+                lib.game_lua.len(),
+                lib.mod_lua.len(),
+                out.display()
+            );
+            Ok(0)
         }
         Cmd::Game { game } => {
             let game = stagehand::game::find(game.as_deref())?;
