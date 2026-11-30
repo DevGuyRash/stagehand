@@ -136,6 +136,8 @@ struct Shared {
 }
 
 type State = Arc<(Mutex<Shared>, Condvar)>;
+/// The process groups a session started: each leader's number and the time the kernel started it.
+type Groups = Arc<Mutex<Vec<(u32, Option<u64>)>>>;
 
 fn free_port() -> Result<u16> {
     Ok(std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port())
@@ -251,7 +253,45 @@ fn tail(log: &Path, offset: &mut u64) -> Result<Option<(String, bool)>> {
 }
 
 /// Follow `console` for `source` until `done`: keep all of it in `full`, and turn its fixture lines into events.
-fn follow(console: PathBuf, full: PathBuf, source: String, log: Arc<EventLog>, state: State, done: Arc<AtomicBool>) {
+/// The acknowledgements near the end of a process's own output (`stdout`) that were not read from its console: what a
+/// console started anew can lose between two reads (the game prints each line to both).
+fn rescue(stdout: &Path, source: &str, log: &EventLog, state: &State) {
+    const NEAR: u64 = 1 << 20;
+    let Ok(mut file) = File::open(stdout) else { return };
+    let length = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file.seek(SeekFrom::Start(length.saturating_sub(NEAR))).is_err() {
+        return;
+    }
+    let mut bytes = Vec::new();
+    let _ = file.read_to_end(&mut bytes);
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        if let Some(Said::Ack { seq, ok, verb, result }) = events::parse(line) {
+            let key = (source.to_string(), seq);
+            let fresh = state.0.lock().map(|s| !s.acks.contains_key(&key)).unwrap_or(false);
+            if fresh {
+                log.emit(
+                    source,
+                    "ack",
+                    json!({ "seq": seq, "ok": ok, "verb": verb, "result": result, "rescued": true }),
+                );
+                if let Ok(mut s) = state.0.lock() {
+                    s.acks.insert(key, (ok, verb, result));
+                }
+                state.1.notify_all();
+            }
+        }
+    }
+}
+
+fn follow(
+    console: PathBuf,
+    full: PathBuf,
+    stdout: PathBuf,
+    source: String,
+    log: Arc<EventLog>,
+    state: State,
+    done: Arc<AtomicBool>,
+) {
     let mut offset = 0;
     let mut carry = String::new();
     let mut kept = File::options().create(true).append(true).open(&full).ok();
@@ -260,6 +300,7 @@ fn follow(console: PathBuf, full: PathBuf, source: String, log: Arc<EventLog>, s
         if let Ok(Some((text, anew))) = tail(&console, &mut offset) {
             if anew {
                 log.emit("lab", "console-restarted", json!({ "of": source }));
+                rescue(&stdout, &source, &log, &state);
             }
             if let Some(k) = kept.as_mut() {
                 let _ = k.write_all(text.as_bytes());
@@ -345,13 +386,21 @@ fn start_display(log: &Path, window: (u32, u32), limits: &Limits) -> Result<(Chi
             Ok(())
         });
     }
-    let child = command.spawn().context("start Xvfb")?;
+    let mut child = command.spawn().context("start Xvfb")?;
     drop(write);
-    let mut line = String::new();
-    BufReader::new(File::from(read)).read_line(&mut line)?;
+    // Read with a time limit: an Xvfb that never says its display must not hold the session (and its slot).
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(File::from(read)).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = rx.recv_timeout(Duration::from_secs(30)).unwrap_or_default();
     let number = line.trim();
     if number.is_empty() {
-        bail!("Xvfb did not report a display");
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("Xvfb did not report a display within 30 s");
     }
     Ok((child, format!(":{number}")))
 }
@@ -365,7 +414,7 @@ pub struct Session {
     server: Child,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     others: Vec<(String, Child)>,
-    groups: Arc<Mutex<Vec<u32>>>,
+    groups: Groups,
     displays: Vec<String>,
     window: (u32, u32),
     seq: u64,
@@ -472,7 +521,7 @@ impl Session {
             .stderr(Stdio::from(File::options().append(true).open(dir.join("server.log"))?));
         let mut server = command.spawn().context("start the dedicated server")?;
         *stdin.lock().expect("fresh lock") = server.stdin.take();
-        groups.lock().expect("fresh lock").push(server.id());
+        groups.lock().expect("fresh lock").push((server.id(), guard::start_time(server.id())));
         log.emit(
             "lab",
             "spawn",
@@ -480,8 +529,9 @@ impl Session {
         );
         let mut threads = vec![{
             let (log, state, done) = (log.clone(), state.clone(), done.clone());
-            let (console, full) = (server_cache.join("server-console.txt"), dir.join("server-full.log"));
-            std::thread::spawn(move || follow(console, full, "server".into(), log, state, done))
+            let (console, full, out) =
+                (server_cache.join("server-console.txt"), dir.join("server-full.log"), dir.join("server.log"));
+            std::thread::spawn(move || follow(console, full, out, "server".into(), log, state, done))
         }];
         let watchdog = {
             let (log, state, done, groups, stdin, limits) =
@@ -517,7 +567,7 @@ impl Session {
             #[cfg(target_os = "linux")]
             {
                 let (display, name) = start_display(&dir.join(format!("display{n}.log")), spec.window, &limits)?;
-                session.groups.lock().expect("lock").push(display.id());
+                session.groups.lock().expect("lock").push((display.id(), guard::start_time(display.id())));
                 session.log.emit(
                     "lab",
                     "spawn",
@@ -573,7 +623,7 @@ impl Session {
                 .stdout(File::create(dir.join(format!("{source}.log")))?)
                 .stderr(Stdio::from(File::options().append(true).open(dir.join(format!("{source}.log")))?));
             let client = command.spawn().context("start a client")?;
-            session.groups.lock().expect("lock").push(client.id());
+            session.groups.lock().expect("lock").push((client.id(), guard::start_time(client.id())));
             session.log.emit(
                 "lab",
                 "spawn",
@@ -581,9 +631,12 @@ impl Session {
             );
             session.others.push((source.clone(), client));
             let (log, state, done) = (session.log.clone(), session.state.clone(), session.done.clone());
-            let (console, full) = (cache.join("console.txt"), dir.join(format!("{source}-full.log")));
+            let (console, full, out) =
+                (cache.join("console.txt"), dir.join(format!("{source}-full.log")), dir.join(format!("{source}.log")));
             let thread_source = source.clone();
-            session.threads.push(std::thread::spawn(move || follow(console, full, thread_source, log, state, done)));
+            session
+                .threads
+                .push(std::thread::spawn(move || follow(console, full, out, thread_source, log, state, done)));
             session.record(port)?;
             session.wait_ready(n, Duration::from_secs(900))?;
         }
@@ -592,8 +645,17 @@ impl Session {
     }
 
     fn record(&self, port: u16) -> Result<()> {
-        let pids: Vec<Value> = self.others.iter().map(|(what, c)| json!({ "what": what, "pid": c.id() })).collect();
-        let state = json!({ "owner_pid": std::process::id(), "server_pid": self.server.id(), "others": pids, "port": port, "evidence": self.dir });
+        let pids: Vec<Value> = self
+            .others
+            .iter()
+            .map(|(what, c)| json!({ "what": what, "pid": c.id(), "start": guard::start_time(c.id()) }))
+            .collect();
+        let owner = std::process::id();
+        let state = json!({
+            "owner_pid": owner, "owner_start": guard::start_time(owner),
+            "server_pid": self.server.id(), "server_start": guard::start_time(self.server.id()),
+            "others": pids, "port": port, "evidence": self.dir,
+        });
         std::fs::write(self.dir.join("session.json"), serde_json::to_string_pretty(&state)? + "\n")?;
         Ok(())
     }
@@ -624,6 +686,11 @@ impl Session {
                 let _ = Command::new("xdotool").env("DISPLAY", &display).args(["mouseup", "1"]).status();
             }
         }
+    }
+
+    /// Whether the session is still whole: not stopped by the guard, and every process it started still running.
+    pub fn health(&mut self) -> Result<()> {
+        self.check_alive()
     }
 
     fn check_alive(&mut self) -> Result<()> {
@@ -670,7 +737,8 @@ impl Session {
         let deadline = Instant::now() + timeout;
         loop {
             self.check_alive()?;
-            match wait_until(&state, Duration::from_secs(1), |s| s.acks.get(&key).cloned()) {
+            let asked = line.split_whitespace().next().unwrap_or("");
+            match wait_until(&state, Duration::from_secs(1), |s| s.acks.get(&key).filter(|a| a.1 == asked).cloned()) {
                 Ok((ok, verb, result)) => return Ok(Ack { ok, verb, result, round_trip: started.elapsed() }),
                 Err(e) if !e.to_string().contains("timed out") => return Err(e),
                 Err(_) if Instant::now() > deadline => {
@@ -719,8 +787,13 @@ impl Session {
                 .collect();
             requests.sort();
             for path in requests {
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
-                let _ = std::fs::remove_file(&path);
+                // Claimed before it is carried out: a sender that gives up waiting can then tell it was started.
+                let running = path.with_extension("run");
+                if std::fs::rename(&path, &running).is_err() {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&running).unwrap_or_default();
+                let _ = std::fs::remove_file(&running);
                 let (target, line) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
                 let answer = match (target, line) {
                     ("lab", "stop") => {
@@ -763,16 +836,19 @@ fn watch(
     log: Arc<EventLog>,
     state: State,
     done: Arc<AtomicBool>,
-    groups: Arc<Mutex<Vec<u32>>>,
+    groups: Groups,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
 ) {
+    // Only a process that is still the one the session started is signalled (its number may be reused once it ends).
+    let ours = |(pid, start): &(u32, Option<u64>)| start.is_some() && guard::start_time(*pid) == *start;
     let mut probe = memory::Probe::new();
     let mut kill_at: Option<Instant> = None;
     while !done.load(Ordering::SeqCst) {
         let stopped = state.0.lock().map(|s| s.stopped.is_some()).unwrap_or(true);
         if !stopped {
             let available = probe.available_gib();
-            let pids: Vec<u32> = groups.lock().map(|g| g.clone()).unwrap_or_default();
+            let procs: Vec<(u32, Option<u64>)> = groups.lock().map(|g| g.clone()).unwrap_or_default();
+            let pids: Vec<u32> = procs.iter().filter(|p| ours(p)).map(|p| p.0).collect();
             let mut found: Option<(machine::Stop, bool)> = None;
             if available < limits.kill_below_gib {
                 found = Some((
@@ -800,21 +876,22 @@ fn watch(
                         guard::signal_group(*p, true);
                     }
                 } else {
-                    if let Ok(mut i) = stdin.lock()
+                    // (Never waiting on the console: a server that stopped reading it must not hold up the stop.)
+                    if let Ok(mut i) = stdin.try_lock()
                         && let Some(i) = i.as_mut()
                     {
                         let _ = i.write_all(b"quit\n");
                         let _ = i.flush();
                     }
-                    for p in pids.iter().skip(1) {
+                    for p in pids.iter().filter(|p| procs.first().is_none_or(|s| s.0 != **p)) {
                         guard::signal_group(*p, false);
                     }
                     kill_at = Some(Instant::now() + limits.grace);
                 }
             }
         } else if kill_at.is_some_and(|t| Instant::now() >= t) {
-            for p in groups.lock().map(|g| g.clone()).unwrap_or_default() {
-                guard::signal_group(p, true);
+            for p in groups.lock().map(|g| g.clone()).unwrap_or_default().iter().filter(|p| ours(p)) {
+                guard::signal_group(p.0, true);
             }
             kill_at = None;
         }
@@ -822,20 +899,20 @@ fn watch(
     }
 }
 
+/// Stop a process the session started, and whatever is left of its process group (a launcher's workers, say).
 fn stop_child(child: &mut Child, grace: Duration) {
-    if child.try_wait().ok().flatten().is_some() {
-        return;
-    }
-    guard::signal_group(child.id(), false);
-    let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
-        if child.try_wait().ok().flatten().is_some() {
-            return;
+    if child.try_wait().ok().flatten().is_none() {
+        guard::signal_group(child.id(), false);
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline && child.try_wait().ok().flatten().is_none() {
+            std::thread::sleep(Duration::from_millis(200));
         }
-        std::thread::sleep(Duration::from_millis(200));
+        if child.try_wait().ok().flatten().is_none() {
+            guard::signal_group(child.id(), true);
+            let _ = child.wait();
+        }
     }
-    guard::signal_group(child.id(), true);
-    let _ = child.wait();
+    guard::end_group(child.id());
 }
 
 impl Drop for Session {
@@ -882,8 +959,10 @@ pub fn request(dir: &Path, target: &str, line: &str, timeout: Duration) -> Resul
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = std::fs::remove_file(control.join(format!("{name}.req")));
-    bail!("no answer within {} s (is the session still running?)", timeout.as_secs())
+    if std::fs::remove_file(control.join(format!("{name}.req"))).is_ok() {
+        bail!("no answer within {} s, and it was never started (is the session still running?)", timeout.as_secs());
+    }
+    bail!("no answer within {} s; it was started, and its answer will be in {}", timeout.as_secs(), answer.display())
 }
 
 /// End a session whose owner is gone: every process `session.json` records, and only those (each checked to be the
@@ -891,36 +970,32 @@ pub fn request(dir: &Path, target: &str, line: &str, timeout: Duration) -> Resul
 pub fn stop_recorded(dir: &Path) -> Result<Vec<u32>> {
     let text = std::fs::read_to_string(dir.join("session.json")).context("read session.json")?;
     let v: Value = serde_json::from_str(&text)?;
-    let evidence = v["evidence"].as_str().unwrap_or_default().to_string();
-    let mut pids: Vec<(u32, bool)> = Vec::new();
-    if let Some(p) = v["server_pid"].as_u64() {
-        pids.push((p as u32, true));
+    let mut recorded: Vec<(u32, u64)> = Vec::new();
+    if let (Some(p), Some(s)) = (v["server_pid"].as_u64(), v["server_start"].as_u64()) {
+        recorded.push((p as u32, s));
     }
     for o in v["others"].as_array().into_iter().flatten() {
-        if let Some(p) = o["pid"].as_u64() {
-            pids.push((p as u32, o["what"].as_str().is_some_and(|w| w.starts_with("client"))));
+        if let (Some(p), Some(s)) = (o["pid"].as_u64(), o["start"].as_u64()) {
+            recorded.push((p as u32, s));
         }
     }
-    let ours = |pid: u32, java: bool| -> bool {
-        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
-        let cmdline = String::from_utf8_lossy(&cmdline);
-        if java { cmdline.contains(&evidence) } else { cmdline.starts_with("Xvfb") }
-    };
+    // A process is the session's own only while its number and its start time are both what was recorded.
+    let ours = |pid: u32, start: u64| guard::start_time(pid) == Some(start);
     let mut stopped = Vec::new();
-    for (pid, java) in &pids {
-        if ours(*pid, *java || *pid == v["server_pid"].as_u64().unwrap_or(0) as u32) {
+    for (pid, start) in &recorded {
+        if ours(*pid, *start) {
             guard::signal_group(*pid, false);
-            stopped.push(*pid);
+            stopped.push((*pid, *start));
         }
     }
     let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline && stopped.iter().any(|p| std::path::Path::new(&format!("/proc/{p}")).exists()) {
+    while Instant::now() < deadline && stopped.iter().any(|(p, s)| ours(*p, *s)) {
         std::thread::sleep(Duration::from_millis(250));
     }
-    for p in &stopped {
-        if std::path::Path::new(&format!("/proc/{p}")).exists() {
-            guard::signal_group(*p, true);
+    for (pid, start) in &stopped {
+        if ours(*pid, *start) {
+            guard::signal_group(*pid, true);
         }
     }
-    Ok(stopped)
+    Ok(stopped.into_iter().map(|(p, _)| p).collect())
 }

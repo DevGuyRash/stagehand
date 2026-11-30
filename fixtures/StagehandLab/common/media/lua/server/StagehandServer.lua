@@ -91,7 +91,7 @@ S.register("spawn", function(a)
             placed = placed + 1
         end
     end
-    S.event("spawn", { kind = kind, placed = placed })
+    S.event("spawn", { zombie = kind, placed = placed })
     return placed
 end, "zombies at an offset from the first player")
 
@@ -249,9 +249,16 @@ S.register("sandbox", function(a)
     local option = SandboxOptions.instance:getOptionByName(a[1] or "")
     if not option then error("no sandbox option " .. tostring(a[1])) end
     if a[2] then
-        local v = tonumber(a[2])
-        if a[2] == "true" then v = true elseif a[2] == "false" then v = false end
-        option:setValue(v ~= nil and v or a[2])
+        local v
+        if a[2] == "true" then
+            v = true
+        elseif a[2] == "false" then
+            v = false
+        else
+            v = tonumber(a[2])
+            if v == nil then v = a[2] end
+        end
+        option:setValue(v)
         SandboxOptions.instance:applySettings()
     end
     local ok, value = pcall(function() return option:asConfigOption():getValueAsString() end)

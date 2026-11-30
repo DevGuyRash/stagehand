@@ -33,6 +33,12 @@ impl EventLog {
         object.insert("kind".into(), json!(kind));
         if let Value::Object(more) = fields {
             for (k, v) in more {
+                // A field never takes the place of the event's own time, source or kind.
+                let k = if matches!(k.as_str(), "t_ms" | "since_ms" | "source" | "kind") {
+                    format!("field_{k}")
+                } else {
+                    k
+                };
                 object.insert(k, v);
             }
         }
@@ -81,7 +87,11 @@ pub fn parse(line: &str) -> Option<Said> {
         "ACK" => {
             let mut p = rest.splitn(4, ' ');
             let seq = p.next().and_then(|s| s.parse().ok())?;
-            let ok = p.next()? == "ok";
+            let ok = match p.next()? {
+                "ok" => true,
+                "fail" => false,
+                _ => return None,
+            };
             let verb = p.next().unwrap_or("").to_string();
             let result = p.next().unwrap_or("").to_string();
             Said::Ack { seq, ok, verb, result }
@@ -113,6 +123,7 @@ mod tests {
         );
         assert_eq!(parse("[STAGEHAND] READY x=1"), Some(Said::Ready("x=1".into())));
         assert_eq!(parse("nothing here"), None);
+        assert_eq!(parse("[STAGEHAND] ACK 17 pending"), None, "an answer is ok or fail");
         let f = fields("fps=58 hour=9.500 side=client");
         assert_eq!((f["fps"].as_f64(), f["side"].as_str()), (Some(58.0), Some("client")));
     }

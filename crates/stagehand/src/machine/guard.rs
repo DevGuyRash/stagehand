@@ -176,6 +176,18 @@ pub fn signal_group(pid: u32, kill: bool) {
     os::signal_tree(pid, &tree, kill, &mut probe);
 }
 
+/// When the kernel started `pid` (Linux: field 22 of `/proc/<pid>/stat`): what tells a process apart from a later one
+/// given the same number. `None` where there is no such process (or no `/proc`).
+pub fn start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// End what is left of the process group `pid` led, just after its leader ended: asked to end, then killed.
+pub fn end_group(pid: u32) {
+    os::reap_group(pid);
+}
+
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 /// Have Ctrl-C and terminate signals stop the guarded runs gently instead of killing the lab outright (its runs are

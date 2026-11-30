@@ -169,7 +169,11 @@ fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
     }
     if let Some(n) = s.speed {
         let ack = session.speed(n)?;
-        return Ok((ack.ok, ack.result));
+        // The server's own clock must then say it runs at about that speed (within a factor of two).
+        let reported =
+            ack.result.split_whitespace().find_map(|w| w.strip_prefix("true=")).and_then(|v| v.parse::<f64>().ok());
+        let near = reported.is_some_and(|r| r >= n as f64 / 2.0 && r <= n as f64 * 2.0);
+        return Ok((ack.ok && near, ack.result));
     }
     if let Some(w) = s.wait_s {
         std::thread::sleep(Duration::from_secs_f64(w));
@@ -204,7 +208,8 @@ pub fn run(session: &mut Session, scenario: &Scenario) -> Vec<Check> {
             continue;
         }
         let at = Instant::now();
-        let (status, detail) = match step(session, s) {
+        let outcome = step(session, s).and_then(|r| session.health().map(|_| r));
+        let (status, detail) = match outcome {
             Ok((true, detail)) => (Status::Passed, detail),
             Ok((false, detail)) => {
                 failed = true;

@@ -50,6 +50,13 @@ enum Cmd {
         #[arg(long)]
         profile: Option<String>,
     },
+    /// Build a mod's Workshop package from its stagehand.toml: only what the allowlist says it ships, zipped the same
+    /// way every time, with manifest.json listing every file's SHA-256.
+    Package {
+        /// The project's root (the folder with stagehand.toml).
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
     /// Find the installed game and show what the lab would launch.
     Game {
         /// The folder holding projectzomboid.jar (default: $PZ_GAME_DIR, then the Steam libraries).
@@ -197,28 +204,24 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(if ok { 0 } else { 1 })
         }
         Cmd::Stop { evidence } => {
-            match stagehand::session::request(&evidence, "lab", "stop", Duration::from_secs(15)) {
-                Ok(_) => {
-                    // The owner stops its processes as it ends; wait for it to be gone.
-                    let owner = std::fs::read_to_string(evidence.join("session.json")).ok().and_then(|t| {
-                        serde_json::from_str::<serde_json::Value>(&t).ok().and_then(|v| v["owner_pid"].as_u64())
-                    });
-                    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-                    while let Some(pid) = owner
-                        && std::path::Path::new(&format!("/proc/{pid}")).exists()
-                        && std::time::Instant::now() < deadline
-                    {
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
-                    println!("stopped");
-                    Ok(0)
+            let recorded: Option<serde_json::Value> =
+                std::fs::read_to_string(evidence.join("session.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+            let owner =
+                recorded.as_ref().and_then(|v| Some((v["owner_pid"].as_u64()? as u32, v["owner_start"].as_u64()?)));
+            let owner_alive = |o: Option<(u32, u64)>| o.is_some_and(|(p, s)| guard::start_time(p) == Some(s));
+            if owner_alive(owner) {
+                // Through the owner, which stops its processes the gentle way; it may be busy with a command first.
+                stagehand::session::request(&evidence, "lab", "stop", Duration::from_secs(300))?;
+                let deadline = std::time::Instant::now() + Duration::from_secs(180);
+                while owner_alive(owner) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(250));
                 }
-                Err(_) => {
-                    let pids = stagehand::session::stop_recorded(&evidence)?;
-                    println!("stopped {} recorded processes", pids.len());
-                    Ok(0)
-                }
+                println!("stopped");
+            } else {
+                let pids = stagehand::session::stop_recorded(&evidence)?;
+                println!("stopped {} recorded processes", pids.len());
             }
+            Ok(0)
         }
         Cmd::Log { evidence, kind, source, follow, json } => log(&evidence, &kind, source.as_deref(), follow, json),
         Cmd::Scenario { session, files } => {
@@ -226,6 +229,11 @@ fn run(cli: Cli) -> Result<i32> {
             play(&session, &scenarios)
         }
         Cmd::Selftest { session } => play(&session, &[stagehand::scenario::selftest()]),
+        Cmd::Package { root } => {
+            let m = stagehand::package::build(&root)?;
+            println!("package: {} ({} files) sha256 {}", m.zip, m.files.len(), m.zip_sha256);
+            Ok(0)
+        }
         Cmd::Game { game } => {
             let game = stagehand::game::find(game.as_deref())?;
             println!("game: {}", game.dir.display());
