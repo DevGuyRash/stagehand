@@ -18,6 +18,9 @@ pub struct Project {
     /// The mod's hermetic simulation, if it has one.
     #[serde(default)]
     pub sim: Option<crate::sim::SimSection>,
+    /// The mod's unit tests, if it has them.
+    #[serde(default)]
+    pub unit: Option<crate::unit::UnitSection>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

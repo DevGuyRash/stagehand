@@ -994,3 +994,253 @@ fn the_pz_environment_is_the_games_own_kahlua() {
     let root = sim_project(&lab, module, "kahlua2");
     assert_eq!(sim(&lab, &root, "k2", &["--rounds", "1"]).status.code(), Some(1));
 }
+
+/// A project with unit tests in upstream Kahlua2's environment: each file's verdict below follows from what the file
+/// does, written out beside it.
+fn unit_project(lab: &Lab, extra: &str) -> PathBuf {
+    let root = lab.path("unitproj");
+    for dir in ["mod/lua", "tests"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(
+        root.join("stagehand.toml"),
+        format!(
+            "[mod]\nsource = \"mod\"\n\n[unit]\ntests = [\"tests/test_*.lua\"]\nroots = [\"mod/lua\", \"mod/shadow\"]\nenvironment = \"kahlua2\"\nargs = [\"first\", \"second\"]\ntimeout_s = 2\n{extra}"
+        ),
+    )
+    .unwrap();
+    let files = [
+        ("mod/lua/Calc.lua", "local Calc = {}\nfunction Calc.add(a, b) return a + b end\nreturn Calc\n"),
+        (
+            "mod/lua/Uses.lua",
+            "local Store = require \"Store\"\nreturn { value = function() return Store.get() * 2 end }\n",
+        ),
+        ("tests/helper.lua", "return { check = function(c, m) if not c then error(m, 2) end end }\n"),
+        // Passes: a module from the roots, a helper from the test's own folder, ARGS, and no global from another file.
+        (
+            "tests/test_calc.lua",
+            "assert(Leaked == nil, 'a global leaked from another file')\nLeaked = true\nlocal Calc = require \"Calc\"\nlocal helper = require \"helper\"\nhelper.check(Calc.add(2, 3) == 5, '2 + 3')\nprint('args: ' .. table.concat(ARGS, ' '))\nprint('3 cases passed')\n",
+        ),
+        // Passes: a module stubbed in package.loaded before the code that needs it, package.preload, and Lua 5.1's
+        // message for a module that is nowhere.
+        (
+            "tests/test_stub.lua",
+            "assert(Leaked == nil, 'a global leaked from another file')\nLeaked = true\npackage.loaded['Calc'] = { add = function() return 'stub' end }\nassert(require('Calc').add() == 'stub', 'package.loaded comes before the roots')\npackage.preload['helper'] = function() return 'preloaded' end\nassert(require('helper') == 'preloaded', 'package.preload comes before the file beside the test')\npackage.loaded['Store'] = { get = function() return 21 end }\nassert(require('Uses').value() == 42)\npackage.preload['Gen'] = function(name) return { name = name } end\nassert(require('Gen').name == 'Gen' and require('Gen') == require('Gen'))\nlocal ok, e = pcall(require, 'Nope')\nassert(not ok and string.find(e, \"module 'Nope' not found\", 1, true), e)\nprint('not ok is only text here')\n",
+        ),
+        // Fails: an assertion that does not hold.
+        ("tests/test_fails.lua", "local Calc = require \"Calc\"\nassert(Calc.add(2, 2) == 5, '2 + 2 is not 5')\n"),
+        // Fails: it does not compile.
+        ("tests/test_syntax.lua", "local x = = 1\n"),
+        // Fails: it never ends, and is stopped after the project's 2 s.
+        ("tests/test_spin.lua", "while true do end\n"),
+        // Fails: a pcall catches the stop at its 2 s, and the file goes on to its end; past its time it is still
+        // stopped.
+        ("tests/test_swallow.lua", "pcall(function() while true do end end)\nprint('went on')\n"),
+        // Passes: the first root shadows a later one; a package.path template, read from the project's root; a false
+        // entry in package.loaded is loaded anew; clock() runs; a module that requires itself stops with Lua 5.1's
+        // message.
+        ("mod/shadow/Calc.lua", "return { add = function() return 'shadowed' end }\n"),
+        ("fixtures/sample.lua", "return { from = 'fixtures' }\n"),
+        ("mod/lua/Loop.lua", "return require 'Loop'\n"),
+        (
+            "tests/test_lua51.lua",
+            "assert(require('Calc').add(1, 1) == 2, 'the first root shadows the second')\npackage.path = 'fixtures/?.lua;' .. package.path\nassert(require('sample').from == 'fixtures')\npackage.loaded['Gen'] = false\npackage.preload['Gen'] = function() return 'fresh' end\nassert(require('Gen') == 'fresh')\nlocal t = clock()\nassert(type(t) == 'number' and clock() >= t)\nlocal ok, e = pcall(require, 'Loop')\nassert(not ok and string.find(e, \"loop or previous error loading module 'Loop'\", 1, true), e)\nprint('lua 5.1 require')\n",
+        ),
+    ];
+    std::fs::create_dir_all(root.join("mod/shadow")).unwrap();
+    std::fs::create_dir_all(root.join("fixtures")).unwrap();
+    for (path, text) in files {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    root
+}
+
+fn unit(lab: &Lab, root: &Path, evidence: &str, args: &[&str]) -> Output {
+    lab.cmd().arg("unit").arg("--root").arg(root).arg("--evidence").arg(lab.path(evidence)).args(args).output().unwrap()
+}
+
+#[test]
+fn unit_runs_each_file_in_a_fresh_state_and_judges_it_by_how_it_ended() {
+    let lab = Lab::quick(20.0);
+    let root = unit_project(&lab, "");
+    let started = Instant::now();
+    let out = unit(&lab, &root, "e1", &["--workers", "1"]);
+    assert_eq!(out.status.code(), Some(1), "{}{}", text(&out.stdout), text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("PASSED   tests/test_calc.lua 3 cases passed"), "{stderr}");
+    assert!(stderr.contains("PASSED   tests/test_stub.lua not ok is only text here"), "{stderr}");
+    assert!(stderr.contains("FAILED   tests/test_fails.lua raised: ") && stderr.contains("2 + 2 is not 5"), "{stderr}");
+    assert!(stderr.contains("FAILED   tests/test_syntax.lua raised: "), "{stderr}");
+    assert!(stderr.contains("FAILED   tests/test_spin.lua still running after 2 s"), "{stderr}");
+    assert!(stderr.contains("FAILED   tests/test_swallow.lua still running after 2 s"), "{stderr}");
+    assert!(stderr.contains("PASSED   tests/test_lua51.lua lua 5.1 require"), "{stderr}");
+    assert!(text(&out.stdout).contains("unit: 3/7 files passed in kahlua2"), "{}", text(&out.stdout));
+    assert!(started.elapsed() < Duration::from_secs(60));
+    // Each file's own log holds what it printed, and the error with its traceback.
+    let report = report_of(&lab, "e1");
+    let calc = report["checks"].as_array().unwrap().iter().find(|c| c["name"] == "tests/test_calc.lua").unwrap();
+    let calc_log = std::fs::read_to_string(calc["log"].as_str().unwrap()).unwrap();
+    assert!(calc_log.contains("args: first second\n"), "{calc_log}");
+    let fails = report["checks"].as_array().unwrap().iter().find(|c| c["name"] == "tests/test_fails.lua").unwrap();
+    let fails_log = std::fs::read_to_string(fails["log"].as_str().unwrap()).unwrap();
+    assert!(fails_log.contains("--- error: ") && fails_log.contains("2 + 2 is not 5"), "{fails_log}");
+}
+
+#[test]
+fn unit_judges_output_by_the_projects_pass_and_fail_patterns() {
+    let lab = Lab::quick(20.0);
+    let root = unit_project(&lab, "pass = \"^\\\\d+ cases passed$\"\nfail = [\"^not ok\"]\n");
+    let out = unit(&lab, &root, "e1", &["--only", "test_calc"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let out = unit(&lab, &root, "e2", &["--only", "test_stub"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("FAILED   tests/test_stub.lua fail pattern: not ok is only text here"),
+        "{}",
+        text(&out.stderr)
+    );
+    std::fs::write(root.join("tests/test_quiet.lua"), "print('nothing to count')\n").unwrap();
+    let out = unit(&lab, &root, "e3", &["--only", "test_quiet"]);
+    assert!(
+        text(&out.stderr)
+            .contains("FAILED   tests/test_quiet.lua no line matched the pass pattern `^\\d+ cases passed$`"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn unit_runs_the_files_named_and_says_when_none_match() {
+    let lab = Lab::quick(20.0);
+    let root = unit_project(&lab, "");
+    let out = unit(
+        &lab,
+        &root,
+        "e1",
+        &[root.join("tests/test_calc.lua").to_str().unwrap(), root.join("tests/test_stub.lua").to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("unit: 2/2 files passed"), "{}", text(&out.stdout));
+    let out = unit(&lab, &root, "e2", &["--only", "no-such-test"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("no test files to run"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn unit_in_the_pz_environment_is_the_games_own_kahlua() {
+    let lab = Lab::quick(20.0);
+    if !lab.cmd().arg("game").output().unwrap().status.success() {
+        eprintln!("skipped: no installed game");
+        return;
+    }
+    let root = unit_project(&lab, "");
+    // The game's Kahlua makes the negation of 0 into 0, so 1 / -z is inf there and -inf in upstream Kahlua2; and a
+    // module of the game's own (media/lua/shared/luautils.lua, which defines luautils.stringStarts) is found after the
+    // project's roots.
+    std::fs::write(
+        root.join("tests/test_pz.lua"),
+        "local z = 0\nassert(1 / (-z) == math.huge, 'not the game Kahlua')\nrequire 'luautils'\nassert(luautils.stringStarts('stagehand', 'stage'))\nprint('pz')\n",
+    )
+    .unwrap();
+    let toml = std::fs::read_to_string(root.join("stagehand.toml")).unwrap().replace("kahlua2", "pz");
+    std::fs::write(root.join("stagehand.toml"), toml).unwrap();
+    let out = unit(&lab, &root, "pz", &["--only", "test_pz"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let toml = std::fs::read_to_string(root.join("stagehand.toml")).unwrap().replace("\"pz\"", "\"kahlua2\"");
+    std::fs::write(root.join("stagehand.toml"), toml).unwrap();
+    assert_eq!(unit(&lab, &root, "k2", &["--only", "test_pz"]).status.code(), Some(1));
+}
+
+#[test]
+fn unit_stops_files_and_runs_at_their_limits_and_says_so() {
+    let lab = Lab::quick(20.0);
+    let root = unit_project(&lab, "");
+    // --timeout over the project's own, --instructions and --arg.
+    let out = unit(&lab, &root, "t", &["--only", "tests/test_spin", "--timeout", "1"]);
+    assert!(
+        text(&out.stderr).contains("FAILED   tests/test_spin.lua still running after 1 s"),
+        "{}",
+        text(&out.stderr)
+    );
+    let out = unit(&lab, &root, "i", &["--only", "test_spin", "--instructions", "100000"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("FAILED   tests/test_spin.lua raised: "), "{}", text(&out.stderr));
+    let out = unit(&lab, &root, "a", &["--only", "test_calc", "--arg", "third", "--arg", "-4"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let log = std::fs::read_dir(lab.path("a/files")).unwrap().next().unwrap().unwrap().path();
+    assert!(std::fs::read_to_string(log).unwrap().contains("args: first second third -4\n"));
+    // A run still going at its deadline is the guard's to stop: STOPPED, 75.
+    let out = unit(&lab, &root, "d", &["--only", "test_spin", "--timeout", "60", "--deadline", "1"]);
+    assert_eq!(out.status.code(), Some(75), "{}", text(&out.stderr));
+    let report = report_of(&lab, "d");
+    assert_eq!(report["checks"][0]["name"], "unit");
+    assert_eq!(report["checks"][0]["status"], "STOPPED");
+    assert_eq!(report["checks"][1]["status"], "STOPPED");
+    // The pz environment with no install where one was named: NOT RUN, 75.
+    let toml = std::fs::read_to_string(root.join("stagehand.toml")).unwrap().replace("kahlua2", "pz");
+    std::fs::write(root.join("stagehand.toml"), toml).unwrap();
+    std::fs::create_dir_all(lab.path("nogame")).unwrap();
+    let out = lab
+        .cmd()
+        .arg("unit")
+        .arg("--root")
+        .arg(&root)
+        .arg("--evidence")
+        .arg(lab.path("n"))
+        .arg("--game")
+        .arg(lab.path("nogame"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(75), "{}", text(&out.stderr));
+    assert_eq!(report_of(&lab, "n")["checks"][0]["status"], "NOT RUN");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupting_a_unit_run_stops_it_and_exits_130() {
+    let lab = Lab::quick(20.0);
+    let root = unit_project(&lab, "");
+    let child = lab
+        .cmd()
+        .arg("unit")
+        .arg("--root")
+        .arg(&root)
+        .arg("--evidence")
+        .arg(lab.path("e"))
+        .args(["--workers", "1", "--timeout", "60"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Once it is in the file that never ends (tests are taken in path order: calc, fails, lua51, spin).
+    let log = lab.path("e/unit.log");
+    wait_for(|| std::fs::read_to_string(&log).ok().filter(|t| t.contains("lua 5.1 require")), Duration::from_secs(30))
+        .expect("the run reached its fourth file");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap().success());
+    let (out, _) = finish(child, Duration::from_secs(30));
+    assert_eq!(out.status.code(), Some(130), "{}", text(&out.stderr));
+    assert_eq!(report_of(&lab, "e")["checks"][0]["status"], "STOPPED");
+}
+
+#[test]
+fn unit_in_pz_finds_a_tests_own_double_before_the_games_module() {
+    let lab = Lab::quick(20.0);
+    if !lab.cmd().arg("game").output().unwrap().status.success() {
+        eprintln!("skipped: no installed game");
+        return;
+    }
+    let root = unit_project(&lab, "");
+    let toml = std::fs::read_to_string(root.join("stagehand.toml")).unwrap().replace("kahlua2", "pz");
+    std::fs::write(root.join("stagehand.toml"), toml).unwrap();
+    // The game has media/lua/shared/luautils.lua; a double of that name beside the test comes first.
+    std::fs::create_dir_all(root.join("tests/doubles")).unwrap();
+    std::fs::write(root.join("tests/doubles/luautils.lua"), "return { double = true }\n").unwrap();
+    std::fs::write(
+        root.join("tests/doubles/test_double.lua"),
+        "assert(require('luautils').double, 'the game module came first')\n",
+    )
+    .unwrap();
+    let out = unit(&lab, &root, "e", &[root.join("tests/doubles/test_double.lua").to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}

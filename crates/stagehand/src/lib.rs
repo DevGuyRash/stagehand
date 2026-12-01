@@ -10,6 +10,7 @@
 //! - [`session`]: a disposable loopback multiplayer session with the lab's fixture, and its event log.
 //! - [`sim`]: hermetic simulations of a mod's own world, played round by round in kahlua-rs: the ratchet, the hunt,
 //!   fingerprints compared between runs.
+//! - [`unit`]: a mod's test files, each in a fresh kahlua-rs state, with Lua 5.1's `package` and `require`.
 //! - [`std_gen`]: selene's standard library for the game, generated from the installed game.
 //! - [`verify`]: running a check, judging it by its markers, and the report it ends in.
 
@@ -22,4 +23,5 @@ pub mod scenario;
 pub mod session;
 pub mod sim;
 pub mod std_gen;
+pub mod unit;
 pub mod verify;

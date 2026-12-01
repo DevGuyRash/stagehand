@@ -157,6 +157,56 @@ enum Cmd {
         #[arg(long)]
         spec: PathBuf,
     },
+    /// Run the mod's test files (`[unit]` in stagehand.toml) in kahlua-rs, each in a fresh state with Lua 5.1's
+    /// `package` and a `require` that honours it. A file passes when it ends without raising (and its output holds the
+    /// pass pattern and no fail pattern, where the project sets them). Exits 0 when every file passed, 1 when one
+    /// failed, 75 when it did not run or the guard stopped it.
+    Unit {
+        #[command(flatten)]
+        unit: UnitArgs,
+    },
+    /// The child process `unit` starts under the machine's guard (not for use by hand).
+    #[command(hide = true)]
+    UnitWorker {
+        #[arg(long)]
+        spec: PathBuf,
+    },
+}
+
+#[derive(clap::Args)]
+struct UnitArgs {
+    /// The project's root (the folder with stagehand.toml).
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// The run's evidence folder (it must not exist yet; default: .lab/unit-<time> in the root).
+    #[arg(long)]
+    evidence: Option<PathBuf>,
+    /// Only the files whose path holds this text.
+    #[arg(long)]
+    only: Option<String>,
+    /// Worker threads (default: one per core the machine's configuration gives the lab).
+    #[arg(long)]
+    workers: Option<usize>,
+    /// The folder holding the game, for the pz environment (default: $PZ_GAME_DIR, then the Steam libraries).
+    #[arg(long)]
+    game: Option<PathBuf>,
+    /// Stop a file still running after this many seconds (default: stagehand.toml's, else 180).
+    #[arg(long)]
+    timeout: Option<u64>,
+    /// Stop a file after this many VM instructions.
+    #[arg(long)]
+    instructions: Option<u64>,
+    /// Hold the run to this profile of the machine's configuration.
+    #[arg(long)]
+    profile: Option<String>,
+    /// Stop the whole run if it is still going after this many seconds.
+    #[arg(long)]
+    deadline: Option<u64>,
+    /// A value for every file's ARGS, after stagehand.toml's own; repeat for more.
+    #[arg(long = "arg", allow_hyphen_values = true)]
+    args: Vec<String>,
+    /// These test files instead of the ones stagehand.toml's globs name.
+    files: Vec<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -339,6 +389,11 @@ fn run(cli: Cli) -> Result<i32> {
             let spec = stagehand::sim::worker::WorkerSpec::read(&spec)?;
             Ok(if stagehand::sim::worker::work(&spec)? { 0 } else { 1 })
         }
+        Cmd::Unit { unit: args } => unit(&args),
+        Cmd::UnitWorker { spec } => {
+            let spec = stagehand::unit::worker::UnitSpec::read(&spec)?;
+            Ok(if stagehand::unit::worker::work(&spec)? { 0 } else { 1 })
+        }
         Cmd::Package { root } => {
             let m = stagehand::package::build(&root)?;
             println!("package: {} ({} files) sha256 {}", m.zip, m.files.len(), m.zip_sha256);
@@ -508,12 +563,54 @@ fn sim(a: &SimArgs) -> Result<i32> {
     }
     println!("sim: report in {}", finished.dir.join("report.md").display());
     let report = &finished.report;
-    Ok(if report.passed() {
+    Ok(if finished.interrupted {
+        130
+    } else if report.passed() {
         0
     } else if report.count(Status::Failed) > 0 {
         1
-    } else if finished.interrupted {
+    } else {
+        TEMPFAIL
+    })
+}
+
+fn unit(a: &UnitArgs) -> Result<i32> {
+    use stagehand::verify::Status;
+    let (config, _) = Config::load()?;
+    let config = match &a.profile {
+        Some(name) => config.with_profile(name)?,
+        None => config,
+    };
+    guard::catch_interrupts();
+    let options = stagehand::unit::Options {
+        root: a.root.clone(),
+        evidence: a.evidence.clone(),
+        files: a.files.clone(),
+        only: a.only.clone(),
+        workers: a.workers,
+        game: a.game.clone(),
+        timeout_s: a.timeout,
+        instructions: a.instructions,
+        args: a.args.clone(),
+        deadline: a.deadline.map(Duration::from_secs),
+    };
+    let mut worker = Command::new(std::env::current_exe()?);
+    worker.arg("unit-worker");
+    let finished = stagehand::unit::run(&options, &config, worker)?;
+    for check in finished.report.checks.iter().filter(|c| c.status == Status::NotRun || c.status == Status::Stopped) {
+        eprintln!("{:<8} {} {}", check.status.word(), check.name, check.detail);
+    }
+    for line in &finished.summary {
+        println!("{line}");
+    }
+    println!("unit: report in {}", finished.dir.join("report.md").display());
+    let report = &finished.report;
+    Ok(if finished.interrupted {
         130
+    } else if report.passed() {
+        0
+    } else if report.count(Status::Failed) > 0 {
+        1
     } else {
         TEMPFAIL
     })
