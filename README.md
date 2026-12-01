@@ -2,7 +2,7 @@
 
 stagehand is a shared, Rust-first lab for Project Zomboid (Build 42) mods. It stages the scenes a mod is tested in: the game's own dedicated server and a headless client, fixtures that set up the world, scenarios and their judges, the game's own Kahlua interpreter for unit runs, and the packaging that ships. It keeps every project's lab to the same limits on the machine they share. In-game fixtures stay Lua, because the game runs only Lua; everything around them is Rust.
 
-The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Lint, format and packaging work. Unit runs and hermetic simulations run on [kahlua-rs](https://github.com/DevGuyRash/kahlua-rs), the Rust port of the game's Kahlua: a mod's test files each in a fresh state, and its simulation in seeded rounds on worker threads, with the ratchet, the hunt and fingerprints compared between runs. Tuning, calibration and replay come next.
+The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Lint, format and packaging work. Unit runs and hermetic simulations run on [kahlua-rs](https://github.com/DevGuyRash/kahlua-rs), the Rust port of the game's Kahlua: a mod's test files each in a fresh state, and its simulation in seeded rounds on worker threads, with the ratchet, the hunt and fingerprints compared between runs. Game facts are read from the game's own classes, with the engine code a mod relies on fingerprinted. Calibration, tuning and replay come next.
 
 ## Install
 
@@ -132,6 +132,38 @@ return Sim
 - `--workers N`, `--instructions N` (a limit for each worker), `--deadline <s>`, `--no-wait`, `--wait-max <s>` and `--profile <name>` work as they do elsewhere.
 
 Each run writes its evidence into `--evidence <dir>` (default `.lab/sim-<time>`): `sim.json` (every round: outcome, seed, milliseconds, fingerprint, metrics, note, worker), `sim.log` (everything the workers printed), `report.json` and `report.md`. It exits 0 when every check passed, 1 when one failed, 75 when it did not run or the guard stopped it, and 130 when it was interrupted.
+
+### Game facts
+
+`stagehand facts` reads the values a mod takes from the game straight from the installed game's classes, with no JVM, into a generated Lua module, and fingerprints the engine code the mod relies on, so a game update that changes that code stops the lab until someone has read it. `[facts]` in `stagehand.toml` names both:
+
+```toml
+[facts]
+module = "Contents/mods/MyMod/common/media/lua/shared/MyMod/GameFacts.lua"
+fingerprints = "tests/facts/fingerprints.txt"
+
+[[facts.value]]
+name = "bite.reach"                      # dotted: the module's nesting (GameFacts.bite.reach)
+field = "zombie.ai.ZombieRules.REACH"    # a field's compile-time constant, a number, a boolean or a string
+
+[[facts.value]]
+name = "lunge.delay"
+method = "zombie.ai.ZombieRules.lunge"   # a method's numeric literals, every overload's in turn by descriptor,
+literal = 2                              # and this one of them (0 is the first)
+
+[[facts.watch]]
+code = "zombie.ai.ZombieRules.lunge"     # a method with all its overloads, or a class's every method as Class.*
+note = "the lunge's timing in Model.lua"
+```
+
+- `stagehand facts` writes the module, each value with a comment naming where it was read, and the fingerprints file, each watched piece of code with its hash and its note. A method a value is read from is watched too, so a game update that moves its literals stops the run rather than changing the value unseen.
+- When watched code is not as the fingerprints file records it (changed, or not fingerprinted yet, as on the first run or with the file gone), it writes nothing, names the code and its note, and exits 1: read that code, mend what the note names, then run `stagehand facts --accept-engine`. Watched code the game no longer has stops every run, accepted or not, until its watch is moved or removed (the Java runtime's own code is read from the runtime the game ships beside its jar). A note changed in `stagehand.toml` needs no accepting.
+- `--check` writes nothing and exits 1 when either file is not what the game and `stagehand.toml` give now: a value or a fingerprint that changed, code watched but not yet fingerprinted or fingerprinted but no longer watched, or a file edited by hand.
+- `--game <dir>` names the install, as elsewhere.
+
+A fingerprint hashes the code's instructions with what they load, call and touch, a call site's bootstrap method and arguments by what they are (a string concatenation's recipe, the method a method reference names), a lambda's body inlined where the code makes it however deep it nests, its branches (by instruction, not offset), its exception handlers and the method's access flags. It leaves out line numbers, local variable names, the layout of the class's constant pool (so `ldc` and `ldc_w` count as one, and so do a bootstrap entry's places in the table) and the numbers javac names lambdas by (`lambda$run$3`, counted through the whole class: a lambda is numbered by where it first comes in the code instead, and `Class.*` takes the class's synthetic methods without their names), so the same code rebuilt keeps its fingerprint. An enum switch's table, which javac puts in a class of its own (`Outer$1`) and fills in that class's static initializer, counts as part of the code that reads it. An anonymous class's methods are that class's own: watch them as `a.b.Outer$1.*`.
+
+The module is Lua 5.1 that the game's Kahlua reads alike: a float as the shortest decimal that reads back as the same float (`0.72f` as `0.72`), a boolean field as `true` or `false`, a char field as its code, a negative zero, NaN or infinity computed, a string with every byte ASCII (escapes as `\ddd`), and a key that is a reserved word quoted. A long beyond 2^53, which a Lua number cannot hold exactly, a string outside ASCII, a name inside another value's or given twice, and a field set in code rather than by a constant (read it as one of a method's literals) are refused. It exits 0 when everything is as the game gives it (and written), 1 when something differs or the configuration is wrong, and 75 when there is no install to read.
 
 ### Game sessions
 
