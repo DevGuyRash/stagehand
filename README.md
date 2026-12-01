@@ -53,6 +53,7 @@ args = []                          # every file's ARGS
 timeout_s = 180                    # one file's time
 # pass = "^\\d+ passed, 0 failed$" # a line every passing file prints (a regular expression)
 # fail = ["^not ok"]               # lines no passing file prints
+doubles = true                     # require "stagehand/doubles": game doubles from the game's own API
 ```
 
 Each file runs in a fresh state of its own, so nothing one file puts in place (globals, stubs, loaded modules) reaches another. Files run from the project's root. A file gets `ARGS`, `clock()` and Lua 5.1's `package` table with a `require` that works as Lua 5.1's does, so a test can stub a module before requiring the code that uses it and the same file runs under Lua 5.1 and in the game's Kahlua alike:
@@ -62,11 +63,40 @@ Each file runs in a fresh state of its own, so nothing one file puts in place (g
 
 A file passes when it runs to its end without raising, and, where the project sets them, when its output holds the pass pattern and no fail pattern. A file past its time is asked to stop at its next call or loop, and fails even if a `pcall` in it caught that; one that does not stop within 10 s more (held in a native function) ends the run, and the files left are reported unfinished.
 
+#### Game doubles
+
+With `doubles = true`, a test can `require "stagehand/doubles"`: stand-ins for the game's Java objects and global functions that can only be what the game has. So a double cannot hide a method the game lacks, the way a hand-written double can. stagehand reads the game's API from its install with no JVM, and reads Kahlua's own rules from the game's code rather than writing them down:
+- **Classes:** exactly those `exposeAll` hands to `setExposed`, directly or through the helpers it calls, since the game's exposer overrides Kahlua's `shouldExpose` with membership of that set. Exposure that happens only under `Core.debug` is left out, as are classes the exposer refuses outright. A class exposed a method at a time has just those methods.
+- **Instance methods:** Java's `getMethods`, read from the jar and, for the JDK's types, from the Java runtime the game ships. Static methods, those marked `@HiddenFromLua` and the `Object` methods the exposer refuses are left out.
+- **Class tables:** static methods, static fields, and `new` where there is a public constructor on a concrete class.
+- **Globals:** the global functions, and the names the game's Java sets (`Events`, `Hook`), the registrars it calls included.
+
+A class is named by its simple name, or by its full name with dots (`zombie.scripting.objects.ItemKey.Food`). A simple name that several exposed classes share is refused with their full names, since which one the game gives that global depends on the order it exposes them in.
+
+Each run says how many classes and globals it read; a class with a supertype in neither the jar nor the runtime is unchecked, and the run names that supertype. With no install the run is NOT RUN; an install whose API cannot be read fails it.
+
+```lua
+local D = require "stagehand/doubles"
+local axe = D.double("HandWeapon", {})
+local player = D.double("IsoPlayer", { getPrimaryHandItem = axe, getX = 10 })
+D.double("IsoPlayer", { getPrimaryItem = axe })  -- raises: IsoPlayer has no method getPrimaryItem (did you mean getPrimaryHandItem?)
+player:getY()                                    -- raises: IsoPlayer:getY was called, but this double does not stub it
+D.stub("getPlayer", function() return player end)  -- only a global the game has
+D.strict()                                       -- every game global the test left undefined raises when called, naming itself
+D.instanceof(player, "IsoGameCharacter")         --> true
+```
+
+- `D.double(class, stubs)`: an instance of one of the game's classes, a userdata as the game's own objects are. Each stub is a function, or any other value for a method that returns it. A method of the class left unstubbed raises when called. A name the class does not have reads as nil, as on the game's own objects. A real method may be stubbed anew by assigning it. As on the game's objects, the metatable's `__index` is a table of methods, where code may hook one (`getmetatable(obj).__index.update = ...`).
+- `D.class(class, stubs)`: the class's table, with its static methods (stubbed as for an instance), its static fields (values as they are) and `new`. Like Kahlua, it puts the table at the class's full name, building the tables on the way, and at its simple name when only one exposed class has it. Assigning a name the table cannot have raises.
+- `D.stub(name, value)`, `D.strict()`: the game's globals, only those it has. `strict` stands in for the global functions, and leaves the tables the game's Java sets for the test to stub.
+- `D.instanceof(object, class)`: what the game's `instanceof` would answer. That is true for the double's class and the exposed classes above it, a nested class named `Outer$Inner`; a class Kahlua does not expose is never one.
+- `D.methods(class)`, `D.has(class, method)`, `D.checked(class)`: what a class has. An unchecked class's doubles take any method.
+
 - `stagehand unit [files...]` runs the files named, or else every file the globs find. `--only <text>` keeps the files whose path holds it.
 - `--arg <value>` (repeatable) adds to every file's `ARGS` after the project's own.
 - `--timeout <s>`, `--instructions N` (each file's limits), `--workers N`, `--deadline <s>` and `--profile <name>` work as they do elsewhere. A unit run is light: it keeps to the lab's cores and priority under the guard, but takes no heavy slot and waits for no memory.
 
-Each run writes `unit.log` (everything, by file), `files/<n>-<name>.log` (each file's output as it prints it, then its error and traceback), `report.json` and `report.md` into `--evidence <dir>` (default `.lab/unit-<time>`). It exits 0 when every file passed, 1 when one failed (or the run could not be set up: no `[unit]`, no files, a bad pattern), 75 when it did not run (no install for `pz`) or the guard stopped it, and 130 when it was interrupted.
+Each run writes `unit.log` (everything, by file), `files/<n>-<name>.log` (each file's output as it prints it, then its error and traceback), `report.json` and `report.md` into `--evidence <dir>` (default `.lab/unit-<time>`). It exits 0 when every file passed, 1 when one failed (or the run could not be set up: no `[unit]`, no files, a bad pattern), 75 when it did not run (no install for `pz`, or for the doubles' API) or the guard stopped it, and 130 when it was interrupted.
 
 ### Hermetic simulations
 
