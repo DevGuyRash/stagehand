@@ -232,14 +232,6 @@ fn a_module_that_is_not_a_simulation_stops_its_workers_with_why() {
     assert!(c.workers[0].error.contains("two scenarios are named a"), "{}", c.workers[0].error);
 }
 
-#[test]
-fn a_field_survives_its_escapes() {
-    for text in ["plain", "tab\there", "line\nbreak\r", "100%", "%25 already", "%", "%0", "a%09b"] {
-        assert_eq!(unescape(&escape(text)), text);
-        assert!(!escape(text).contains(['\t', '\n', '\r']));
-    }
-}
-
 fn round(scenario: &str, round: u64, outcome: Outcome) -> Round {
     Round {
         scenario: scenario.into(),

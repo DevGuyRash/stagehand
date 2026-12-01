@@ -5,10 +5,10 @@
 //! output as `<worker>\t<line>`; the child's own lines are `lab\t<line>`.
 
 use super::{DRIVER, Environment, escape};
-use anyhow::{Context, Result, anyhow};
-use kahlua::{ErrorKind, Lua, Script, pool, runner};
+use crate::lua;
+use anyhow::{Context, Result};
+use kahlua::{Lua, Script, pool, runner};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::PathBuf;
 
 /// What the child is to run, written by the lab into the run's evidence folder.
@@ -35,41 +35,15 @@ impl WorkerSpec {
     }
 }
 
-fn say(line: &str) {
-    let _ = writeln!(std::io::stdout().lock(), "lab\t{line}");
-}
-
 /// Play the rounds: true when every worker ended by itself, false when one raised, hit a limit or panicked.
 pub fn work(spec: &WorkerSpec) -> Result<bool> {
-    let mut roots = spec.roots.clone();
     let game = match spec.environment {
-        Environment::Kahlua2 => {
-            say("STAGEHAND-ENVIRONMENT\tkahlua2: upstream Kahlua2's environment");
-            None
-        }
-        Environment::Pz => {
-            let game = spec.game_dir.clone().ok_or_else(|| anyhow!("the pz environment needs the game's folder"))?;
-            let (_, build) = kahlua_pz::profile_build(&game)
-                .map_err(|e| anyhow!("the game's Kahlua from {}: {e}", game.display()))?;
-            say(&format!(
-                "STAGEHAND-ENVIRONMENT\t{}",
-                escape(&format!(
-                    "pz: the game's Kahlua from {} ({}; its stdlib.lua {} the one checked against {})",
-                    game.display(),
-                    build.kahlua_version,
-                    if build.as_checked { "is" } else { "is not" },
-                    build.checked
-                ))
-            ));
-            roots.extend(kahlua_pz::game_roots(&game));
-            Some(game)
-        }
+        Environment::Pz => spec.game_dir.as_deref(),
+        Environment::Kahlua2 => None,
     };
-    let require = runner::Require::new(roots);
-    let state = || match &game {
-        None => Ok(Lua::new()),
-        Some(dir) => kahlua_pz::profile(dir),
-    };
+    lua::emit("lab", &format!("STAGEHAND-ENVIRONMENT\t{}", escape(&lua::describe(spec.environment, game)?)));
+    let require = runner::Require::new(lua::roots(spec.environment, game, &spec.roots));
+    let state = || lua::state(game);
     let setup = |lua: &mut Lua, _worker: usize| -> Result<(), kahlua::Error> {
         require.register(lua)?;
         lua.set_instruction_limit(spec.instructions);
@@ -78,11 +52,7 @@ pub fn work(spec: &WorkerSpec) -> Result<bool> {
     };
     let script = Script { source: DRIVER, name: Some("stagehand-sim") };
     let results = pool::run_streaming(spec.workers.max(1), state, setup, &script, &spec.args, |index, line| {
-        // Each physical line carries its worker, so nothing a module prints can pass for another worker's line.
-        let mut out = std::io::stdout().lock();
-        for piece in line.split('\n') {
-            let _ = writeln!(out, "{index}\t{}", piece.trim_end_matches('\r'));
-        }
+        lua::emit(&index.to_string(), line)
     });
     let mut all_ended = true;
     for (index, result) in results.iter().enumerate() {
@@ -90,27 +60,18 @@ pub fn work(spec: &WorkerSpec) -> Result<bool> {
             None => ("ok", String::new()),
             Some(e) => {
                 all_ended = false;
-                let status = match e.kind {
-                    ErrorKind::Memory
-                    | ErrorKind::InstructionLimit
-                    | ErrorKind::Interrupt
-                    | ErrorKind::StackOverflow => "limit",
-                    ErrorKind::Panic => "panic",
-                    _ => "error",
-                };
-                let mut text = e.to_string();
-                if !e.traceback.is_empty() && !text.contains(&e.traceback) {
-                    text = format!("{text}\n{}", e.traceback);
-                }
-                (status, text)
+                (lua::error_status(e), lua::error_text(e))
             }
         };
-        say(&format!(
-            "STAGEHAND-WORKER\t{index}\t{status}\t{}\t{}\t{}",
-            result.instructions,
-            result.wall_time.as_millis(),
-            escape(&error)
-        ));
+        lua::emit(
+            "lab",
+            &format!(
+                "STAGEHAND-WORKER\t{index}\t{status}\t{}\t{}\t{}",
+                result.instructions,
+                result.wall_time.as_millis(),
+                escape(&error)
+            ),
+        );
     }
     Ok(all_ended)
 }

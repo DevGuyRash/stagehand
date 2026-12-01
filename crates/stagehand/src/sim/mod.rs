@@ -15,6 +15,9 @@
 
 pub mod worker;
 
+pub use crate::lua::{Environment, escape, unescape};
+
+use crate::lua::{self, write_whole};
 use crate::machine::{self, Config, Limits, Wait, guard};
 use crate::package::Project;
 use crate::verify::{Check, Report, Status};
@@ -24,7 +27,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, LineWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// The chunk every worker runs: it loads the mod's module and plays the rounds it claims.
@@ -39,26 +42,6 @@ const BASELINE_HEADER: &str = "\
 # recorded here, or when a hunted round recorded as passed is lost. `stagehand sim --record` writes what a run measured.
 
 ";
-
-/// The Kahlua environment the rounds run in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Environment {
-    /// The game's own: its `stdlib.lua`, natives and limits, read from the install.
-    #[default]
-    Pz,
-    /// Upstream Kahlua2's.
-    Kahlua2,
-}
-
-impl std::fmt::Display for Environment {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Environment::Pz => "pz",
-            Environment::Kahlua2 => "kahlua2",
-        })
-    }
-}
 
 /// `[sim]` in a mod's `stagehand.toml`.
 #[derive(Debug, Clone, Deserialize)]
@@ -293,38 +276,6 @@ impl Plan {
 
 fn first_zero_only_rounds(plan: &Plan, section: &SimSection) -> bool {
     plan.first == 0 && plan.seed == section.seed && plan.settings.is_empty()
-}
-
-/// A field of a result line: `%`, tab and line breaks as `%XX`.
-pub fn escape(text: &str) -> String {
-    text.replace('%', "%25").replace('\t', "%09").replace('\n', "%0A").replace('\r', "%0D")
-}
-
-pub fn unescape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find('%') {
-        out.push_str(&rest[..i]);
-        let decoded = match rest.get(i + 1..i + 3) {
-            Some("25") => Some('%'),
-            Some("09") => Some('\t'),
-            Some("0A") => Some('\n'),
-            Some("0D") => Some('\r'),
-            _ => None,
-        };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[i + 3..];
-            }
-            None => {
-                out.push('%');
-                rest = &rest[i + 1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1013,7 +964,7 @@ pub fn run(o: &Options, config: &Config, worker: Command, note: impl FnMut(&str)
     let baseline = Baseline::read(&baseline_path)?;
     let plan = Plan::new(&section, baseline.as_ref(), o)?;
     let other = o.compare.as_deref().map(SimRecord::read).transpose()?;
-    let dir = evidence_dir(o)?;
+    let dir = lua::evidence_dir(&o.root, o.evidence.as_deref(), "sim")?;
     let log = dir.join("sim.log");
     let mut report = Report::new();
     let finish = |report: Report, summary: Vec<String>, interrupted: bool| -> Result<Finished> {
@@ -1027,35 +978,22 @@ pub fn run(o: &Options, config: &Config, worker: Command, note: impl FnMut(&str)
 
     let game = match section.environment {
         Environment::Kahlua2 => None,
-        Environment::Pz => match game_dir(o.game.as_deref()) {
+        Environment::Pz => match lua::game_dir(o.game.as_deref()) {
             Ok(dir) => Some(dir),
             Err(e) => return not_run(report, format!("the pz environment needs the game's install: {e:#}")),
         },
     };
-    let mut roots = Vec::new();
-    for root in &section.roots {
-        let path = o.root.join(root);
-        let path = path.canonicalize().with_context(|| format!("[sim] roots: {}", path.display()))?;
-        roots.push(path);
-    }
+    let roots = lua::project_dirs(&o.root, &section.roots, "[sim] roots")?;
     let limits = Limits::from_config(config)?;
-    let workers = o.workers.unwrap_or_else(|| {
-        if limits.cores.is_empty() {
-            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
-        } else {
-            limits.cores.len()
-        }
-    });
+    let workers = lua::workers(o.workers, &limits);
     let spec = worker::WorkerSpec {
         environment: section.environment,
         game_dir: game,
         roots,
         args: plan.args(&section.module),
-        workers: workers.max(1),
+        workers,
         instructions: o.instructions,
-        memory_per_worker: limits
-            .run_max_gib
-            .map(|gib| (gib * 0.8 / workers.max(1) as f64 * 1024.0 * 1024.0 * 1024.0) as usize),
+        memory_per_worker: lua::memory_per_state(&limits, workers),
     };
     let spec_path = dir.join("spec.json");
     std::fs::write(&spec_path, serde_json::to_string_pretty(&spec)? + "\n")?;
@@ -1069,24 +1007,21 @@ pub fn run(o: &Options, config: &Config, worker: Command, note: impl FnMut(&str)
     let started = Instant::now();
     let mut command = worker;
     command.arg("--spec").arg(&spec_path);
-    let (mut prepared, enforcement) = guard::prepare(&command, &limits);
-    let stderr = std::fs::File::create(dir.join("worker-stderr.log"))?;
-    prepared.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr);
-    eprintln!(
-        "stagehand: sim: {} worker(s) in {} under {enforcement}; evidence in {}",
-        spec.workers,
-        section.environment,
-        dir.display()
-    );
-    let mut guarded = guard::Guarded::spawn(prepared, enforcement, &limits)?;
-    let stdout = guarded.take_stdout().context("the simulation's output was not piped")?;
+    let stderr = dir.join("worker-stderr.log");
+    let banner = |enforcement: &machine::Enforcement| {
+        eprintln!(
+            "stagehand: sim: {} worker(s) in {} under {enforcement}; evidence in {}",
+            spec.workers,
+            section.environment,
+            dir.display()
+        )
+    };
     let reader = {
         let (log, plan) = (log.clone(), plan.clone());
-        std::thread::spawn(move || read_output(stdout, &log, &plan))
+        move |stdout| read_output(stdout, &log, &plan)
     };
-    let outcome = guarded.watch(o.deadline)?;
-    drop(held);
-    let collected = reader.join().map_err(|_| anyhow::anyhow!("the output reader panicked"))??;
+    let (outcome, collected) =
+        lua::run_child(&command, &limits, o.deadline, &stderr, banner, move || drop(held), reader)?;
     let seconds = started.elapsed().as_secs_f64();
     let environment_detail = collected.environment.clone().unwrap_or_default();
 
@@ -1116,18 +1051,16 @@ pub fn run(o: &Options, config: &Config, worker: Command, note: impl FnMut(&str)
         && !status.success()
     {
         // The environment could not be built (the install's stdlib.lua, say): not the module's failure.
-        let stderr = std::fs::read_to_string(dir.join("worker-stderr.log")).unwrap_or_default();
-        let tail: Vec<&str> = stderr.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect();
         report.checks.push(check(
             "simulation",
             Status::NotRun,
             format!(
                 "its process ended with status {} before any worker ran: {}",
                 guard::exit_code(status),
-                tail.join(" / ")
+                lua::tail(&stderr, 5)
             ),
             seconds,
-            &dir.join("worker-stderr.log"),
+            &stderr,
         ));
         return finish(report, Vec::new(), false);
     }
@@ -1188,53 +1121,6 @@ pub fn run(o: &Options, config: &Config, worker: Command, note: impl FnMut(&str)
     Ok(finished)
 }
 
-/// The install the `pz` environment is built from: only its `stdlib.lua` is read, so no JVM is needed.
-fn game_dir(explicit: Option<&Path>) -> Result<PathBuf> {
-    let holds = |dir: &Path| dir.join("stdlib.lua").is_file();
-    if let Some(dir) = explicit {
-        return [dir.to_path_buf(), dir.join("projectzomboid")]
-            .into_iter()
-            .find(|d| holds(d))
-            .with_context(|| format!("{} holds no stdlib.lua", dir.display()));
-    }
-    if let Ok(game) = crate::game::find(None)
-        && holds(&game.dir)
-    {
-        return Ok(game.dir);
-    }
-    kahlua_pz::find_game_dir().context("no install found: give --game or set PZ_GAME_DIR")
-}
-
-/// The run's evidence folder, made by this run alone: creating it fails if it exists, so two runs never share one.
-fn evidence_dir(o: &Options) -> Result<PathBuf> {
-    let make = |dir: &Path| -> std::io::Result<()> {
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::create_dir(dir)
-    };
-    if let Some(dir) = &o.evidence {
-        return match make(dir) {
-            Ok(()) => Ok(dir.clone()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                bail!("{} already exists; give each run a folder of its own", dir.display())
-            }
-            Err(e) => Err(e).with_context(|| format!("create {}", dir.display())),
-        };
-    }
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let base = o.root.join(".lab").join(format!("sim-{secs}"));
-    for n in 1.. {
-        let dir = if n == 1 { base.clone() } else { PathBuf::from(format!("{}-{n}", base.display())) };
-        match make(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).with_context(|| format!("create {}", dir.display())),
-        }
-    }
-    unreachable!("the folders to try never run out")
-}
-
 /// Read the child's output as it comes: every line into `sim.log`, the results into what is collected, and a word on
 /// each scenario as its rounds are all in.
 fn read_output(stdout: std::process::ChildStdout, log: &Path, plan: &Plan) -> Result<Collected> {
@@ -1281,13 +1167,6 @@ fn read_output(stdout: std::process::ChildStdout, log: &Path, plan: &Plan) -> Re
         collected.log_error = Some(e.to_string());
     }
     Ok(collected)
-}
-
-fn write_whole(path: &Path, text: &str) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
-    Ok(())
 }
 
 #[cfg(test)]
