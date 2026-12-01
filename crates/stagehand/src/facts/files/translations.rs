@@ -1,4 +1,5 @@
 use super::Media;
+use crate::display_path;
 use anyhow::{Context, Result, bail, ensure};
 use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -200,7 +201,7 @@ fn read_object<T: serde::de::DeserializeOwned>(dir: &Path, path: &Path) -> Resul
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    ensure!(real.starts_with(dir), "{} resolves outside {}", path.display(), dir.display());
+    ensure!(real.starts_with(dir), "{} resolves outside {}", display_path(path), display_path(dir));
     let bytes = std::fs::read(real)?;
     let mut json = serde_json::Deserializer::from_slice(&bytes);
     let map = unique_object(&mut json)?;
@@ -238,7 +239,7 @@ fn language_stack(dir: &Path, requested: &str) -> Result<Vec<String>> {
         }
         let path = dir.join(&name).join("language.json");
         let metadata =
-            read_object::<serde_json::Value>(dir, &path).with_context(|| format!("read {}", path.display()))?;
+            read_object::<serde_json::Value>(dir, &path).with_context(|| format!("read {}", display_path(&path)))?;
         let Some(meta) = metadata else {
             ensure!(!stack.is_empty() || name == "EN", "the game has no language metadata for {name}");
             break;
@@ -250,7 +251,7 @@ fn language_stack(dir: &Path, requested: &str) -> Result<Vec<String>> {
                     .and_then(|v| v.as_str())
                     .is_some_and(|s| s.chars().any(|c| !c.is_whitespace() && !c.is_control())),
             "unsupported language metadata in {}",
-            path.display()
+            display_path(&path)
         );
         stack.push(name);
         match meta.get("base") {
@@ -288,7 +289,7 @@ impl Media {
             let values = match self.translations.tables.entry(path) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let map = read_object(&dir, e.key()).with_context(|| format!("read {}", e.key().display()))?;
+                    let map = read_object(&dir, e.key()).with_context(|| format!("read {}", display_path(e.key())))?;
                     e.insert(map.unwrap_or_default())
                 }
             };

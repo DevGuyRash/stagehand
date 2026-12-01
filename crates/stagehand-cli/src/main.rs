@@ -476,9 +476,9 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Game { game } => {
             let game = stagehand::game::find(game.as_deref())?;
-            println!("game: {}", game.dir.display());
-            println!("jar: {}", game.jar.display());
-            println!("java: {}", game.java.display());
+            println!("game: {}", stagehand::display_path(&game.dir));
+            println!("jar: {}", stagehand::display_path(&game.jar));
+            println!("java: {}", stagehand::display_path(&game.java));
             Ok(0)
         }
     }

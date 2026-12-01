@@ -2,6 +2,7 @@
 //! is read from, the child process the states run in under the machine's guard, the line protocol between them, and
 //! the evidence folder a run writes into.
 
+use crate::display_path;
 use crate::machine::{Enforcement, Limits, Outcome, guard};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -45,10 +46,10 @@ pub fn describe(environment: Environment, game: Option<&Path>) -> Result<String>
         (Environment::Pz, None) => bail!("the pz environment needs the game's folder"),
         (Environment::Pz, Some(game)) => {
             let (_, build) = kahlua_pz::profile_build(game)
-                .map_err(|e| anyhow!("the game's Kahlua from {}: {e}", game.display()))?;
+                .map_err(|e| anyhow!("the game's Kahlua from {}: {e}", display_path(game)))?;
             Ok(format!(
                 "pz: the game's Kahlua from {} ({}; its stdlib.lua {} the one checked against {})",
-                game.display(),
+                display_path(game),
                 build.kahlua_version,
                 if build.as_checked { "is" } else { "is not" },
                 build.checked
@@ -89,7 +90,7 @@ pub fn game_dir(explicit: Option<&Path>) -> Result<PathBuf> {
         return [dir.to_path_buf(), dir.join("projectzomboid"), dir.join("java")]
             .into_iter()
             .find(|d| holds(d))
-            .with_context(|| format!("{} holds no stdlib.lua", dir.display()));
+            .with_context(|| format!("{} holds no stdlib.lua", display_path(dir)));
     }
     if let Ok(game) = crate::game::find(None)
         && holds(&game.dir)
@@ -108,7 +109,7 @@ pub fn game_jar(explicit: Option<&Path>) -> Result<PathBuf> {
             .into_iter()
             .map(|d| d.join(JAR))
             .find(|jar| jar.is_file())
-            .with_context(|| format!("{} holds no {JAR}", dir.display()));
+            .with_context(|| format!("{} holds no {JAR}", display_path(dir)));
     }
     if let Ok(game) = crate::game::find(None) {
         return Ok(game.jar);

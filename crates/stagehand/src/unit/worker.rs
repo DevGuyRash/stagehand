@@ -6,6 +6,7 @@
 //! `lab\tSTAGEHAND-FILE\t<index>\t<status>\t<ms>\t<instructions>\t<error>`, the status `ok`, `error`, `limit`,
 //! `timeout` or `panic`.
 
+use crate::display_path;
 use crate::game_api::Api;
 use crate::lua::{self, Environment, escape};
 use anyhow::{Context, Result};
@@ -190,7 +191,7 @@ fn run_file(
     lua.set_memory_limit(spec.memory_per_state);
     let stop = lua.interrupt_handle();
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), stop.clone(), index));
-    let text = std::fs::read(file).map_err(|e| ("error", 0, format!("read {}: {e}", file.display())))?;
+    let text = std::fs::read(file).map_err(|e| ("error", 0, format!("read {}: {e}", display_path(file))))?;
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let before = lua.instructions();
     let ran = lua.load(&String::from_utf8_lossy(&text), &name).and_then(|chunk| lua.call(chunk, &[]));
@@ -221,7 +222,7 @@ fn compile(ctx: &mut Ctx<'_>, path: &Path) -> Result<Option<kahlua::FnRef>, kahl
     if !path.is_file() {
         return Ok(None);
     }
-    let bytes = std::fs::read(path).map_err(|e| kahlua::Error::runtime(format!("{}: {e}", path.display())))?;
+    let bytes = std::fs::read(path).map_err(|e| kahlua::Error::runtime(format!("{}: {e}", display_path(path))))?;
     let chunk_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let proto = kahlua_compiler::compile(&String::from_utf8_lossy(&bytes), &chunk_name)
         .map_err(|e| kahlua::Error::runtime(e.into_message()))?;
@@ -240,7 +241,7 @@ fn open(ctx: &mut Ctx<'_>) -> Result<Ret, kahlua::Error> {
         }
         None => {
             ctx.push(Value::Nil)?;
-            ctx.push_str(&format!("\n\tno file '{}'", path.display()))?;
+            ctx.push_str(&format!("\n\tno file '{}'", display_path(&path)))?;
             Ok(Ret::Values(2))
         }
     }
@@ -267,7 +268,7 @@ fn find(ctx: &mut Ctx<'_>) -> Result<Ret, kahlua::Error> {
             ctx.push(Value::Function(function))?;
             return Ok(Ret::Values(1));
         }
-        looked.push_str(&format!("\n\tno file '{}'", path.display()));
+        looked.push_str(&format!("\n\tno file '{}'", display_path(&path)));
     }
     ctx.push(Value::Nil)?;
     ctx.push_str(&looked)?;

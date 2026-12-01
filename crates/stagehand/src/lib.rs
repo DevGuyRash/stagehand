@@ -17,6 +17,9 @@
 //! - [`std_gen`]: selene's standard library for the game, generated from the installed game.
 //! - [`verify`]: running a check, judging it by its markers, and the report it ends in.
 
+use std::borrow::Cow;
+use std::path::Path;
+
 pub mod check;
 pub mod facts;
 pub mod game;
@@ -30,6 +33,17 @@ pub mod sim;
 pub mod std_gen;
 pub mod unit;
 pub mod verify;
+
+/// A game file in messages and reports. Only native separators are translated;
+/// a backslash in a Unix filename is part of its name.
+pub fn display_path(path: &Path) -> Cow<'_, str> {
+    let name = path.to_string_lossy();
+    if cfg!(windows) { forward_slashes(name) } else { name }
+}
+
+pub(crate) fn forward_slashes(name: Cow<'_, str>) -> Cow<'_, str> {
+    if name.contains('\\') { Cow::Owned(name.replace('\\', "/")) } else { name }
+}
 
 /// The fake install the library's own tests read (shared with the command's tests).
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Readers for game data selected by file facts. XML paths select text from the resolved PZXmlUtil DOM.
 
+use crate::display_path;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -92,7 +93,7 @@ impl Media {
 
     fn folder(&self) -> Result<&Path> {
         if !self.dir.is_dir() {
-            bail!("the install has no media folder at {}", self.dir.display());
+            bail!("the install has no media folder at {}", display_path(&self.dir));
         }
         Ok(&self.dir)
     }
@@ -309,8 +310,8 @@ impl Media {
             let table = self.folder()?.join("fileGuidTable.xml");
             if table.is_file() {
                 let table = self.xml_path(&table)?;
-                let text = std::fs::read_to_string(&table).with_context(|| format!("read {}", table.display()))?;
-                let root = parse_xml(&text).with_context(|| format!("read {}", table.display()))?;
+                let text = std::fs::read_to_string(&table).with_context(|| format!("read {}", display_path(&table)))?;
+                let root = parse_xml(&text).with_context(|| format!("read {}", display_path(&table)))?;
                 let install = self.dir.parent().unwrap_or(Path::new("."));
                 for files in root.elements().filter(|e| e.tag == "files") {
                     let field = |name: &str| files.elements().find(|e| e.tag == name).and_then(|e| e.value().ok());
@@ -331,21 +332,21 @@ impl Media {
     fn xml_path(&mut self, path: &Path) -> Result<PathBuf> {
         let relative = path
             .strip_prefix(&self.dir)
-            .with_context(|| format!("{} is outside the game media folder", path.display()))?;
+            .with_context(|| format!("{} is outside the game media folder", display_path(path)))?;
         let mut clean = PathBuf::new();
         for part in relative.components() {
             match part {
                 std::path::Component::Normal(name) => clean.push(name),
                 std::path::Component::CurDir => {}
                 std::path::Component::ParentDir if clean.pop() => {}
-                _ => bail!("{} escapes the game media folder", path.display()),
+                _ => bail!("{} escapes the game media folder", display_path(path)),
             }
         }
         let mut at = self.dir.clone();
         for name in &clean {
             if !self.xml.directories.contains_key(&at) {
                 let mut names = HashMap::new();
-                for entry in std::fs::read_dir(&at).with_context(|| format!("read directory {}", at.display()))? {
+                for entry in std::fs::read_dir(&at).with_context(|| format!("read directory {}", display_path(&at)))? {
                     let name = entry?.file_name();
                     if let Some(key) = name.to_str() {
                         names.entry(key.to_lowercase()).and_modify(|v| *v = None).or_insert(Some(name));
@@ -356,12 +357,12 @@ impl Media {
             let wanted = name.to_str().context("non-Unicode XML path")?.to_lowercase();
             let actual = self.xml.directories[&at]
                 .get(&wanted)
-                .with_context(|| format!("no {wanted} in {}", at.display()))?
+                .with_context(|| format!("no {wanted} in {}", display_path(&at)))?
                 .as_ref()
-                .with_context(|| format!("case-insensitive XML path {wanted} is ambiguous in {}", at.display()))?;
+                .with_context(|| format!("case-insensitive XML path {wanted} is ambiguous in {}", display_path(&at)))?;
             at.push(actual);
             if at.is_symlink() {
-                bail!("cannot follow symlink in XML path {}", at.display());
+                bail!("cannot follow symlink in XML path {}", display_path(&at));
             }
         }
         Ok(at)
@@ -371,7 +372,7 @@ impl Media {
     /// laid over what its `x_extends` names, each read the same way.
     fn read_xml(&mut self, path: &Path, depth: usize) -> Result<std::rc::Rc<Element>> {
         if depth > CHAIN {
-            bail!("{}: x_extends and x_include go {CHAIN} files deep (a cycle?)", path.display());
+            bail!("{}: x_extends and x_include go {CHAIN} files deep (a cycle?)", display_path(path));
         }
         let path = self.xml_path(path)?;
         if let Some((cached, root)) = self.xml.resolved.get(&depth)
@@ -379,8 +380,8 @@ impl Media {
         {
             return Ok(root.clone());
         }
-        let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        let mut element = parse_xml(&text).with_context(|| format!("read {}", path.display()))?;
+        let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", display_path(&path)))?;
+        let mut element = parse_xml(&text).with_context(|| format!("read {}", display_path(&path)))?;
         let include = element.attribute("x_include").to_string();
         if !include.trim_matches(|c| c <= ' ').is_empty() {
             let file = self.relative(&path, &include)?;
@@ -397,7 +398,7 @@ impl Media {
         if !extends.trim_matches(|c| c <= ' ').is_empty() {
             let file = self.relative(&path, &extends)?;
             let parent = self.read_xml(&file, depth + 1)?;
-            element = resolve(&element, &parent).with_context(|| format!("merge {}", path.display()))?;
+            element = resolve(&element, &parent).with_context(|| format!("merge {}", display_path(&path)))?;
         }
         let root = std::rc::Rc::new(element);
         self.xml.resolved.insert(depth, (path, root.clone()));

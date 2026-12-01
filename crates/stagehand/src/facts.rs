@@ -46,6 +46,10 @@ pub struct FactsSection {
     pub watch: Vec<WatchSpec>,
 }
 
+fn xml_filename<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(de)?.map(|name| crate::forward_slashes(name.into()).into_owned()))
+}
+
 /// A named value from a class constant, method literal, or installed game file.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,7 +63,7 @@ pub struct ValueSpec {
     pub literal: Option<usize>,
     /// A game XML file, from the media folder (`AnimSets/player/melee/1handed/1HDefault.xml`), and the `path` to the
     /// value in it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "xml_filename")]
     pub xml: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
@@ -1044,7 +1048,12 @@ pub fn run(o: &Options) -> Result<Ended> {
         said.push(format!("facts: wrote {}", path.display()));
     }
     said.extend(changed.into_iter().map(|c| format!("facts: accepted {c}")));
-    said.push(format!("facts: {} values, {} fingerprints, from {}", values.len(), prints.len(), jar.display()));
+    said.push(format!(
+        "facts: {} values, {} fingerprints, from {}",
+        values.len(),
+        prints.len(),
+        crate::display_path(&jar)
+    ));
     Ok(Ended::Done(said))
 }
 

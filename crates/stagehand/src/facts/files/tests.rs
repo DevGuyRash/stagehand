@@ -444,5 +444,10 @@ fn item_fields_agree_with_the_game() {
             );
         }
     }
-    eprintln!("{}/{} equal, {refused} expected refusals against {}", rows.len() - refused, rows.len(), jar.display());
+    eprintln!(
+        "{}/{} equal, {refused} expected refusals against {}",
+        rows.len() - refused,
+        rows.len(),
+        crate::display_path(&jar)
+    );
 }

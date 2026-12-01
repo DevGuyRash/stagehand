@@ -225,12 +225,12 @@ impl Scripts {
             if folder.to_string_lossy().contains("tempNotWorking") {
                 continue;
             }
-            for entry in std::fs::read_dir(&folder).with_context(|| format!("read {}", folder.display()))? {
+            for entry in std::fs::read_dir(&folder).with_context(|| format!("read {}", display_path(&folder)))? {
                 let entry = entry?;
                 let path = entry.path();
                 let ty = entry.file_type()?;
                 if ty.is_symlink() {
-                    bail!("unsupported symbolic link in the game's scripts: {}", path.display());
+                    bail!("unsupported symbolic link in the game's scripts: {}", display_path(&path));
                 }
                 if ty.is_dir() {
                     stack.push(path);
@@ -241,23 +241,23 @@ impl Scripts {
                     .is_some_and(|e| e.eq_ignore_ascii_case(b".txt"))
                 {
                     if !ty.is_file() {
-                        bail!("script path is not a regular file: {}", path.display());
+                        bail!("script path is not a regular file: {}", display_path(&path));
                     }
                     let file = path.strip_prefix(&base)?;
                     let relative = file.to_str().context("script filename is not UTF-8")?;
                     if !relative.is_ascii() {
-                        bail!("cannot verify case-insensitive non-ASCII script path {}", file.display());
+                        bail!("cannot verify case-insensitive non-ASCII script path {}", display_path(file));
                     }
                     let name = relative.to_ascii_lowercase();
                     if !names.insert(name.clone()) {
-                        bail!("ambiguous case-insensitive script path {}", file.display());
+                        bail!("ambiguous case-insensitive script path {}", display_path(file));
                     }
                     if name.contains(".tmx") {
                         continue;
                     }
                     let text = std::fs::read_to_string(&path)
-                        .with_context(|| format!("read UTF-8 script {}", path.display()))?;
-                    self.collect(file, &text).with_context(|| format!("parse script {}", file.display()))?;
+                        .with_context(|| format!("read UTF-8 script {}", display_path(&path)))?;
+                    self.collect(file, &text).with_context(|| format!("parse script {}", display_path(file)))?;
                 }
             }
         }
@@ -322,7 +322,7 @@ impl Media {
             [] => bail!("the game's scripts have no {kind} {script}"),
             many => {
                 let mut places: Vec<_> =
-                    many.iter().map(|d| format!("{} (block {})", d.path.display(), d.ordinal)).collect();
+                    many.iter().map(|d| format!("{} (block {})", display_path(&d.path), d.ordinal)).collect();
                 places.sort();
                 bail!(
                     "{kind} {script} is defined in {} places: {}; its loader combines their bodies",
@@ -336,7 +336,7 @@ impl Media {
             "evolvedrecipe" => evolved_recipe(&def.body, key, as_type),
             _ => bail!("unsupported script loader for {kind} {script}: cannot verify its scalar values"),
         };
-        result.with_context(|| format!("{kind} {script} ({}) key {key}", def.path.display()))
+        result.with_context(|| format!("{kind} {script} ({}) key {key}", display_path(&def.path)))
     }
 }
 

@@ -3,6 +3,7 @@
 //! Discovery follows LuaBuddy's (`crates/luabuddy-cli/src/discovery.rs`): an explicit folder, then `$PZ_GAME_DIR`,
 //! then every Steam library that Steam's `libraryfolders.vdf` lists.
 
+use crate::display_path;
 use crate::machine::Limits;
 use anyhow::{Result, bail};
 use std::collections::BTreeSet;
@@ -98,7 +99,7 @@ pub fn find(explicit: Option<&Path>) -> Result<Game> {
     if let Some(dir) = configured {
         return match game_in(&dir) {
             Some(game) => Ok(game),
-            None => bail!("no Project Zomboid (projectzomboid.jar beside jre64/bin/{JAVA}) in {}", dir.display()),
+            None => bail!("no Project Zomboid (projectzomboid.jar beside jre64/bin/{JAVA}) in {}", display_path(&dir)),
         };
     }
     let searched = libraries(&steam_roots());
@@ -111,7 +112,7 @@ pub fn find(explicit: Option<&Path>) -> Result<Game> {
         1 => Ok(game_in(found.iter().next().expect("one game")).expect("found before")),
         n => {
             let list = |label: &str, paths: &mut dyn Iterator<Item = &PathBuf>| -> String {
-                paths.map(|p| format!("\n  {label} {}", p.display())).collect()
+                paths.map(|p| format!("\n  {label} {}", display_path(p))).collect()
             };
             bail!(
                 "pass --game or set PZ_GAME_DIR: Steam has {n} Project Zomboid installs{}{}",

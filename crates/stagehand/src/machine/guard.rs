@@ -233,7 +233,9 @@ pub struct Guarded {
 impl Guarded {
     /// Start `command` (from `prepare`, its streams set).
     pub fn spawn(mut command: Command, enforcement: Enforcement, limits: &Limits) -> Result<Guarded> {
-        let child = command.spawn().with_context(|| format!("start {}", command.get_program().to_string_lossy()))?;
+        let child = command
+            .spawn()
+            .with_context(|| format!("start {}", crate::display_path(std::path::Path::new(command.get_program()))))?;
         #[cfg(windows)]
         {
             let mut enforcement = enforcement;

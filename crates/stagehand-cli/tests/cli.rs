@@ -368,8 +368,15 @@ fn the_game_is_found_given_named_or_in_a_steam_library() {
     let dir = fake_game(&given);
     let out = lab.cmd().env_remove("PZ_GAME_DIR").args(["game", "--game"]).arg(&given).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    assert!(text(&out.stdout).contains(&format!("game: {}", dir.display())));
-    assert!(text(&out.stdout).contains(&format!("java: {}", dir.join("jre64/bin/java").display())));
+    let shown = dir.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+    let stdout = text(&out.stdout);
+    for expected in [
+        format!("game: {shown}"),
+        format!("jar: {shown}/projectzomboid.jar"),
+        format!("java: {shown}/jre64/bin/java{}", std::env::consts::EXE_SUFFIX),
+    ] {
+        assert!(stdout.lines().any(|line| line == expected), "{expected} in {stdout}");
+    }
 
     // A second Steam library, listed in the main one's libraryfolders.vdf.
     // Steam's own folder is where each platform keeps it: under HOME on Linux and macOS, under Program Files on Windows.
@@ -392,7 +399,9 @@ fn the_game_is_found_given_named_or_in_a_steam_library() {
     }
     let out = find.args(["game"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    assert!(text(&out.stdout).contains(&format!("game: {}", dir.display())), "{}", text(&out.stdout));
+    let shown = dir.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+    let expected = format!("game: {shown}");
+    assert!(text(&out.stdout).lines().any(|line| line == expected), "{}", text(&out.stdout));
 
     let out = lab.cmd().env("PZ_GAME_DIR", lab.path("nowhere")).args(["game"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -1440,7 +1449,7 @@ xml = "AnimSets/player/melee/heavy/Crit.xml"
 path = "m_Events[m_EventName=SetMeleeDelay]/m_ParameterValue"
 [[facts.value]]
 name = "crit.speed"
-xml = "AnimSets/player/melee/heavy/Crit.xml"
+xml = 'AnimSets\player/melee\heavy\Crit.xml'
 path = "m_SpeedScale"
 [[facts.value]]
 name = "crit.attack"
@@ -1726,7 +1735,11 @@ fn facts_are_written_checked_and_stop_at_engine_code_not_as_recorded_until_accep
             "Base.Sharedé has no translation prefix; name its game translation table with `file`",
         ),
         ("key = \"SwingSound\"", "key = \"SwingSound\"\nas = \"number\"", "\"AxeSwing\" is not a number"),
-        ("path = \"m_SpeedScale\"", "path = \"m_Events\"", "m_Events matches 2 elements in <animNode>"),
+        (
+            "path = \"m_SpeedScale\"",
+            "path = \"m_Events\"",
+            "AnimSets/player/melee/heavy/Crit.xml: m_Events: m_Events matches 2 elements in <animNode>",
+        ),
         ("key = \"MaxDamage\"", "key = \"MaxDamage\"\nliteral = 1", "`literal` does not go with this kind of value"),
     ] {
         std::fs::write(root.join("stagehand.toml"), toml.replace(from, to)).unwrap();

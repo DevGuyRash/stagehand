@@ -11,6 +11,7 @@
 pub mod doubles;
 pub mod worker;
 
+use crate::display_path;
 use crate::lua::{self, Environment, unescape};
 use crate::machine::{self, Config, Limits};
 use crate::package::{Project, matches};
@@ -299,7 +300,7 @@ pub fn run(o: &Options, config: &Config, worker: Command) -> Result<Finished> {
     let mut files = if o.files.is_empty() {
         test_files(&o.root, &section.tests)?
     } else {
-        o.files.iter().map(|f| f.canonicalize().with_context(|| format!("{}", f.display()))).collect::<Result<_>>()?
+        o.files.iter().map(|f| f.canonicalize().with_context(|| display_path(f).into_owned())).collect::<Result<_>>()?
     };
     if let Some(only) = o.only.as_deref().filter(|s| !s.is_empty()) {
         files.retain(|f| display_name(&o.root, &f.canonicalize().unwrap_or_else(|_| f.clone())).contains(only));
@@ -307,9 +308,9 @@ pub fn run(o: &Options, config: &Config, worker: Command) -> Result<Finished> {
     let mut seen = std::collections::BTreeSet::new();
     let mut unique = Vec::new();
     for file in files {
-        let file = file.canonicalize().with_context(|| format!("{}", file.display()))?;
+        let file = file.canonicalize().with_context(|| display_path(&file).into_owned())?;
         if !file.is_file() {
-            bail!("{} is not a file", file.display());
+            bail!("{} is not a file", display_path(&file));
         }
         if seen.insert(file.clone()) {
             unique.push(file);
@@ -358,7 +359,7 @@ pub fn run(o: &Options, config: &Config, worker: Command) -> Result<Finished> {
         let api = match crate::game_api::Api::read(&jar) {
             Ok(api) => api,
             Err(e) => {
-                let detail = format!("the game's API could not be read from {}: {e:#}", jar.display());
+                let detail = format!("the game's API could not be read from {}: {e:#}", display_path(&jar));
                 return stop(report, Status::Failed, detail);
             }
         };
@@ -367,7 +368,7 @@ pub fn run(o: &Options, config: &Config, worker: Command) -> Result<Finished> {
             "stagehand: unit: the game's API: {} classes, {} globals, from {}",
             api.classes.len(),
             api.globals.len(),
-            jar.display()
+            display_path(&jar)
         );
         if !unchecked.is_empty() {
             let outside: Vec<&str> = outside.into_iter().take(8).collect();
@@ -508,7 +509,7 @@ fn display_name(root: &Path, file: &Path) -> String {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     match file.strip_prefix(&root) {
         Ok(relative) => relative.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
-        Err(_) => file.display().to_string(),
+        Err(_) => display_path(file).into_owned(),
     }
 }
 

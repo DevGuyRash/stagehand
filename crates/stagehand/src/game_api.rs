@@ -19,6 +19,7 @@
 //! jimage). A class with a supertype found in neither is marked unchecked: its methods are known to be at least those
 //! listed, not at most.
 
+use crate::display_path;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -684,7 +685,7 @@ struct Jimage {
 impl Jimage {
     fn open(path: &Path) -> Result<Jimage> {
         use std::io::Seek;
-        let mut file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let mut file = std::fs::File::open(path).with_context(|| format!("open {}", display_path(path)))?;
         let length = file.metadata()?.len();
         let mut header = [0u8; 28];
         file.read_exact(&mut header)?;
@@ -692,13 +693,13 @@ impl Jimage {
         if word(0) != 0xCAFE_DADA {
             bail!(
                 "{} is not a jimage this reader knows (its first word is not 0xCAFEDADA, little-endian)",
-                path.display()
+                display_path(path)
             );
         }
         let (table, locations, strings) = (word(16), word(20), word(24));
         let index = 28 + table * 8 + locations + strings;
         if index > length {
-            bail!("{}'s index runs past its end", path.display());
+            bail!("{}'s index runs past its end", display_path(path));
         }
         file.seek(std::io::SeekFrom::Start(0))?;
         let mut bytes = vec![0u8; index as usize];
@@ -838,9 +839,9 @@ pub(crate) struct Loader {
 impl Loader {
     /// The classes in the game's jar, and in the runtime beside it where there is one.
     pub fn open(jar: &Path) -> Result<Loader> {
-        let file = std::fs::File::open(jar).with_context(|| format!("open {}", jar.display()))?;
-        let zip =
-            zip::ZipArchive::new(std::io::BufReader::new(file)).with_context(|| format!("read {}", jar.display()))?;
+        let file = std::fs::File::open(jar).with_context(|| format!("open {}", display_path(jar)))?;
+        let zip = zip::ZipArchive::new(std::io::BufReader::new(file))
+            .with_context(|| format!("read {}", display_path(jar)))?;
         Ok(Loader { zip, runtime_path: runtime_modules(jar), runtime: None, cache: HashMap::new() })
     }
 
