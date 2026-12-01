@@ -1,0 +1,21 @@
+# Item.Load on complete vanilla definitions, the item getters, then KahluaNumberConverter.fromJavaToLua.
+# projectzomboid.jar SHA-256 3c4a7c5f149d784758c6fb5f8fa85f3a21d572e38bc081400e89035f8120d287
+# InstanceItem reads both moveable weights from tile data. The chair changed from 0.5 to 7.5 and the tent stayed at 6.
+Base.Axe	ConditionMax	13.0
+Base.Axe	MaxDamage	2.0
+Base.Axe	MaxHitcount	2.0
+Base.Axe	MaxRange	1.2000000476837158
+Base.Axe	MinAngle	0.7200000286102295
+Base.Axe	MinDamage	0.800000011920929
+Base.Axe	Weight	3.0
+Base.Banana	Weight	0.20000000298023224
+Base.CampingTentKit2	Weight	refuse:world sprite
+Base.Mov_WoodenChair	Weight	refuse:world sprite
+Base.Pistol	ConditionMax	10.0
+Base.Pistol	MaxDamage	1.0
+Base.Pistol	MaxHitcount	1.0
+Base.Pistol	MaxRange	15.0
+Base.Pistol	MinAngle	0.949999988079071
+Base.Pistol	MinDamage	0.6000000238418579
+Base.Pistol	Weight	1.5
+Base.WaterBottle	Weight	0.10000000149011612

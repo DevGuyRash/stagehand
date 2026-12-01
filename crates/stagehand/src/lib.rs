@@ -3,8 +3,8 @@
 //! - [`machine`]: the user's limits on this machine, held for every project's lab together (memory guards, the
 //!   machine-wide lock, CPUs and priority).
 //! - [`check`]: lint (selene) and format (StyLua) for a mod's Lua, linked in, reading Lua 5.1 only.
-//! - [`facts`]: named values read from the game's classes into a generated module, and fingerprints of watched engine
-//!   code with `--check` and `--accept`.
+//! - [`facts`]: named values read from the game's classes and data files into a generated module, and fingerprints of watched engine
+//!   code with `--check` and `--accept-engine`.
 //! - [`game`]: finding the installed game and launching its own JVM.
 //! - [`game_api`]: the game's Lua API (exposed classes, their methods, global functions), read from its jar.
 //! - [`lua`]: what `sim` and `unit` share about kahlua-rs: environments, the guarded child, the line protocol.

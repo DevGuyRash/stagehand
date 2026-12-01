@@ -972,3 +972,403 @@ pub fn rules_install(dir: &Path, build: u8) {
         &[("zombie/Rules", rules_class(build)), (rules_map_name(build), rules_map_class(build))],
     );
 }
+
+/// A runtime-visible JAXB annotation carrying its XML element name.
+fn xml_annotation(pool: &mut Pool, annotation: &str, tag: &str) -> (u16, Vec<u8>) {
+    let mut bytes = 1u16.to_be_bytes().to_vec();
+    bytes.extend(pool.utf8(&format!("Ljavax/xml/bind/annotation/{annotation};")).to_be_bytes());
+    bytes.extend(1u16.to_be_bytes());
+    bytes.extend(pool.utf8("name").to_be_bytes());
+    bytes.push(b's');
+    bytes.extend(pool.utf8(tag).to_be_bytes());
+    (pool.utf8("RuntimeVisibleAnnotations"), bytes)
+}
+
+/// A bucket whose load hook reads a field on itself, so a javac renumbering changes
+/// both its class name and a symbolic reference in its unchanged method body.
+fn anonymous_bucket(name: &str, superclass: &str) -> Vec<u8> {
+    let mut pool = Pool::default();
+    let this = pool.class(name);
+    let parent = pool.class(superclass);
+    let mut init = vec![0x2a, 0xb7];
+    init.extend(pool.method(superclass, "<init>").to_be_bytes());
+    init.push(0xb1);
+    let mut hook = vec![0x2a, 0xb4];
+    hook.extend(pool.field_typed(name, "active", "Z").to_be_bytes());
+    hook.extend([0x57, 0xb1]);
+    let fields = [(PRIVATE, pool.utf8("active"), pool.utf8("Z"), vec![])];
+    let methods = [
+        (PUBLIC, pool.utf8("<init>"), pool.utf8("()V"), vec![code_attribute(&mut pool, &init)]),
+        (PUBLIC, pool.utf8("OnLoadedAfterLua"), pool.utf8("()V"), vec![code_attribute(&mut pool, &hook)]),
+    ];
+    write_class(pool, PUBLIC, this, parent, &[], &fields, &methods)
+}
+
+/// The CLI's fake install includes the methods involved in reading vanilla files. An optional
+/// method gets an extra nop to simulate an engine update with the same game data.
+pub fn facts_install(dir: &Path, build: u8, changed: Option<(&str, &str)>) {
+    let readers: &[(&str, &[&str])] = &[
+        ("zombie/FileGuidTable", &["<init>", "getFilePathFromGuid", "loaded", "setModID"]),
+        (
+            "zombie/ZomboidFileSystem",
+            &[
+                "getFilePathFromGuid",
+                "getRelativeFile",
+                "init",
+                "isValidFilePathGuid",
+                "loadFileGuidTable",
+                "resolveFileOrGUID",
+                "resolveRelativePath",
+                "searchFolders",
+            ],
+        ),
+        ("zombie/Lua/KahluaNumberConverter", &["install"]),
+        ("zombie/Lua/KahluaNumberConverter$NumberToLuaConverter", &["fromJavaToLua"]),
+        ("zombie/core/BoxedStaticValues", &["toDouble", "<clinit>"]),
+        ("zombie/core/IndieFileLoader", &["getStreamReader"]),
+        ("zombie/core/LanguageFile", &["<init>"]),
+        ("zombie/core/Languages", &["getByName", "init", "loadLanguageDirectory", "loadTranslateDirectory"]),
+        (
+            "zombie/core/Translator",
+            &[
+                "<clinit>",
+                "forLanguageStack",
+                "formatFixer",
+                "getTextInternal",
+                "loadFiles",
+                "tryFillMapFromFile",
+                "getText",
+                "reportMissingArgumentsFromPastAbuse",
+                "fixupArgs",
+                "getDisplayItemName",
+                "getItemNameFromFullType",
+                "getItemEvolvedRecipeName",
+                "setDefaultItemEvolvedRecipeName",
+                "getRecipeName",
+                "getRecipeGroupName",
+                "getMoveableDisplayName",
+            ],
+        ),
+        ("zombie/core/Translator$1", &["<init>"]),
+        ("zombie/scripting/ScriptBucket", &["<init>", "CreateFromTokenPP", "LoadScripts"]),
+        (
+            "zombie/scripting/ScriptManager",
+            &[
+                "<init>",
+                "loadScripts",
+                "LoadedAfterLua",
+                "PostTileDefinitions",
+                "PostWorldDictionaryInit",
+                "CreateFromToken",
+                "Load",
+                "LoadFile",
+                "ParseScript",
+                "searchFolders",
+            ],
+        ),
+        (
+            "zombie/scripting/ScriptBucketCollection",
+            &[
+                "<init>",
+                "LoadScripts",
+                "PreReloadScripts",
+                "PostLoadScripts",
+                "getAllScripts",
+                "OnScriptsLoaded",
+                "OnLoadedAfterLua",
+                "OnPostTileDefinitions",
+                "OnPostWorldDictionaryInit",
+            ],
+        ),
+        ("zombie/scripting/ScriptParser$Value", &["getKey", "getValue"]),
+        ("zombie/core/math/PZMath", &["max"]),
+        ("zombie/inventory/ItemTags", &["Init"]),
+        ("zombie/scripting/objects/ItemTag", &["get"]),
+        ("zombie/scripting/objects/ItemBodyLocation", &["get"]),
+        ("zombie/scripting/objects/WeaponCategory", &["get"]),
+        ("zombie/scripting/objects/AmmoType", &["get"]),
+        ("zombie/scripting/objects/BookSubject", &["get"]),
+        ("zombie/scripting/objects/MagazineSubject", &["get"]),
+        ("zombie/scripting/entity/ComponentScript", &["<init>"]),
+        ("zombie/scripting/ScriptParser", &["parse", "parseTokens", "readBlock", "stripComments"]),
+        (
+            "zombie/scripting/entity/GameEntityScript",
+            &[
+                "LoadComponentBlock",
+                "LoadAttribute",
+                "OnScriptsLoaded",
+                "OnLoadedAfterLua",
+                "OnPostWorldDictionaryInit",
+                "PreReload",
+            ],
+        ),
+        ("zombie/entity/components/attributes/Attribute", &["<clinit>", "TypeFromName", "registerType"]),
+        (
+            "zombie/scripting/objects/BaseScriptObject",
+            &[
+                "LoadCommonBlock",
+                "OnScriptsLoaded",
+                "OnLoadedAfterLua",
+                "OnPostWorldDictionaryInit",
+                "PreReload",
+                "InitLoadPP",
+                "reset",
+            ],
+        ),
+        ("zombie/scripting/objects/ResourceLocation", &["of", "<init>"]),
+        ("zombie/scripting/objects/Registry", &["get"]),
+        ("zombie/scripting/entity/components/attributes/AttributesScript", &["parseKeyValue"]),
+        ("zombie/scripting/ScriptType", &["<clinit>", "getScriptTag"]),
+        ("zombie/entity/ComponentType", &["<clinit>"]),
+        (
+            "zombie/scripting/entity/components/fluids/FluidContainerScript",
+            &["load", "OnScriptsLoaded", "loadBlockFluids", "readFluid", "getOrCreateFluidScript"],
+        ),
+        ("zombie/scripting/objects/EvolvedRecipe", &["Load"]),
+        (
+            "zombie/scripting/objects/Item",
+            &[
+                "DoParam",
+                "Load",
+                "OnScriptsLoaded",
+                "InstanceItem",
+                "resolveModelScripts",
+                "resolveItemTypes",
+                "DoParam_VehiclePartModel",
+                "addResearchableRecipe",
+            ],
+        ),
+        ("zombie/scripting/objects/ModelScript", &["ScriptsLoaded"]),
+        ("zombie/scripting/objects/ModelKey", &["<init>"]),
+        ("zombie/scripting/entity/components/contextmenuconfig/ContextMenuConfigScript", &["load", "LoadEntry"]),
+        ("zombie/entity/components/combat/DurabilityScript", &["load"]),
+        ("zombie/iso/enums/MaterialType", &["<clinit>"]),
+        ("zombie/scripting/objects/ItemType", &["<clinit>", "get"]),
+        ("zombie/characterTextures/BloodClothingType", &["fromString"]),
+        ("zombie/entity/components/fluids/FluidUtil", &["getMinContainerCapacity"]),
+        (
+            "zombie/scripting/objects/ScriptModule",
+            &["<init>", "CreateFromTokenPP", "GetTokenType", "Load", "ParseScriptPP"],
+        ),
+        (
+            "zombie/util/PZXmlUtil",
+            &[
+                "<clinit>",
+                "createNewDocument",
+                "includeAnotherFile",
+                "isTextOnly",
+                "parseXml",
+                "parseXmlInternal",
+                "parse",
+                "resolve",
+            ],
+        ),
+        ("zombie/core/skinnedmodel/advancedanimation/AdvancedAnimator", &["LoadDefaults"]),
+        ("zombie/core/skinnedmodel/advancedanimation/AnimNode", &["Parse", "<init>", "<clinit>"]),
+        ("zombie/core/skinnedmodel/advancedanimation/AnimEvent", &["<init>"]),
+        ("zombie/core/skinnedmodel/advancedanimation/AnimEventSetVariable", &["<init>"]),
+        ("zombie/core/skinnedmodel/advancedanimation/AnimEventFlagWhileAlive", &["<init>"]),
+        (
+            "zombie/core/skinnedmodel/advancedanimation/AnimCondition",
+            &["parse", "<init>", "parseValue", "isTypeString"],
+        ),
+        ("zombie/core/skinnedmodel/advancedanimation/Anim2DBlendPicker", &["SetPickTriangles", "BuildHull"]),
+        ("zombie/core/skinnedmodel/advancedanimation/Anim2DBlendPicker$Edge", &["<init>"]),
+        ("zombie/core/skinnedmodel/advancedanimation/Anim2DBlendPicker$HullComparer", &["compare"]),
+        ("zombie/core/skinnedmodel/advancedanimation/AnimationVariableReference", &["fromRawVariableName", "parse"]),
+        ("zombie/util/list/PZArrayUtil", &["forEachReplace"]),
+        ("zombie/util/PZXmlUtil$NamedTagEntry", &["getUniqueKey"]),
+        ("zombie/util/PZXmlUtil$NamedTags", &["read"]),
+        ("zombie/util/PZXmlUtil$TagTable", &["read"]),
+        (
+            "zombie/util/StringUtils",
+            &[
+                "isNullOrEmpty",
+                "isNullOrWhitespace",
+                "isWhitespace",
+                "discardNullOrWhitespace",
+                "tryParseFloat",
+                "tryParseBoolean",
+                "isValidVariableName",
+            ],
+        ),
+    ];
+    let mut classes = vec![("zombie/Rules", rules_class(build)), (rules_map_name(build), rules_map_class(build))];
+    for &(name, methods) in readers {
+        let mut pool = Pool::default();
+        let this = pool.class(name);
+        let superclass = match name {
+            "zombie/scripting/objects/Item" => "zombie/scripting/entity/GameEntityScript",
+            "zombie/scripting/entity/GameEntityScript"
+            | "zombie/scripting/objects/EvolvedRecipe"
+            | "zombie/scripting/entity/ComponentScript" => "zombie/scripting/objects/BaseScriptObject",
+            "zombie/scripting/entity/components/attributes/AttributesScript"
+            | "zombie/scripting/entity/components/contextmenuconfig/ContextMenuConfigScript"
+            | "zombie/entity/components/combat/DurabilityScript"
+            | "zombie/scripting/entity/components/fluids/FluidContainerScript" => {
+                "zombie/scripting/entity/ComponentScript"
+            }
+            _ => "java/lang/Object",
+        };
+        let object = pool.class(superclass);
+        let mut members = Vec::new();
+        let mut fields = Vec::new();
+        for &method in methods {
+            let mut code = Vec::new();
+            if changed == Some((name, method)) {
+                code.push(0x00);
+            }
+            if method == "<init>" {
+                code.extend([0x2a, 0xb7]);
+                code.extend(pool.method(superclass, "<init>").to_be_bytes());
+                if matches!(name, "zombie/scripting/ScriptManager" | "zombie/scripting/objects/ScriptModule") {
+                    let (register, bucket) = if name == "zombie/scripting/ScriptManager" {
+                        ("addBucketCollection", "zombie/scripting/ScriptBucketCollection")
+                    } else {
+                        ("addBucket", "zombie/scripting/ScriptBucket")
+                    };
+                    let ty = format!("L{bucket};");
+                    let descriptor = pool.utf8(&format!("({ty}){ty}"));
+                    let mut attr = code_attribute(&mut pool, &[0x2b, 0xb0]);
+                    attr.1[2..4].copy_from_slice(&2u16.to_be_bytes());
+                    members.push((PUBLIC, pool.utf8(register), descriptor, vec![attr]));
+                    for field in ["items", "evolvedRecipes"] {
+                        let concrete = if field == "items" && name == "zombie/scripting/ScriptManager" {
+                            let bucket_name = if changed == Some((name, "renumber")) {
+                                "zombie/scripting/ScriptManager$2"
+                            } else {
+                                "zombie/scripting/ScriptManager$1"
+                            };
+                            classes.push((bucket_name, anonymous_bucket(bucket_name, bucket)));
+                            bucket_name
+                        } else {
+                            bucket
+                        };
+                        code.extend([0x2a, 0x2a, 0xbb]);
+                        code.extend(pool.class(concrete).to_be_bytes());
+                        code.extend([0x59, 0xb7]);
+                        code.extend(pool.method(concrete, "<init>").to_be_bytes());
+                        code.push(0xb6);
+                        code.extend(pool.method_typed(name, register, &format!("({ty}){ty}")).to_be_bytes());
+                        code.push(0xb5);
+                        code.extend(pool.field_typed(name, field, &ty).to_be_bytes());
+                        fields.push((PUBLIC, pool.utf8(field), pool.utf8(&ty), vec![]));
+                    }
+                }
+            }
+            let descriptor = if name == "zombie/entity/components/fluids/FluidUtil"
+                && method == "getMinContainerCapacity"
+            {
+                code.push(0x13);
+                code.extend(pool.float(0.05f32).to_be_bytes());
+                "()F"
+            } else if name == "zombie/scripting/objects/Item" && method == "DoParam" {
+                let equals = pool.method_typed("java/lang/String", "equalsIgnoreCase", "(Ljava/lang/String;)Z");
+                for (key, field, ty) in [
+                    ("MaxDamage", "maxDamage", "F"),
+                    ("SwingSound", "swingSound", "Ljava/lang/String;"),
+                    ("SwingAnim", "swingAnim", "Ljava/lang/String;"),
+                    ("SwingAnim", "unreachableFloat", "F"),
+                    ("Weight", "actualWeight", "F"),
+                    ("StaticModel", "staticModel", "Ljava/lang/String;"),
+                    ("MagazineType", "magazineType", "Ljava/lang/String;"),
+                    ("AimingMod", "aimingMod", "F"),
+                ] {
+                    code.extend([0x2b, 0x13]);
+                    code.extend(pool.string(key).to_be_bytes());
+                    code.push(0xb6);
+                    code.extend(equals.to_be_bytes());
+                    let branch = code.len();
+                    code.extend([0x99, 0, 0, 0x2a, 0x2c]);
+                    if ty == "F" {
+                        code.push(0xb8);
+                        code.extend(
+                            pool.method_typed("java/lang/Float", "parseFloat", "(Ljava/lang/String;)F").to_be_bytes(),
+                        );
+                    }
+                    code.push(0xb5);
+                    let member = pool.field_typed(name, field, ty);
+                    code.extend(member.to_be_bytes());
+                    if key == "Weight" {
+                        code.extend([0x2a, 0xb4]);
+                        code.extend(member.to_be_bytes());
+                        code.extend([0x0b, 0x96, 0x9c, 0, 8, 0x2a, 0x0b, 0xb5]);
+                        code.extend(member.to_be_bytes());
+                    }
+                    fields.push((PUBLIC, pool.utf8(field), pool.utf8(ty), vec![]));
+                    code.push(0xb1);
+                    let end = (code.len() - branch) as i16;
+                    code[branch + 1..branch + 3].copy_from_slice(&end.to_be_bytes());
+                }
+                "(Ljava/lang/String;Ljava/lang/String;)V"
+            } else {
+                if name == "zombie/scripting/objects/Item" {
+                    let write = match method {
+                        "resolveModelScripts" => Some(("staticModel", "Ljava/lang/String;", 0x01)),
+                        "resolveItemTypes" => Some(("magazineType", "Ljava/lang/String;", 0x01)),
+                        "InstanceItem" => Some(("aimingMod", "F", 0x0b)),
+                        _ => None,
+                    };
+                    if let Some((field, ty, value)) = write {
+                        code.extend([0x2a, value, 0xb5]);
+                        code.extend(pool.field_typed(name, field, ty).to_be_bytes());
+                    }
+                }
+                "()V"
+            };
+            code.push(if descriptor == "()F" { 0xae } else { 0xb1 });
+            let access = if method == "<clinit>" || descriptor == "()F" { STATIC } else { PUBLIC };
+            let mut attribute = code_attribute(&mut pool, &code);
+            if descriptor != "()V" {
+                attribute.1[2..4].copy_from_slice(&3u16.to_be_bytes());
+            }
+            members.push((access, pool.utf8(method), pool.utf8(descriptor), vec![attribute]));
+        }
+        if name == "zombie/scripting/objects/Item" {
+            let mut setter = vec![0x2a, 0x01, 0xb5];
+            setter.extend(pool.field_typed(name, "swingSound", "Ljava/lang/String;").to_be_bytes());
+            setter.push(0xb1);
+            members.push((PUBLIC, pool.utf8("setSilent"), pool.utf8("()V"), vec![code_attribute(&mut pool, &setter)]));
+            if changed == Some((name, "OnLoadedAfterLua")) {
+                let mut hook = vec![0x2a, 0xb6];
+                hook.extend(pool.method(name, "setSilent").to_be_bytes());
+                hook.push(0xb1);
+                members.push((
+                    PUBLIC,
+                    pool.utf8("OnLoadedAfterLua"),
+                    pool.utf8("()V"),
+                    vec![code_attribute(&mut pool, &hook)],
+                ));
+            }
+        }
+        let mut annotations = Vec::new();
+        let string = "Ljava/lang/String;";
+        let bound: &[(&str, &str, &str)] = match name {
+            "zombie/core/skinnedmodel/advancedanimation/AnimNode" => {
+                annotations.push(xml_annotation(&mut pool, "XmlRootElement", "animNode"));
+                &[
+                    ("name", string, "m_Name"),
+                    ("speedScale", if changed == Some((name, "<xml-binding>")) { "F" } else { string }, "m_SpeedScale"),
+                    ("events", "Ljava/util/List;", "m_Events"),
+                ]
+            }
+            "zombie/core/skinnedmodel/advancedanimation/AnimEvent" => &[
+                ("eventName", string, "m_EventName"),
+                ("parameterValue", string, "m_ParameterValue"),
+                ("timePc", "F", "m_TimePc"),
+            ],
+            _ => &[],
+        };
+        for &(field, descriptor, tag) in bound {
+            let mut attributes = vec![xml_annotation(&mut pool, "XmlElement", tag)];
+            if field == "events" {
+                let list = pool.utf8("Ljava/util/List<Lzombie/core/skinnedmodel/advancedanimation/AnimEvent;>;");
+                attributes.push((pool.utf8("Signature"), list.to_be_bytes().to_vec()));
+            }
+            fields.push((PUBLIC, pool.utf8(field), pool.utf8(descriptor), attributes));
+        }
+        classes.push((name, write_class_with(pool, PUBLIC, this, object, &[], &fields, &members, &annotations)));
+    }
+    std::fs::create_dir_all(dir).unwrap();
+    jar(&dir.join("projectzomboid.jar"), &classes);
+}

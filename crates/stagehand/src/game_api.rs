@@ -28,7 +28,7 @@ use std::path::Path;
 /// A class file's constant pool, as far as the reading here needs it.
 #[derive(Debug, Clone)]
 pub(crate) enum Constant {
-    Utf8(String),
+    Utf8(JavaText),
     Class(u16),
     Integer(i32),
     /// A float, by its bits.
@@ -66,6 +66,7 @@ pub(crate) struct ClassFile {
     /// The superclass's name (none for `java.lang.Object`), as the class file writes it.
     pub super_class: Option<String>,
     pub interfaces: Vec<String>,
+    pub visible_annotations: Vec<u8>,
     pub fields: Vec<Member>,
     pub methods: Vec<Member>,
     /// Its `BootstrapMethods`: each entry's method handle and static arguments, by their constants.
@@ -109,26 +110,62 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// A Java String may contain an unpaired UTF-16 surrogate. Keep the common Unicode case
+/// directly usable as Rust text and encode every original code unit in hex in the other case. The dot prefix
+/// cannot occur in a JVM internal class name, unqualified member name or descriptor.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum JavaText {
+    Unicode(Box<str>),
+    Unpaired(Box<str>),
+}
+
+impl JavaText {
+    fn symbol(&self) -> &str {
+        match self {
+            Self::Unicode(s) | Self::Unpaired(s) => s,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Unicode(s) => Some(s),
+            Self::Unpaired(_) => None,
+        }
+    }
+}
+
 /// Java's modified UTF-8, as class files write names: each UTF-16 unit in one to three bytes (a character beyond the
 /// basic plane as its two surrogates, NUL as two bytes).
-fn modified_utf8(bytes: &[u8]) -> String {
+fn modified_utf8(bytes: &[u8]) -> Result<JavaText> {
+    if bytes.is_ascii() && !bytes.contains(&0) {
+        return Ok(JavaText::Unicode(std::str::from_utf8(bytes)?.into()));
+    }
     let mut units = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let (unit, width) = if b < 0x80 {
-            (u16::from(b), 1)
-        } else if b & 0xE0 == 0xC0 && i + 1 < bytes.len() {
-            (u16::from(b & 0x1F) << 6 | u16::from(bytes[i + 1] & 0x3F), 2)
-        } else if b & 0xF0 == 0xE0 && i + 2 < bytes.len() {
-            (u16::from(b & 0x0F) << 12 | u16::from(bytes[i + 1] & 0x3F) << 6 | u16::from(bytes[i + 2] & 0x3F), 3)
-        } else {
-            (0xFFFD, 1)
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (unit, width) = match rest {
+            [a @ 1..=0x7F, ..] => (u16::from(*a), 1),
+            [0xC0, 0x80, ..] => (0, 2),
+            [a @ 0xC2..=0xDF, b @ 0x80..=0xBF, ..] => (u16::from(a & 31) << 6 | u16::from(b & 63), 2),
+            [a @ 0xE0..=0xEF, b @ 0x80..=0xBF, c @ 0x80..=0xBF, ..] if *a != 0xE0 || *b >= 0xA0 => {
+                (u16::from(a & 15) << 12 | u16::from(b & 63) << 6 | u16::from(c & 63), 3)
+            }
+            _ => bail!("invalid Java modified UTF-8 at byte {}", bytes.len() - rest.len()),
         };
         units.push(unit);
-        i += width;
+        rest = &rest[width..];
     }
-    String::from_utf16_lossy(&units)
+    Ok(match String::from_utf16(&units) {
+        Ok(s) => JavaText::Unicode(s.into_boxed_str()),
+        Err(_) => {
+            use std::fmt::Write;
+            let mut name = String::from(".utf16:");
+            for unit in units {
+                write!(name, "{unit:04x}")?;
+            }
+            JavaText::Unpaired(name.into_boxed_str())
+        }
+    })
 }
 
 pub(crate) fn parse_class(bytes: &[u8]) -> Result<ClassFile> {
@@ -138,13 +175,14 @@ pub(crate) fn parse_class(bytes: &[u8]) -> Result<ClassFile> {
     }
     r.take(4)?;
     let count = r.u16()? as usize;
-    let mut pool = vec![Constant::Other];
+    let mut pool = Vec::with_capacity(count);
+    pool.push(Constant::Other);
     while pool.len() < count {
         let tag = r.u8()?;
         let c = match tag {
             1 => {
                 let n = r.u16()? as usize;
-                Constant::Utf8(modified_utf8(r.take(n)?))
+                Constant::Utf8(modified_utf8(r.take(n)?)?)
             }
             3 => Constant::Integer(r.u32()? as i32),
             4 => Constant::Float(r.u32()?),
@@ -175,7 +213,7 @@ pub(crate) fn parse_class(bytes: &[u8]) -> Result<ClassFile> {
         pool.push(c);
     }
     let utf8 = |i: u16| match pool.get(i as usize) {
-        Some(Constant::Utf8(s)) => s.clone(),
+        Some(Constant::Utf8(s)) => s.symbol().to_owned(),
         _ => String::new(),
     };
     let class_name = |i: u16| match pool.get(i as usize) {
@@ -212,11 +250,14 @@ pub(crate) fn parse_class(bytes: &[u8]) -> Result<ClassFile> {
     let fields = members(&mut r)?;
     let methods = members(&mut r)?;
     let mut bootstrap = Vec::new();
+    let mut visible_annotations = Vec::new();
     for _ in 0..r.u16()? {
         let attribute = utf8(r.u16()?);
         let len = r.u32()? as usize;
         let mut a = Reader { bytes: r.take(len)?, at: 0 };
-        if attribute == "BootstrapMethods" {
+        if attribute == "RuntimeVisibleAnnotations" {
+            visible_annotations = a.bytes.to_vec();
+        } else if attribute == "BootstrapMethods" {
             for _ in 0..a.u16()? {
                 let handle = a.u16()?;
                 let args = (0..a.u16()?).map(|_| a.u16()).collect::<Result<Vec<u16>>>()?;
@@ -224,11 +265,16 @@ pub(crate) fn parse_class(bytes: &[u8]) -> Result<ClassFile> {
             }
         }
     }
-    Ok(ClassFile { pool, access, name, super_class, interfaces, fields, methods, bootstrap })
+    Ok(ClassFile { pool, access, name, super_class, interfaces, visible_annotations, fields, methods, bootstrap })
 }
 
 impl ClassFile {
+    /// A pool entry used as an identifier, including an encoded non-Unicode identifier.
     pub fn utf8(&self, i: u16) -> Option<&str> {
+        Some(self.text(i)?.symbol())
+    }
+
+    pub fn text(&self, i: u16) -> Option<&JavaText> {
         match self.pool.get(i as usize) {
             Some(Constant::Utf8(s)) => Some(s),
             _ => None,
@@ -242,15 +288,15 @@ impl ClassFile {
         }
     }
 
-    fn string(&self, i: u16) -> Option<&str> {
+    pub(crate) fn string(&self, i: u16) -> Option<&str> {
         match self.pool.get(i as usize) {
-            Some(Constant::String(u)) => self.utf8(*u),
+            Some(Constant::String(u)) => self.text(*u)?.as_str(),
             _ => None,
         }
     }
 
     /// The name of the method a call's constant names.
-    fn method_name(&self, i: u16) -> Option<&str> {
+    pub(crate) fn method_name(&self, i: u16) -> Option<&str> {
         match self.pool.get(i as usize) {
             Some(Constant::Method(_, nat)) => match self.pool.get(*nat as usize) {
                 Some(Constant::NameAndType(name, _)) => self.utf8(*name),
@@ -265,7 +311,7 @@ impl ClassFile {
     }
 
     /// The class and name of the field a constant refers to.
-    fn field(&self, i: u16) -> Option<(&str, &str)> {
+    pub(crate) fn field(&self, i: u16) -> Option<(&str, &str)> {
         match self.pool.get(i as usize) {
             Some(Constant::Field(owner, nat)) => match self.pool.get(*nat as usize) {
                 Some(Constant::NameAndType(name, _)) => Some((self.class_name(*owner)?, self.utf8(*name)?)),
@@ -276,7 +322,7 @@ impl ClassFile {
     }
 
     /// The class a call's constant is a method of.
-    fn method_owner(&self, i: u16) -> Option<&str> {
+    pub(crate) fn method_owner(&self, i: u16) -> Option<&str> {
         match self.pool.get(i as usize) {
             Some(Constant::Method(owner, _)) => self.class_name(*owner),
             _ => None,
@@ -528,7 +574,7 @@ fn annotated(class: &ClassFile, member: &Member, annotations: &BTreeSet<String>)
     })
 }
 
-fn skip_value(r: &mut Reader) -> Result<()> {
+pub(crate) fn skip_value(r: &mut Reader) -> Result<()> {
     skip_value_within(r, 0)
 }
 
@@ -601,7 +647,7 @@ pub(crate) fn global_functions(class: &ClassFile) -> Result<Vec<String>> {
                     let at = r.at;
                     let tag = r.u8()?;
                     if kind.ends_with("/LuaMethod;") && tag == b's' && element == "name" {
-                        lua_name = class.utf8(r.u16()?).map(str::to_string);
+                        lua_name = class.text(r.u16()?).and_then(JavaText::as_str).map(str::to_string);
                     } else if kind.ends_with("/LuaMethod;") && tag == b'Z' && element == "global" {
                         global = matches!(class.pool.get(r.u16()? as usize), Some(Constant::Integer(1)));
                     } else {
@@ -664,7 +710,9 @@ impl Jimage {
             let start = string_base.checked_add(usize::try_from(at).ok()?)?;
             let rest = bytes.get(start..)?;
             let end = rest.iter().position(|b| *b == 0)?;
-            Some(modified_utf8(&rest[..end]))
+            match modified_utf8(&rest[..end]).ok()? {
+                JavaText::Unicode(s) | JavaText::Unpaired(s) => Some(s.into_string()),
+            }
         };
         let mut classes = HashMap::new();
         for i in 0..table {
@@ -781,7 +829,8 @@ pub fn simple_name(java: &str) -> &str {
 
 /// Class files by name, from the jar or else the game's runtime, each read once.
 pub(crate) struct Loader {
-    zip: zip::ZipArchive<std::fs::File>,
+    zip: zip::ZipArchive<std::io::BufReader<std::fs::File>>,
+    runtime_path: Option<std::path::PathBuf>,
     runtime: Option<Jimage>,
     cache: HashMap<String, Option<std::rc::Rc<ClassFile>>>,
 }
@@ -790,14 +839,20 @@ impl Loader {
     /// The classes in the game's jar, and in the runtime beside it where there is one.
     pub fn open(jar: &Path) -> Result<Loader> {
         let file = std::fs::File::open(jar).with_context(|| format!("open {}", jar.display()))?;
-        let zip = zip::ZipArchive::new(file).with_context(|| format!("read {}", jar.display()))?;
-        let runtime = runtime_modules(jar).and_then(|p| Jimage::open(&p).ok());
-        Ok(Loader { zip, runtime, cache: HashMap::new() })
+        let zip =
+            zip::ZipArchive::new(std::io::BufReader::new(file)).with_context(|| format!("read {}", jar.display()))?;
+        Ok(Loader { zip, runtime_path: runtime_modules(jar), runtime: None, cache: HashMap::new() })
     }
 
-    /// Whether the game's Java runtime is beside its jar, so the runtime's own classes can be read.
-    pub fn has_runtime(&self) -> bool {
-        self.runtime.is_some()
+    fn runtime(&mut self) -> Option<&mut Jimage> {
+        if let Some(path) = self.runtime_path.take() {
+            self.runtime = Jimage::open(&path).ok();
+        }
+        self.runtime.as_mut()
+    }
+
+    pub fn has_runtime(&mut self) -> bool {
+        self.runtime().is_some()
     }
 
     /// A class by name, or none where it cannot be had for any reason.
@@ -816,9 +871,10 @@ impl Loader {
                 entry.read_to_end(&mut bytes).with_context(|| format!("read {java}.class from the jar"))?;
                 Some(bytes)
             }
-            Err(zip::result::ZipError::FileNotFound) => self.runtime.as_mut().and_then(|r| r.read(java)),
+            Err(zip::result::ZipError::FileNotFound) => None,
             Err(e) => return Err(e).with_context(|| format!("read {java}.class from the jar")),
         };
+        let bytes = bytes.or_else(|| self.runtime().and_then(|r| r.read(java)));
         let class = match bytes {
             Some(b) => Some(std::rc::Rc::new(parse_class(&b).with_context(|| format!("read {java}.class"))?)),
             None => None,

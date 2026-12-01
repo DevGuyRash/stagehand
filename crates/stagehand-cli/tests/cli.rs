@@ -1434,6 +1434,42 @@ literal = 1
 name = "concat.width"
 method = "zombie.Rules.named"
 literal = 0
+[[facts.value]]
+name = "crit.delay"
+xml = "AnimSets/player/melee/heavy/Crit.xml"
+path = "m_Events[m_EventName=SetMeleeDelay]/m_ParameterValue"
+[[facts.value]]
+name = "crit.speed"
+xml = "AnimSets/player/melee/heavy/Crit.xml"
+path = "m_SpeedScale"
+[[facts.value]]
+name = "crit.attack"
+xml = "AnimSets/player/melee/heavy/Crit.xml"
+path = "m_Events[0]/m_ParameterValue"
+as = "boolean"
+[[facts.value]]
+name = "motion"
+xml = "AnimSets/Defaults.xml"
+path = "MotionScale"
+[[facts.value]]
+name = "axe.damage"
+script = "Base.Axe"
+key = "MaxDamage"
+[[facts.value]]
+name = "axe.sound"
+script = "Base.Axe"
+key = "SwingSound"
+[[facts.value]]
+name = "axe.capacity"
+script = "Base.Axe"
+key = "component FluidContainer/Capacity"
+[[facts.value]]
+name = "ui.type"
+translation = "IGUI_Type"
+[[facts.value]]
+name = "ui.shared"
+translation = "Base.Sharedé"
+file = "ItemName"
 
 [[facts.watch]]
 code = "zombie.Rules.formula"
@@ -1447,7 +1483,7 @@ note = "the steady path"
     std::fs::write(
         root.join("tests/test_facts.lua"),
         r#"local F = require "Facts"
-assert(F.bite.reach == 0.72, "reach")
+assert(F.bite.reach == 12079596 / 16777216, "reach")
 assert(F.bite.label == "bite", "label")
 assert(F.flags.on == true, "a boolean")
 assert(F.flags.quote == "a\"b\\\tc\1d", "escapes")
@@ -1455,11 +1491,53 @@ assert(F.flags.negzero == 0 and 1 / F.flags.negzero == -math.huge, "a negative z
 assert(F.door["break"] == 3, "a reserved word")
 assert(F.formula.second == 40, "formula")
 assert(F.concat.width == 5, "concat")
+assert(F.crit.delay == "20" and F.crit.speed == "0.80" and F.crit.attack == true and F.motion == 13421773 / 8388608, "anim sets")
+assert(F.axe.damage == 2 and F.axe.sound == "AxeSwing" and F.axe.capacity == 13, "scripts")
+assert(F.ui.type == "Item" and F.ui.shared == ARGS[1], "translations")
 print("facts load")
 "#,
     )
     .unwrap();
     root
+}
+
+/// The game's data files the facts project reads, beside the fake jar: an AnimSet node that extends another (by a path
+/// up a folder) and lays one event over it by its x_name, the AnimSets' defaults, a script with a comment holding
+/// braces and a component inside an item, and two translation files that give one key different texts.
+fn facts_media(game: &Path) {
+    let media = game.join("media");
+    let write = |path: &str, text: &str| {
+        let full = media.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    };
+    write(
+        "AnimSets/Defaults.xml",
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Defaults>\n\t<MotionScale>1.6</MotionScale>\n\t<RotationScale>1</RotationScale>\n</Defaults>\n",
+    );
+    write(
+        "AnimSets/player/melee/Base.xml",
+        "<animNode>\n\t<m_Name>Base</m_Name>\n\t<m_SpeedScale>0.80</m_SpeedScale>\n\
+         \t<m_Events x_name=\"a\">\n\t\t<m_EventName>SetMeleeDelay</m_EventName><m_TimePc>0.33</m_TimePc>\n\t\t<m_ParameterValue>12</m_ParameterValue>\n\t</m_Events>\n\
+         \t<m_Events x_name=\"b\">\n\t\t<m_EventName>AttackAnim</m_EventName><m_TimePc>0.1</m_TimePc>\n\t\t<m_ParameterValue>TRUE</m_ParameterValue>\n\t</m_Events>\n\
+         </animNode>\n",
+    );
+    write(
+        "AnimSets/player/melee/heavy/Crit.xml",
+        "<animNode x_extends=\"../Base.xml\">\n\t<m_Name>Crit</m_Name>\n\
+         \t<m_Events x_name=\"a\">\n\t\t<m_ParameterValue>20</m_ParameterValue>\n\t</m_Events>\n</animNode>\n",
+    );
+    write(
+        "scripts/items/weapons.txt",
+        " } module Base\n{\n    /* a comment, { with braces }, */\n    item Axe\n    {\n        MaxDamage = 2.0,\n\
+         \x20       SwingSound = AxeSwing,\n        component\x0bFluidContainer\n        {\n            Capacity = 13,\n        }\n    }\n}\n",
+    );
+    // The first token of the trimmed module begins with '{'. ScriptParser skips its first brace
+    // and returns "{{}" and "} item Axe {...}", neither of which registers another Axe.
+    write("scripts/odd.txt", "module Base { {{}} item Axe { MaxDamage=8, } }");
+    write("scripts/backup-tempNotWorking-copy/items.txt", "module Base { item Axe { MaxDamage=9, } }");
+    write("lua/shared/Translate/EN/IG_UI.json", "{\n    \"IGUI_Type\": \"Item\",\n    \"Base.Sharedé\": \"A\"\n}\n");
+    write("lua/shared/Translate/EN/ItemName.json", "{\n    \"Base.Sharedé\": \"Catégorie\"\n}\n");
 }
 
 fn facts(lab: &Lab, root: &Path, game: &Path, args: &[&str]) -> Output {
@@ -1471,7 +1549,8 @@ fn facts_are_written_checked_and_stop_at_engine_code_not_as_recorded_until_accep
     let lab = Lab::quick(20.0);
     let root = facts_project(&lab);
     let game = lab.path("rulesgame");
-    fake_game::rules_install(&game, 0);
+    fake_game::facts_install(&game, 0, None);
+    facts_media(&game);
     let (module_path, prints_path) = (root.join("lua/Facts.lua"), root.join("facts/fingerprints.txt"));
 
     // Watched code no fingerprint records yet is read first, and accepted.
@@ -1487,12 +1566,22 @@ fn facts_are_written_checked_and_stop_at_engine_code_not_as_recorded_until_accep
     let out = facts(&lab, &root, &game, &["--accept-engine"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let module = std::fs::read_to_string(&module_path).unwrap();
+    assert!(module.is_ascii(), "facts modules can ship with ascii_lua enabled");
     for line in [
-        "reach = 0.72, -- zombie.Rules.REACH",
+        "reach = 0.7200000286102295, -- zombie.Rules.REACH",
         "label = \"bite\", -- zombie.Rules.LABEL",
         "on = true, -- zombie.Rules.ON",
         "[\"break\"] = 3, -- zombie.Rules.COUNT",
         "second = 40, -- zombie.Rules.formula, literal 1",
+        "delay = \"20\", -- AnimSets/player/melee/heavy/Crit.xml: m_Events[m_EventName=SetMeleeDelay]/m_ParameterValue",
+        "speed = \"0.80\", -- AnimSets/player/melee/heavy/Crit.xml: m_SpeedScale",
+        "attack = true, -- AnimSets/player/melee/heavy/Crit.xml: m_Events[0]/m_ParameterValue",
+        "motion = 1.600000023841858, -- AnimSets/Defaults.xml: MotionScale",
+        "damage = 2, -- item Base.Axe: MaxDamage",
+        "sound = \"AxeSwing\", -- item Base.Axe: SwingSound",
+        "capacity = 13, -- item Base.Axe: component FluidContainer/Capacity",
+        "type = \"Item\", -- EN/IG_UI.json: IGUI_Type",
+        "shared = \"Cat\\195\\169gorie\", -- EN/ItemName.json: Base.Shared\\u{e9}",
     ] {
         assert!(module.contains(line), "{line} in {module}");
     }
@@ -1500,17 +1589,25 @@ fn facts_are_written_checked_and_stop_at_engine_code_not_as_recorded_until_accep
     assert!(prints.contains("zombie.Rules.steady ") && prints.contains("  the steady path"), "{prints}");
     assert_eq!(facts(&lab, &root, &game, &["--check"]).status.code(), Some(0));
     // The module loads in Kahlua and holds what the class gives.
-    let out =
-        lab.cmd().arg("unit").arg("--root").arg(&root).arg("--evidence").arg(lab.path("unit-facts")).output().unwrap();
+    let out = lab
+        .cmd()
+        .arg("unit")
+        .arg("--root")
+        .arg(&root)
+        .arg("--evidence")
+        .arg(lab.path("unit-facts"))
+        .args(["--arg", "Catégorie"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}{}", text(&out.stdout), text(&out.stderr));
 
     // The same code rebuilt (another constant pool, ldc_w for ldc, line numbers, the bootstrap table shifted).
-    fake_game::rules_install(&game, 1);
+    fake_game::facts_install(&game, 1, None);
     let out = facts(&lab, &root, &game, &["--check"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
 
     // formula's code changed: named with its note, and nothing written until accepted.
-    fake_game::rules_install(&game, 2);
+    fake_game::facts_install(&game, 2, None);
     let out = facts(&lab, &root, &game, &[]);
     assert_eq!(out.status.code(), Some(1));
     let stderr = text(&out.stderr);
@@ -1530,7 +1627,7 @@ fn facts_are_written_checked_and_stop_at_engine_code_not_as_recorded_until_accep
 
     // A method read only for a value is watched too: its call site's recipe changed (build 4, on build 2's code
     // otherwise as it was: the fake's builds are each one change from build 0, so formula is back to 40 as well).
-    fake_game::rules_install(&game, 4);
+    fake_game::facts_install(&game, 4, None);
     let out = facts(&lab, &root, &game, &[]);
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).contains("zombie.Rules.named changed"), "{}", text(&out.stderr));
@@ -1621,6 +1718,24 @@ fn facts_are_written_checked_and_stop_at_engine_code_not_as_recorded_until_accep
     }
     std::fs::write(root.join("stagehand.toml"), &toml).unwrap();
 
+    // A game file's value that is not one: refused, naming the value and why.
+    for (from, to, said) in [
+        (
+            "file = \"ItemName\"\n",
+            "",
+            "Base.Sharedé has no translation prefix; name its game translation table with `file`",
+        ),
+        ("key = \"SwingSound\"", "key = \"SwingSound\"\nas = \"number\"", "\"AxeSwing\" is not a number"),
+        ("path = \"m_SpeedScale\"", "path = \"m_Events\"", "m_Events matches 2 elements in <animNode>"),
+        ("key = \"MaxDamage\"", "key = \"MaxDamage\"\nliteral = 1", "`literal` does not go with this kind of value"),
+    ] {
+        std::fs::write(root.join("stagehand.toml"), toml.replace(from, to)).unwrap();
+        let out = facts(&lab, &root, &game, &["--check"]);
+        assert_eq!(out.status.code(), Some(1), "{to}");
+        assert!(text(&out.stderr).contains(said), "{said} in {}", text(&out.stderr));
+    }
+    std::fs::write(root.join("stagehand.toml"), &toml).unwrap();
+
     // Watched code needs somewhere to keep its fingerprints.
     let toml = std::fs::read_to_string(root.join("stagehand.toml")).unwrap();
     std::fs::write(root.join("stagehand.toml"), toml.replace("fingerprints = \"facts/fingerprints.txt\"\n", ""))
@@ -1633,4 +1748,70 @@ fn facts_are_written_checked_and_stop_at_engine_code_not_as_recorded_until_accep
     // No install: not run.
     std::fs::create_dir_all(lab.path("nogame")).unwrap();
     assert_eq!(facts(&lab, &root, &lab.path("nogame"), &[]).status.code(), Some(75));
+}
+
+#[test]
+fn file_only_facts_require_the_reader_code_to_be_accepted() {
+    let lab = Lab::quick(20.0);
+    let root = lab.path("file-facts");
+    let game = lab.path("game");
+    std::fs::create_dir_all(root.join("mod")).unwrap();
+    facts_media(&game);
+    for (source, class, method) in [
+        ("xml = 'AnimSets/Defaults.xml'\npath = 'MotionScale'", "zombie/util/PZXmlUtil", "parseXml"),
+        ("xml = 'AnimSets/Defaults.xml'\npath = 'MotionScale'", "zombie/ZomboidFileSystem", "searchFolders"),
+        (
+            "xml = 'AnimSets/player/melee/heavy/Crit.xml'\npath = 'm_SpeedScale'",
+            "zombie/core/skinnedmodel/advancedanimation/AnimNode",
+            "<xml-binding>",
+        ),
+        ("script = 'Base.Axe'\nkey = 'MaxDamage'", "zombie/scripting/ScriptParser", "stripComments"),
+        ("translation = 'IGUI_Type'", "zombie/core/Translator", "formatFixer"),
+    ] {
+        let module = root.join("Facts.lua");
+        let fingerprints = root.join("prints.txt");
+        let config = |fingerprints: &str| {
+            format!(
+                "[mod]\nsource = 'mod'\n[facts]\nmodule = 'Facts.lua'\n{fingerprints}\n[[facts.value]]\nname = 'value'\n{source}\n"
+            )
+        };
+        let toml = root.join("stagehand.toml");
+        std::fs::write(&toml, config("")).unwrap();
+        fake_game::facts_install(&game, 0, None);
+        let out = facts(&lab, &root, &game, &["--accept-engine"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains("names no `fingerprints` file"), "{}", text(&out.stderr));
+        assert!(!module.exists());
+
+        std::fs::write(&toml, config("fingerprints = 'prints.txt'")).unwrap();
+        let watched = format!("{}.{method}", class.replace('/', "."));
+        for args in [&[][..], &["--check"]] {
+            let out = facts(&lab, &root, &game, args);
+            assert_eq!(out.status.code(), Some(1));
+            assert!(
+                text(&out.stderr).contains(&format!("{watched} is not fingerprinted yet")),
+                "{}",
+                text(&out.stderr)
+            );
+            assert!(!module.exists() && !fingerprints.exists());
+        }
+        let out = facts(&lab, &root, &game, &["--accept-engine"]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        let values = std::fs::read(&module).unwrap();
+        let accepted = std::fs::read(&fingerprints).unwrap();
+        assert_eq!(facts(&lab, &root, &game, &["--check"]).status.code(), Some(0));
+
+        fake_game::facts_install(&game, 0, Some((class, method)));
+        for args in [&[][..], &["--check"]] {
+            let out = facts(&lab, &root, &game, args);
+            assert_eq!(out.status.code(), Some(1));
+            assert!(text(&out.stderr).contains(&format!("{watched} changed")), "{}", text(&out.stderr));
+            assert_eq!(std::fs::read(&module).unwrap(), values);
+            assert_eq!(std::fs::read(&fingerprints).unwrap(), accepted);
+        }
+        assert_eq!(facts(&lab, &root, &game, &["--accept-engine"]).status.code(), Some(0));
+        assert_eq!(facts(&lab, &root, &game, &["--check"]).status.code(), Some(0));
+        std::fs::remove_file(module).unwrap();
+        std::fs::remove_file(fingerprints).unwrap();
+    }
 }

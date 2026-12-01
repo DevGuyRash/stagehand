@@ -88,7 +88,7 @@ enum Cmd {
         paths: Vec<PathBuf>,
     },
     /// Read the game facts `[facts]` in stagehand.toml names from the installed game (no JVM): write the values into
-    /// the generated Lua module and the watched engine code's fingerprints into their file. When watched code is not
+    /// the generated Lua module. File values and method literals require a fingerprints path in [facts]. When watched code is not
     /// as recorded (changed, or new), name it and write nothing; --accept-engine takes the new fingerprints. Exits 0
     /// when done, 1 when code changed or is gone (or, with --check, a file is not what the game gives), 75 with no
     /// install.

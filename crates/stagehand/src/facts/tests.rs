@@ -99,7 +99,7 @@ fn a_fingerprint_holds_across_a_rebuild_and_changes_with_what_the_code_does() {
 fn values_are_read_from_a_fields_constant_or_a_methods_literals() {
     let (_dir, mut loader) = loader(0);
     let field = |loader: &mut Loader, name: &str| field_value(loader, &format!("zombie.Rules.{name}"));
-    assert_eq!(field(&mut loader, "REACH").unwrap(), "0.72");
+    assert_eq!(field(&mut loader, "REACH").unwrap(), "0.7200000286102295");
     assert_eq!(field(&mut loader, "COUNT").unwrap(), "3");
     assert_eq!(field(&mut loader, "BIG").unwrap(), "5000000000");
     assert_eq!(field(&mut loader, "RATIO").unwrap(), "0.25");
@@ -128,10 +128,19 @@ fn numbers_and_strings_are_written_as_lua_5_1_reads_them_back() {
     assert_eq!(lua_number(0.0), "0");
     assert_eq!(lua_number(-0.0), "-1 / math.huge");
     // A NUL before digits keeps all three of its own, so the digits stay characters.
-    assert_eq!(lua_string("\u{0}12\r\n\u{7f}").unwrap(), r#""\00012\r\n\127""#);
-    assert!(lua_string("caf\u{e9}").unwrap_err().to_string().contains("outside ASCII"));
+    assert_eq!(lua_string("\u{0}12\r\n\u{7f}"), r#""\00012\r\n\127""#);
+    assert_eq!(lua_string("café"), r#""caf\195\169""#);
     // A string constant in a fingerprint, the same whatever the toolchain's own Unicode tables say.
-    assert_eq!(stable_text("caf\u{e9}\u{1}\"\\"), r#""caf\u{e9}\u{1}\"\\""#);
+    for (text, expected) in [
+        (JavaText::Unicode("caf\u{e9}\u{1}\"\\".into()), r#""caf\u{e9}\u{1}\"\\""#),
+        (JavaText::Unpaired(".utf16:d800".into()), ".utf16:d800"),
+        (JavaText::Unicode(".utf16:d800".into()), r#"".utf16:d800""#),
+        (JavaText::Unicode("\u{fffd}".into()), r#""\u{fffd}""#),
+    ] {
+        let mut rendered = String::new();
+        stable_text(&text, &mut rendered).unwrap();
+        assert_eq!(rendered, expected);
+    }
 }
 
 #[test]
@@ -187,6 +196,7 @@ fn class(pool: Vec<Constant>, methods: Vec<Member>, bootstrap: Vec<(u16, Vec<u16
         name: "a/B".into(),
         super_class: None,
         interfaces: Vec::new(),
+        visible_annotations: Vec::new(),
         fields: Vec::new(),
         methods,
         bootstrap,
@@ -202,7 +212,7 @@ fn malformed_constants_end_rather_than_recur() {
             Constant::MethodHandle(6, 1),
             Constant::Dynamic(0, 3),
             Constant::NameAndType(4, 4),
-            Constant::Utf8("x".into()),
+            Constant::Utf8(JavaText::Unicode("x".into())),
         ],
         Vec::new(),
         vec![(2, vec![2])],
@@ -217,7 +227,7 @@ fn malformed_constants_end_rather_than_recur() {
             Constant::InvokeDynamic(0, 3),
             Constant::MethodHandle(6, 0),
             Constant::NameAndType(4, 4),
-            Constant::Utf8("x".into()),
+            Constant::Utf8(JavaText::Unicode("x".into())),
         ],
         Vec::new(),
         vec![(2, vec![1])],
@@ -235,18 +245,18 @@ fn malformed_constants_end_rather_than_recur() {
 /// `iconst`), and the fifth's code is `fifth`.
 fn nested(innermost: u8, fifth: Option<&[u8]>) -> ClassFile {
     let mut pool = vec![Constant::Other];
-    let this_name = push(&mut pool, Constant::Utf8("a/B".into()));
+    let this_name = push(&mut pool, Constant::Utf8(JavaText::Unicode("a/B".into())));
     let this = push(&mut pool, Constant::Class(this_name));
-    let void = push(&mut pool, Constant::Utf8("()V".into()));
-    let factory_name = push(&mut pool, Constant::Utf8("factory".into()));
+    let void = push(&mut pool, Constant::Utf8(JavaText::Unicode("()V".into())));
+    let factory_name = push(&mut pool, Constant::Utf8(JavaText::Unicode("factory".into())));
     let factory_nat = push(&mut pool, Constant::NameAndType(factory_name, void));
     let factory = push(&mut pool, Constant::Method(this, factory_nat));
     let factory = push(&mut pool, Constant::MethodHandle(6, factory));
-    let run_name = push(&mut pool, Constant::Utf8("run".into()));
+    let run_name = push(&mut pool, Constant::Utf8(JavaText::Unicode("run".into())));
     let run = push(&mut pool, Constant::NameAndType(run_name, void));
     let handles: Vec<u16> = (0..10)
         .map(|i| {
-            let name = push(&mut pool, Constant::Utf8(format!("lambda$x${i}")));
+            let name = push(&mut pool, Constant::Utf8(JavaText::Unicode(format!("lambda$x${i}").into_boxed_str())));
             let nat = push(&mut pool, Constant::NameAndType(name, void));
             let m = push(&mut pool, Constant::Method(this, nat));
             push(&mut pool, Constant::MethodHandle(6, m))
@@ -285,7 +295,7 @@ fn a_lambda_any_depth_down_is_part_of_the_code_that_makes_it() {
 #[test]
 fn two_loads_of_one_dynamic_constant_read_apart_from_loads_of_two_equal_ones() {
     let mut pool = vec![Constant::Other];
-    let x = push(&mut pool, Constant::Utf8("x".into()));
+    let x = push(&mut pool, Constant::Utf8(JavaText::Unicode("x".into())));
     let nat = push(&mut pool, Constant::NameAndType(x, x));
     let one = push(&mut pool, Constant::Dynamic(0, nat));
     let other = push(&mut pool, Constant::Dynamic(0, nat));

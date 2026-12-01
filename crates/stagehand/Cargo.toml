@@ -15,6 +15,7 @@ kahlua = { git = "https://github.com/DevGuyRash/kahlua-rs", rev = "ed9b978a0a166
 kahlua-compiler = { git = "https://github.com/DevGuyRash/kahlua-rs", rev = "ed9b978a0a1664c90c5f30fed1c72aee47c3253c" }
 kahlua-pz = { git = "https://github.com/DevGuyRash/kahlua-rs", rev = "ed9b978a0a1664c90c5f30fed1c72aee47c3253c" }
 selene-lib = { version = "0.31.0", default-features = false }
+memchr = "2.8.3"
 regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
@@ -24,6 +25,7 @@ stylua = { version = "2.6.0", default-features = false }
 sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
 toml = "1.2.3"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+roxmltree = { version = "0.21.2", default-features = false, features = ["std"] }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"

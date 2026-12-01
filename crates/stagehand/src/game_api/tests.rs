@@ -117,9 +117,16 @@ fn a_jimage_that_lies_about_its_size_is_refused_not_read_past_its_end() {
 #[test]
 fn names_are_read_as_javas_modified_utf8() {
     // U+10400 is written as its two surrogates, each in three bytes; NUL as C0 80.
-    assert_eq!(modified_utf8(&[0xED, 0xA0, 0x81, 0xED, 0xB0, 0x80]), "\u{10400}");
-    assert_eq!(modified_utf8(&[b'a', 0xC0, 0x80, b'b']), "a\0b");
-    assert_eq!(modified_utf8("getÉtat".as_bytes()), "getÉtat");
+    for (bytes, text) in [
+        (&[0xED, 0xA0, 0x81, 0xED, 0xB0, 0x80][..], "\u{10400}"),
+        (&[b'a', 0xC0, 0x80, b'b'], "a\0b"),
+        ("getÉtat".as_bytes(), "getÉtat"),
+        ("�".as_bytes(), "�"),
+    ] {
+        assert_eq!(modified_utf8(bytes).unwrap().as_str(), Some(text));
+    }
+    assert_eq!(modified_utf8(&[0xED, 0xA0, 0x80]).unwrap(), JavaText::Unpaired(".utf16:d800".into()));
+    assert!(modified_utf8(&[0xC2, b'A']).is_err());
 }
 
 #[test]

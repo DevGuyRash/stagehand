@@ -1,12 +1,12 @@
-//! Game facts: named values read from the game's classes into a generated Lua module, and fingerprints of the engine
-//! code a mod relies on, each with a note on what depends on it. Read from the installed game's jar (and the Java
-//! runtime it ships), with no JVM.
+//! Game facts read values from the installed game's classes and data files into a generated Lua module.
+//! Each fingerprint records engine code a mod relies on and a note on what depends on it.
 //!
 //! A mod's `stagehand.toml` names them under `[facts]`:
 //! - `[[facts.value]]`: a value by `name` (dotted, the module's nesting), read from a `field` (`a.b.Class.FIELD`, its
-//!   compile-time constant) or from a `method` (`a.b.Class.method`) as its `literal`-th numeric literal (0 the first,
-//!   every overload's in turn, by descriptor). A method a value is read from is watched as well, so a game update that
-//!   moves its literals stops the run rather than changing the value unseen;
+//!   compile-time constant), from a `method` (`a.b.Class.method`) as its `literal`-th numeric literal (0 the first,
+//!   every overload's in turn, by descriptor), or from one of the game's data files as the game reads it (`files`):
+//!   an `xml` file's `path`, a `script` block's `key`, or a `translation`. Method literals watch their method.
+//!   File values watch the game code that implements their reader.
 //! - `[[facts.watch]]`: engine `code` (`a.b.Class.method`, all its overloads, or `a.b.Class.*`, the whole class) and a
 //!   `note` of what depends on it.
 //!
@@ -21,11 +21,13 @@
 //! offsets), their exception handlers and the method's access flags: not its line numbers, local variable names, the
 //! layout of its class's constant pool or the numbers javac names lambdas by, so a rebuild of the same code keeps it.
 
-use crate::game_api::{ClassFile, Constant, Loader, Member, code, instructions};
+use crate::game_api::{ClassFile, Constant, JavaText, Loader, Member, code, instructions};
 use anyhow::{Context, Result, bail};
+use files::Media;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// `[facts]` in a mod's `stagehand.toml`.
@@ -44,7 +46,7 @@ pub struct FactsSection {
     pub watch: Vec<WatchSpec>,
 }
 
-/// One value: its name, and the field or method literal it is read from.
+/// A named value from a class constant, method literal, or installed game file.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValueSpec {
@@ -55,6 +57,32 @@ pub struct ValueSpec {
     pub method: Option<String>,
     #[serde(default)]
     pub literal: Option<usize>,
+    /// A game XML file, from the media folder (`AnimSets/player/melee/1handed/1HDefault.xml`), and the `path` to the
+    /// value in it.
+    #[serde(default)]
+    pub xml: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    /// A script definition by module and name (`Base.Axe`). The key selects the scalar held by the
+    /// loaded definition. A sandbox setting or an item instance can affect a later getter call.
+    #[serde(default)]
+    pub script: Option<String>,
+    #[serde(default)]
+    pub block: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    /// A Lua translation lookup in `language` (default EN). Its key prefix selects the general table.
+    /// A specialized lookup requires `file`; an explicit table for a routed key must match its prefix.
+    #[serde(default)]
+    pub translation: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub file: Option<String>,
+    /// Optional conversion of a file value to `number`, `boolean`, or `string`. By default XML and script
+    /// scalars retain their game type (a Java float widens to a Lua double), and translations are strings.
+    #[serde(default, rename = "as")]
+    pub kind: Option<String>,
 }
 
 /// One piece of watched engine code, and what depends on it.
@@ -92,10 +120,10 @@ fn lua_number(v: f64) -> String {
 }
 
 /// A string as a Lua 5.1 literal, every byte of it ASCII so the game's Kahlua and Lua 5.1 read it alike: a control
-/// character as a three-digit `\ddd`, so no digit after it can join it.
-fn lua_string(s: &str) -> Result<String> {
+/// character or non-ASCII UTF-8 byte as a three-digit `\ddd`, so no digit after it can join it.
+fn lua_string(s: &str) -> String {
     let mut out = String::from("\"");
-    for c in s.chars() {
+    for c in s.bytes().map(char::from) {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -103,25 +131,27 @@ fn lua_string(s: &str) -> Result<String> {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             ' '..='~' => out.push(c),
-            c if c.is_ascii() => out.push_str(&format!("\\{:03}", c as u32)),
-            c => bail!("its text holds {c:?}, outside ASCII, which Lua 5.1 and the game's Kahlua read differently"),
+            c => out.push_str(&format!("\\{:03}", c as u32)),
         }
     }
     out.push('"');
-    Ok(out)
+    out
+}
+
+/// The game's NumberToLuaConverter widens Float through Number.doubleValue. BoxedStaticValues
+/// interns both float zeros as positive zero. An already boxed Double bypasses this conversion.
+fn game_float(v: f32) -> f64 {
+    if v == 0.0 { 0.0 } else { f64::from(v) }
 }
 
 /// A constant as a Lua literal, for a field of type `descriptor` ("" for a literal in code): a boolean as one, a float
-/// as the shortest decimal that reads back as the same float (`0.72f` as `0.72`), a string quoted. A long Lua's
+/// as its Lua-facing double, a string quoted. A long Lua's
 /// numbers cannot hold exactly is refused.
 fn lua_literal(class: &ClassFile, constant: &Constant, descriptor: &str) -> Result<String> {
     Ok(match constant {
         Constant::Integer(v) if descriptor == "Z" => (*v != 0).to_string(),
         Constant::Integer(v) => v.to_string(),
-        Constant::Float(bits) => {
-            let v = f32::from_bits(*bits);
-            if v.is_finite() && !(v == 0.0 && v.is_sign_negative()) { format!("{v}") } else { lua_number(f64::from(v)) }
-        }
+        Constant::Float(bits) => lua_number(game_float(f32::from_bits(*bits))),
         Constant::Long(v) => {
             if v.unsigned_abs() > 1 << 53 {
                 bail!("{v} is beyond what a Lua number holds exactly (2^53)");
@@ -129,7 +159,11 @@ fn lua_literal(class: &ClassFile, constant: &Constant, descriptor: &str) -> Resu
             v.to_string()
         }
         Constant::Double(bits) => lua_number(f64::from_bits(*bits)),
-        Constant::String(u) => lua_string(class.utf8(*u).context("a string constant without its text")?)?,
+        Constant::String(u) => {
+            lua_string(class.text(*u).context("a string constant without its text")?.as_str().context(
+                "the Java string has an unpaired UTF-16 surrogate and cannot be represented as UTF-8 in Lua",
+            )?)
+        }
         _ => bail!("its constant is not a number or a string"),
     })
 }
@@ -216,6 +250,7 @@ fn literal_value(loader: &mut Loader, spec: &str, literal: usize) -> Result<Stri
 struct Renderer<'a, 'l> {
     class: &'a ClassFile,
     loader: Option<&'l mut Loader>,
+    anonymous_self: bool,
     /// The synthetic methods inlined so far, by name and descriptor.
     synthetic: Vec<(&'a str, &'a str)>,
     /// The dynamic constants given so far, by their place in the pool.
@@ -225,8 +260,15 @@ struct Renderer<'a, 'l> {
 }
 
 /// Text as it is where it is printable ASCII, and as `\u{hex}` elsewhere: the same on every toolchain.
-fn stable_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+fn stable_text(text: &JavaText, out: &mut String) -> std::fmt::Result {
+    let s = match text {
+        JavaText::Unicode(s) => s,
+        JavaText::Unpaired(units) => {
+            // Every Unicode string is quoted, so this unquoted UTF-16 encoding is distinct.
+            out.push_str(units);
+            return Ok(());
+        }
+    };
     out.push('"');
     for c in s.chars() {
         match c {
@@ -235,58 +277,99 @@ fn stable_text(s: &str) -> String {
                 out.push(c);
             }
             ' '..='~' => out.push(c),
-            c => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            _ => write!(out, "\\u{{{:x}}}", u32::from(c))?,
         }
     }
     out.push('"');
-    out
+    Ok(())
 }
 
 impl<'a, 'l> Renderer<'a, 'l> {
     fn new(class: &'a ClassFile, loader: Option<&'l mut Loader>) -> Self {
-        Renderer { class, loader, synthetic: Vec::new(), constants: Vec::new(), maps: Vec::new() }
+        Renderer {
+            class,
+            loader,
+            anonymous_self: false,
+            synthetic: Vec::new(),
+            constants: Vec::new(),
+            maps: Vec::new(),
+        }
     }
 
-    fn name_and_type(&self, nat: u16) -> String {
+    /// Only a lifecycle bucket selected by its role uses this identity. Rewrite JVM type
+    /// references, leaving user strings and every ordinary watched method unchanged.
+    fn symbolic_type<'b>(&self, s: &'b str) -> std::borrow::Cow<'b, str> {
+        use std::borrow::Cow;
+        if self.anonymous_self {
+            if s == self.class.name {
+                return Cow::Borrowed("<self>");
+            }
+            if s.contains(&self.class.name) {
+                return Cow::Owned(s.replace(&format!("L{};", self.class.name), "L<self>;"));
+            }
+        }
+        Cow::Borrowed(s)
+    }
+
+    fn name_and_type(&self, nat: u16, out: &mut String) {
         match self.class.pool.get(nat as usize) {
             Some(Constant::NameAndType(name, descriptor)) => {
-                format!("{}:{}", self.class.utf8(*name).unwrap_or("?"), self.class.utf8(*descriptor).unwrap_or("?"))
+                out.push_str(self.class.utf8(*name).unwrap_or("?"));
+                out.push(':');
+                out.push_str(&self.symbolic_type(self.class.utf8(*descriptor).unwrap_or("?")));
             }
-            _ => "?".to_string(),
+            _ => out.push('?'),
         }
     }
 
     fn reference(&mut self, index: u16) -> Result<String> {
+        let mut out = String::new();
+        self.write_reference(index, &mut out)?;
+        Ok(out)
+    }
+
+    fn write_reference(&mut self, index: u16, out: &mut String) -> Result<()> {
         let class = self.class;
-        Ok(match class.pool.get(index as usize) {
+        match class.pool.get(index as usize) {
             Some(Constant::Method(owner, n) | Constant::Field(owner, n)) => {
-                format!("{}.{}", class.class_name(*owner).unwrap_or("?"), self.name_and_type(*n))
+                out.push_str(&self.symbolic_type(class.class_name(*owner).unwrap_or("?")));
+                out.push('.');
+                self.name_and_type(*n, out);
             }
-            Some(Constant::Class(_)) => format!("c:{}", class.class_name(index).unwrap_or("?")),
+            Some(Constant::Class(_)) => {
+                write!(out, "c:{}", self.symbolic_type(class.class_name(index).unwrap_or("?")))?
+            }
             Some(Constant::InvokeDynamic(bootstrap, n)) => {
-                format!("dyn:{} {}", self.name_and_type(*n), self.bootstrap(*bootstrap)?)
+                out.push_str("dyn:");
+                self.name_and_type(*n, out);
+                write!(out, " {}", self.bootstrap(*bootstrap)?)?;
             }
             Some(Constant::Dynamic(bootstrap, n)) => match self.constants.iter().position(|c| *c == index) {
-                Some(k) => format!("cd#{k}"),
+                Some(k) => write!(out, "cd#{k}")?,
                 None => {
                     self.constants.push(index);
-                    let k = self.constants.len() - 1;
-                    format!("cd#{k}:{} {}", self.name_and_type(*n), self.bootstrap(*bootstrap)?)
+                    write!(out, "cd#{}:", self.constants.len() - 1)?;
+                    self.name_and_type(*n, out);
+                    write!(out, " {}", self.bootstrap(*bootstrap)?)?;
                 }
             },
-            Some(Constant::MethodType(d)) => format!("mt:{}", class.utf8(*d).unwrap_or("?")),
-            Some(Constant::MethodHandle(kind, r)) => self.handle(*kind, *r)?,
-            Some(Constant::Integer(v)) => format!("i:{v}"),
-            Some(Constant::Float(bits)) => format!("f:{bits:08x}"),
-            Some(Constant::Long(v)) => format!("l:{v}"),
-            Some(Constant::Double(bits)) => format!("d:{bits:016x}"),
-            Some(Constant::String(u)) => format!("s:{}", stable_text(class.utf8(*u).unwrap_or("?"))),
-            _ => format!("?{index}"),
-        })
+            Some(Constant::MethodType(d)) => write!(out, "mt:{}", self.symbolic_type(class.utf8(*d).unwrap_or("?")))?,
+            Some(Constant::MethodHandle(kind, r)) => out.push_str(&self.handle(*kind, *r)?),
+            Some(Constant::Integer(v)) => write!(out, "i:{v}")?,
+            Some(Constant::Float(bits)) => write!(out, "f:{bits:08x}")?,
+            Some(Constant::Long(v)) => write!(out, "l:{v}")?,
+            Some(Constant::Double(bits)) => write!(out, "d:{bits:016x}")?,
+            Some(Constant::String(u)) => {
+                out.push_str("s:");
+                stable_text(class.text(*u).context("a string constant without its text")?, out)?;
+            }
+            _ => write!(out, "?{index}")?,
+        }
+        Ok(())
     }
 
     /// A `getstatic`'s field; an enum switch's table with the code that fills it.
-    fn get_static(&mut self, index: u16) -> Result<String> {
+    fn get_static(&mut self, index: u16, out: &mut String) -> Result<()> {
         let class = self.class;
         if let Some(Constant::Field(owner, nat)) = class.pool.get(index as usize)
             && let Some(Constant::NameAndType(name, _)) = class.pool.get(*nat as usize)
@@ -295,22 +378,26 @@ impl<'a, 'l> Renderer<'a, 'l> {
             && let Some(loader) = self.loader.as_deref_mut()
         {
             if let Some(k) = self.maps.iter().position(|m| m == owner) {
-                return Ok(format!("<switchmap #{k}>.{field}"));
+                write!(out, "<switchmap #{k}>.{field}")?;
+                return Ok(());
             }
             self.maps.push(owner.to_string());
             let k = self.maps.len() - 1;
             let map = loader
                 .read(owner)?
                 .with_context(|| format!("{owner}, whose {field} the code reads, is not in the game"))?;
-            let filled = match map.methods.iter().find(|m| m.name == "<clinit>") {
-                Some(m) => Renderer::new(&map, None).body(m).with_context(|| format!("{owner}'s switch tables"))?,
-                None => String::new(),
-            };
-            // The class is named by javac's count of the outer class's nested classes: by its number here instead.
+            let mut filled = String::new();
+            if let Some(m) = map.methods.iter().find(|m| m.name == "<clinit>") {
+                Renderer::new(&map, None)
+                    .body(m, &mut |s| filled.push_str(s))
+                    .with_context(|| format!("{owner}'s switch tables"))?;
+            }
+            // javac numbers this class among the outer class's nested classes.
             let filled = filled.replace(&format!("{owner}."), "<switchmap>.");
-            return Ok(format!("<switchmap #{k}>.{field} {{{}}}", filled.trim_end().replace('\n', "; ")));
+            write!(out, "<switchmap #{k}>.{field} {{{}}}", filled.trim_end().replace('\n', "; "))?;
+            return Ok(());
         }
-        self.reference(index)
+        self.write_reference(index, out)
     }
 
     /// A call site's or dynamic constant's bootstrap: its method handle and static arguments, by what they are (a
@@ -367,10 +454,11 @@ impl<'a, 'l> Renderer<'a, 'l> {
             }
             self.synthetic.push(key);
             let k = self.synthetic.len() - 1;
-            let inlined = self.body(m).with_context(|| format!("{}, inlined", m.name))?;
+            let mut inlined = String::new();
+            self.body(m, &mut |s| inlined.push_str(s)).with_context(|| format!("{}, inlined", m.name))?;
             return Ok(format!(
                 "mh:{kind}:<synthetic #{k}>:{} {:04x} {{{}}}",
-                m.descriptor,
+                self.symbolic_type(&m.descriptor),
                 m.access,
                 inlined.trim_end().replace('\n', "; ")
             ));
@@ -380,72 +468,83 @@ impl<'a, 'l> Renderer<'a, 'l> {
 
     /// A method's code: each instruction with its operands resolved and its branch targets as instruction numbers,
     /// then its exception handlers by instruction, with the type each catches.
-    fn body(&mut self, member: &Member) -> Result<String> {
-        let mut out = String::new();
+    fn body(&mut self, member: &Member, emit: &mut dyn FnMut(&str)) -> Result<()> {
         let Some((_, attribute)) = member.attributes.iter().find(|(n, _)| n == "Code") else {
-            return Ok(out);
+            return Ok(());
         };
         let code = code(member).context("a short Code attribute")?;
         let list = instructions(code)?;
-        let index: BTreeMap<usize, usize> = list.iter().enumerate().map(|(i, (pc, _))| (*pc, i)).collect();
+        let index = |at| list.binary_search_by_key(&at, |&(pc, _)| pc).ok();
         let target = |pc: usize, offset: i64| -> Result<usize> {
             let at = usize::try_from(pc as i64 + offset).context("a branch before the code")?;
-            index.get(&at).copied().context("a branch into the middle of an instruction")
+            index(at).context("a branch into the middle of an instruction")
         };
         let byte = |at: usize| code[at];
         let word = |at: usize| u16::from(code[at]) << 8 | u16::from(code[at + 1]);
         let int = |at: usize| i32::from_be_bytes([code[at], code[at + 1], code[at + 2], code[at + 3]]);
+        let mut out = String::new();
         for &(pc, op) in &list {
-            // `ldc` and `ldc_w` differ only by where the pool keeps the constant, and `goto_w` and `jsr_w` from
-            // `goto` and `jsr` only by how far the code reaches: each pair is shown as one.
+            // ldc/ldc_w, goto/goto_w and jsr/jsr_w differ only in the width of the index or offset.
             let shown = match op {
                 0x12 => 0x13,
                 0xc8 => 0xa7,
                 0xc9 => 0xa8,
                 op => op,
             };
-            let operands = match op {
-                0x10 => (byte(pc + 1) as i8).to_string(),
-                0x11 => (word(pc + 1) as i16).to_string(),
-                0x12 => self.reference(u16::from(byte(pc + 1)))?,
-                0xb2 => self.get_static(word(pc + 1))?,
-                0x13 | 0x14 | 0xb3..=0xb8 | 0xba | 0xbb | 0xbd | 0xc0 | 0xc1 => self.reference(word(pc + 1))?,
-                0xb9 | 0xc5 => format!("{} {}", self.reference(word(pc + 1))?, byte(pc + 3)),
-                0x15..=0x19 | 0x36..=0x3a | 0xa9 | 0xbc => byte(pc + 1).to_string(),
-                0x84 => format!("{} {}", byte(pc + 1), byte(pc + 2) as i8),
-                0x99..=0xa8 | 0xc6 | 0xc7 => format!("@{}", target(pc, i64::from(word(pc + 1) as i16))?),
-                0xc8 | 0xc9 => format!("@{}", target(pc, i64::from(int(pc + 1)))?),
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.push(char::from(HEX[usize::from(shown >> 4)]));
+            out.push(char::from(HEX[usize::from(shown & 15)]));
+            match op {
+                0x10 => write!(out, " {}", byte(pc + 1) as i8)?,
+                0x11 => write!(out, " {}", word(pc + 1) as i16)?,
+                0x12..=0x14 | 0xb2..=0xbb | 0xbd | 0xc0 | 0xc1 | 0xc5 => {
+                    let index = if op == 0x12 { u16::from(byte(pc + 1)) } else { word(pc + 1) };
+                    out.push(' ');
+                    if op == 0xb2 {
+                        self.get_static(index, &mut out)?;
+                    } else {
+                        self.write_reference(index, &mut out)?;
+                    }
+                    if matches!(op, 0xb9 | 0xc5) {
+                        write!(out, " {}", byte(pc + 3))?;
+                    }
+                    out.truncate(out.trim_end().len());
+                }
+                0x15..=0x19 | 0x36..=0x3a | 0xa9 | 0xbc => write!(out, " {}", byte(pc + 1))?,
+                0x84 => write!(out, " {} {}", byte(pc + 1), byte(pc + 2) as i8)?,
+                0x99..=0xa8 | 0xc6 | 0xc7 => write!(out, " @{}", target(pc, i64::from(word(pc + 1) as i16))?)?,
+                0xc8 | 0xc9 => write!(out, " @{}", target(pc, i64::from(int(pc + 1)))?)?,
                 0xc4 => {
                     let inner = byte(pc + 1);
+                    write!(out, " {inner:02x} {}", word(pc + 2))?;
                     if inner == 0x84 {
-                        format!("{inner:02x} {} {}", word(pc + 2), word(pc + 4) as i16)
-                    } else {
-                        format!("{inner:02x} {}", word(pc + 2))
+                        write!(out, " {}", word(pc + 4) as i16)?;
                     }
                 }
                 0xaa => {
                     let base = (pc + 4) & !3;
                     let (default, low, high) = (int(base), int(base + 4), int(base + 8));
-                    let mut text = format!("default @{} {low}..{high}", target(pc, i64::from(default))?);
+                    write!(out, " default @{} {low}..{high}", target(pc, i64::from(default))?)?;
                     for (n, _) in (low..=high).enumerate() {
-                        text.push_str(&format!(" @{}", target(pc, i64::from(int(base + 12 + n * 4)))?));
+                        write!(out, " @{}", target(pc, i64::from(int(base + 12 + n * 4)))?)?;
                     }
-                    text
                 }
                 0xab => {
                     let base = (pc + 4) & !3;
                     let (default, pairs) = (int(base), int(base + 4) as usize);
-                    let mut text = format!("default @{}", target(pc, i64::from(default))?);
+                    write!(out, " default @{}", target(pc, i64::from(default))?)?;
                     for n in 0..pairs {
                         let at = base + 8 + n * 8;
-                        text.push_str(&format!(" {}:@{}", int(at), target(pc, i64::from(int(at + 4)))?));
+                        write!(out, " {}:@{}", int(at), target(pc, i64::from(int(at + 4)))?)?;
                     }
-                    text
                 }
-                _ => String::new(),
-            };
-            out.push_str(format!("{shown:02x} {operands}").trim_end());
+                _ => {}
+            }
             out.push('\n');
+            if out.len() >= 8192 {
+                emit(&out);
+                out.clear();
+            }
         }
         // The exception table follows the code.
         let after = 8 + code.len();
@@ -456,8 +555,8 @@ impl<'a, 'l> Renderer<'a, 'l> {
             let entry = attribute.get(at..at + 8).context("a short exception table")?;
             let pcs = [0, 2, 4].map(|i| (u16::from(entry[i]) << 8 | u16::from(entry[i + 1])) as usize);
             // A handler's range ends after its last instruction, which may be the code's end.
-            let at = |pc: usize, end: bool| match index.get(&pc) {
-                Some(i) => Ok(*i),
+            let at = |pc: usize, end: bool| match index(pc) {
+                Some(i) => Ok(i),
                 None if end && pc == code.len() => Ok(list.len()),
                 None => bail!("an exception handler at pc {pc}, inside an instruction"),
             };
@@ -466,11 +565,12 @@ impl<'a, 'l> Renderer<'a, 'l> {
             let kind = if caught == 0 {
                 "any".to_string()
             } else {
-                format!("c:{}", self.class.class_name(caught).unwrap_or("?"))
+                format!("c:{}", self.symbolic_type(self.class.class_name(caught).unwrap_or("?")))
             };
-            out.push_str(&format!("try @{start}..@{end} @{handler} {kind}\n"));
+            writeln!(out, "try @{start}..@{end} @{handler} {kind}")?;
         }
-        Ok(out)
+        emit(&out);
+        Ok(())
     }
 }
 
@@ -481,36 +581,52 @@ fn render(class: &ClassFile, member: &Member) -> Result<String> {
 }
 
 /// A method as text, with the game's classes at hand for the switch tables its code reads.
+#[cfg(test)]
 fn render_in(class: &ClassFile, member: &Member, loader: Option<&mut Loader>) -> Result<String> {
-    let code = Renderer::new(class, loader).body(member)?;
-    Ok(format!("{}{} {:04x}\n{code}", member.name, member.descriptor, member.access))
+    let mut out = format!("{}{} {:04x}\n", member.name, member.descriptor, member.access);
+    Renderer::new(class, loader).body(member, &mut |chunk| out.push_str(chunk))?;
+    Ok(out)
 }
 
 /// The fingerprint of watched code: twelve hex digits of a hash of every method it names, rendered. None when the
 /// game has no such class or method.
 fn fingerprint(loader: &mut Loader, spec: &str) -> Result<Option<String>> {
+    fingerprint_with_identity(loader, spec, false)
+}
+
+fn fingerprint_with_identity(loader: &mut Loader, spec: &str, anonymous_self: bool) -> Result<Option<String>> {
     let (class_name, member) = split(spec)?;
     let Some(class) = loader.read(&class_name)? else { return Ok(None) };
     let found = methods(&class, member);
     if found.is_empty() {
         return Ok(None);
     }
-    let mut text = String::new();
-    // A whole class's synthetic methods come after its own, without their names (which javac numbers through the
-    // class) and in the order of their code.
+    let mut digest = Sha256::new();
+    // Synthetic bodies must be sorted by content. Hash ordinary methods as they are rendered.
     let mut synthetic = Vec::new();
     for m in found {
-        let rendered = render_in(&class, m, Some(loader)).with_context(|| format!("{spec}: {}", m.name))?;
-        if member == "*" && m.access & ACC_SYNTHETIC != 0 {
-            synthetic.push(rendered.replacen(&m.name, "<synthetic>", 1));
+        let mut renderer = Renderer::new(&class, Some(loader));
+        renderer.anonymous_self = anonymous_self;
+        let result = if member == "*" && m.access & ACC_SYNTHETIC != 0 {
+            let mut body = format!("<synthetic>{} {:04x}\n", renderer.symbolic_type(&m.descriptor), m.access);
+            let rendered = renderer.body(m, &mut |chunk| body.push_str(chunk));
+            synthetic.push(body);
+            rendered
         } else {
-            text.push_str(&rendered);
-        }
+            digest.update(format!("{}{} {:04x}\n", m.name, renderer.symbolic_type(&m.descriptor), m.access));
+            renderer.body(m, &mut |chunk| digest.update(chunk))
+        };
+        result.with_context(|| format!("{spec}: {}", m.name))?;
     }
-    synthetic.sort();
-    text.extend(synthetic);
-    let digest = Sha256::digest(text.as_bytes());
-    Ok(Some(digest.iter().take(6).map(|b| format!("{b:02x}")).collect()))
+    synthetic.sort_unstable();
+    for body in synthetic {
+        digest.update(body);
+    }
+    Ok(Some(short_hash(&digest.finalize())))
+}
+
+fn short_hash(digest: &sha2::digest::Output<Sha256>) -> String {
+    digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
 /// Lua 5.1's reserved words, which a table's key must quote.
@@ -523,13 +639,15 @@ const RESERVED: [&str; 21] = [
 /// given twice, is refused.
 fn module_text(values: &[(String, String, String)]) -> Result<String> {
     #[derive(Default)]
-    struct Node {
-        value: Option<(String, String)>,
-        children: BTreeMap<String, Node>,
+    struct Node<'a> {
+        value: Option<(&'a str, &'a str)>,
+        children: BTreeMap<&'a str, Node<'a>>,
     }
     let mut root = Node::default();
     for (name, literal, source) in values {
-        lua_string(name).with_context(|| format!("the facts value name {name:?}"))?;
+        if source.chars().any(char::is_control) {
+            bail!("the source of facts value {name:?} contains a control character");
+        }
         let mut node = &mut root;
         for part in name.split('.') {
             if part.is_empty() {
@@ -538,24 +656,38 @@ fn module_text(values: &[(String, String, String)]) -> Result<String> {
             if node.value.is_some() {
                 bail!("the facts value {name} is inside another value");
             }
-            node = node.children.entry(part.to_string()).or_default();
+            node = node.children.entry(part).or_default();
         }
         if node.value.is_some() || !node.children.is_empty() {
             bail!("the facts value {name} is named twice, or other values are inside it");
         }
-        node.value = Some((literal.clone(), source.clone()));
+        node.value = Some((literal, source));
     }
     fn key(name: &str) -> String {
         let plain = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             && !RESERVED.contains(&name);
-        if plain { name.to_string() } else { format!("[{}]", lua_string(name).unwrap_or_default()) }
+        if plain { name.to_string() } else { format!("[{}]", lua_string(name)) }
     }
-    fn write(node: &Node, depth: usize, out: &mut String) {
+    fn write(node: &Node<'_>, depth: usize, out: &mut String) {
         let pad = "    ".repeat(depth);
         for (name, child) in &node.children {
             match &child.value {
-                Some((literal, source)) => out.push_str(&format!("{pad}{} = {literal}, -- {source}\n", key(name))),
+                Some((literal, source)) => {
+                    out.push_str(&format!("{pad}{} = {literal}, -- ", key(name)));
+                    if source.is_ascii() {
+                        out.push_str(source);
+                    } else {
+                        for c in source.chars() {
+                            if c.is_ascii() {
+                                out.push(c);
+                            } else {
+                                out.extend(c.escape_unicode());
+                            }
+                        }
+                    }
+                    out.push('\n');
+                }
                 None => {
                     out.push_str(&format!("{pad}{} = {{\n", key(name)));
                     write(child, depth + 1, out);
@@ -565,8 +697,8 @@ fn module_text(values: &[(String, String, String)]) -> Result<String> {
         }
     }
     let mut out = String::from(
-        "-- Generated by `stagehand facts` from the game's classes: do not edit. Each value is named in stagehand.toml's\n\
-         -- [facts] and read from the field or method literal its comment names.\nreturn {\n",
+        "-- Generated by `stagehand facts` from the game's classes and files: do not edit. Each value is named in\n\
+         -- stagehand.toml's [facts] and read from where its comment says.\nreturn {\n",
     );
     write(&root, 1, &mut out);
     out.push_str("}\n");
@@ -592,8 +724,9 @@ fn read_fingerprints(text: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The code to fingerprint, each with its note: the watches `[facts]` names, then every method a value is read from
-/// that none of them names.
+const ANIM_NODE_BINDING: &str = "zombie.core.skinnedmodel.advancedanimation.AnimNode.<xml-binding>";
+
+/// Explicit watches followed by the dependencies of method literals and file values.
 fn watches(section: &FactsSection) -> Result<Vec<(String, String)>> {
     let mut out: Vec<(String, String)> = Vec::new();
     for w in &section.watch {
@@ -621,7 +754,135 @@ fn watches(section: &FactsSection) -> Result<Vec<(String, String)>> {
             None => out.push((method.clone(), format!("the facts values read from its literals: {read}"))),
         }
     }
+    for (needed, methods, reader) in [
+        (section.value.iter().any(|v| v.xml.is_some() || v.script.is_some()), files::NUMBER_WATCHES, "numeric"),
+        (section.value.iter().any(|v| v.xml.is_some()), files::XML_WATCHES, "XML"),
+        (
+            section.value.iter().any(|v| v.xml.as_deref().is_some_and(files::animset_node_file)),
+            files::ANIM_NODE_WATCHES,
+            "AnimNode XML",
+        ),
+        (
+            section.value.iter().any(|v| v.xml.as_deref().is_some_and(files::animator_defaults_file)),
+            files::ANIM_DEFAULTS_WATCHES,
+            "animation defaults",
+        ),
+        (section.value.iter().any(|v| v.script.is_some()), files::SCRIPT_WATCHES, "script"),
+        (
+            section.value.iter().any(|v| v.script.is_some() && v.block.as_deref().unwrap_or("item") == "item"),
+            files::ITEM_WATCHES,
+            "script",
+        ),
+        (
+            section.value.iter().any(|v| v.script.is_some() && v.block.as_deref() == Some("evolvedrecipe")),
+            files::EVOLVED_RECIPE_WATCHES,
+            "script",
+        ),
+        (section.value.iter().any(|v| v.translation.is_some()), files::TRANSLATION_WATCHES, "translation"),
+    ] {
+        if needed {
+            for &method in methods {
+                if !out.iter().any(|(code, _)| code == method) {
+                    out.push((method.to_owned(), format!("how the game reads {reader} facts")));
+                }
+            }
+        }
+    }
     Ok(out)
+}
+
+/// Text read from a game file as a Lua literal, by what `kind` says it is (see `ValueSpec::kind`).
+pub(super) fn typed(text: &str, kind: Option<&str>) -> Result<String> {
+    let decimal = {
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
+        !whole.is_empty()
+            && !fraction.is_empty()
+            && whole.bytes().all(|b| b.is_ascii_digit())
+            && fraction.bytes().all(|b| b.is_ascii_digit())
+    };
+    let kind = if decimal && kind.is_none() { Some("number") } else { kind };
+    match kind {
+        None if text == "true" || text == "false" => Ok(text.to_string()),
+        None | Some("string") => Ok(lua_string(text)),
+        Some("number") => match text.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() => {
+                let digits = text.trim().trim_start_matches(['-', '+']);
+                let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+                if v.abs() >= (1_u64 << 53) as f64
+                    && whole.bytes().all(|b| b.is_ascii_digit())
+                    && fraction.bytes().all(|b| b.is_ascii_digit())
+                    && (fraction.bytes().any(|b| b != b'0') || whole.parse::<u64>().map_or(true, |n| n > 1 << 53))
+                {
+                    bail!("{text:?} exceeds the exact integer range of a Lua number");
+                }
+                Ok(lua_number(v))
+            }
+            _ => bail!("{text:?} is not a number"),
+        },
+        Some("boolean") if text.eq_ignore_ascii_case("true") => Ok("true".into()),
+        Some("boolean") if text.eq_ignore_ascii_case("false") => Ok("false".into()),
+        Some("boolean") => bail!("{text:?} is not true or false"),
+        Some(other) => bail!("`as = {other:?}`: give number, boolean or string"),
+    }
+}
+
+/// One value, and where it was read: from the field, the method's literal, the XML file, the script or the
+/// translation its spec names, and only one of them.
+fn read_value(spec: &ValueSpec, loader: &mut Loader, media: &mut Media) -> Result<(String, String)> {
+    let named = [
+        spec.field.is_some(),
+        spec.method.is_some(),
+        spec.xml.is_some(),
+        spec.script.is_some(),
+        spec.translation.is_some(),
+    ];
+    if named.iter().filter(|n| **n).count() != 1 {
+        bail!("give one of field, method, xml, script or translation");
+    }
+    let misplaced = |what: &str, given: bool, allowed: bool| -> Result<()> {
+        if given && !allowed {
+            bail!("`{what}` does not go with this kind of value");
+        }
+        Ok(())
+    };
+    misplaced("literal", spec.literal.is_some(), spec.method.is_some())?;
+    misplaced("path", spec.path.is_some(), spec.xml.is_some())?;
+    misplaced("block", spec.block.is_some(), spec.script.is_some())?;
+    misplaced("key", spec.key.is_some(), spec.script.is_some())?;
+    misplaced("language", spec.language.is_some(), spec.translation.is_some())?;
+    misplaced("file", spec.file.is_some(), spec.translation.is_some())?;
+    misplaced("as", spec.kind.is_some(), spec.field.is_none() && spec.method.is_none())?;
+    for text in [&spec.field, &spec.method, &spec.xml, &spec.path, &spec.script, &spec.block, &spec.key]
+        .into_iter()
+        .chain([&spec.translation, &spec.language, &spec.file])
+        .flatten()
+    {
+        if text.chars().any(char::is_control) {
+            bail!("{text:?} is more than one line");
+        }
+    }
+    let kind = spec.kind.as_deref();
+    if let Some(field) = &spec.field {
+        return Ok((field_value(loader, field)?, field.clone()));
+    }
+    if let Some(method) = &spec.method {
+        let n = spec.literal.context("a method's value names its `literal`")?;
+        return Ok((literal_value(loader, method, n)?, format!("{method}, literal {n}")));
+    }
+    if let Some(xml) = &spec.xml {
+        let path = spec.path.as_deref().context("an xml value names its `path`")?;
+        return Ok((media.xml_literal(xml, path, kind)?, format!("{xml}: {path}")));
+    }
+    if let Some(script) = &spec.script {
+        let block = spec.block.as_deref().unwrap_or("item");
+        let key = spec.key.as_deref().context("a script value names its `key`")?;
+        return Ok((media.script_value(script, block, key, kind)?, format!("{block} {script}: {key}")));
+    }
+    let key = spec.translation.as_deref().unwrap_or_default();
+    let language = spec.language.as_deref().unwrap_or("EN");
+    let (text, file) = media.translation(key, language, spec.file.as_deref())?;
+    Ok((typed(&text, Some(kind.unwrap_or("string")))?, format!("{file}: {key}")))
 }
 
 /// What a facts run was asked for.
@@ -659,7 +920,7 @@ pub fn run(o: &Options) -> Result<Ended> {
     let watches = watches(&section)?;
     if !watches.is_empty() && section.fingerprints.is_none() {
         bail!(
-            "[facts] watches code (its [[facts.watch]], or the methods its values are read from) but names no \
+            "[facts] watches code (its [[facts.watch]], method literals or game file readers) but names no \
              `fingerprints` file to keep their fingerprints in"
         );
     }
@@ -668,23 +929,18 @@ pub fn run(o: &Options) -> Result<Ended> {
         Err(e) => return Ok(Ended::NotRun(format!("the facts need the game's install: {e:#}"))),
     };
     let mut loader = Loader::open(&jar)?;
-    let mut values = Vec::new();
-    for spec in &section.value {
-        let (literal, source) = match (&spec.field, &spec.method, spec.literal) {
-            (Some(field), None, None) => (field_value(&mut loader, field)?, field.clone()),
-            (None, Some(method), Some(n)) => (literal_value(&mut loader, method, n)?, format!("{method}, literal {n}")),
-            _ => bail!("[[facts.value]] {}: give a field, or a method and its literal", spec.name),
-        };
-        values.push((spec.name.clone(), literal, source));
-    }
-    let module = match &section.module {
-        Some(path) => Some((o.root.join(path), module_text(&values)?)),
-        None => None,
-    };
+    let mut media = Media::beside(&jar);
     let mut prints = Vec::new();
     let mut gone = Vec::new();
     for (code, note) in &watches {
-        match fingerprint(&mut loader, code)? {
+        let hash = if matches!(code.as_str(), files::lifecycle::ITEM | files::lifecycle::RECIPE) {
+            files::lifecycle::hash(&mut loader, code)?
+        } else if code == ANIM_NODE_BINDING {
+            media.xml_binding_fingerprint(&mut loader)?
+        } else {
+            fingerprint(&mut loader, code)?
+        };
+        match hash {
             Some(hash) => prints.push((code.clone(), hash, note.clone())),
             None if loader.has_runtime() => gone.push(format!("{code} is gone from the game: {note}")),
             None => gone.push(format!(
@@ -694,6 +950,15 @@ pub fn run(o: &Options) -> Result<Ended> {
     }
     let fingerprints = section.fingerprints.as_ref().map(|path| {
         let mut text = FINGERPRINTS_HEADER.to_string();
+        if prints.iter().any(|(code, _, _)| code == ANIM_NODE_BINDING) {
+            text.push_str("# <xml-binding> records the JAXB names and types used to read animation fields.\n");
+        }
+        if prints.iter().any(|(code, _, _)| matches!(code.as_str(), files::lifecycle::ITEM | files::lifecycle::RECIPE))
+        {
+            text.push_str(
+                "# <load-hooks> records the script loader's class hierarchy and lifecycle implementations.\n",
+            );
+        }
         for (code, hash, note) in &prints {
             text.push_str(&format!("{code} {hash}  {note}\n"));
         }
@@ -716,14 +981,35 @@ pub fn run(o: &Options) -> Result<Ended> {
             None => changed.push(format!("{code} is not fingerprinted yet: {note}")),
         }
     }
+    if !gone.is_empty() {
+        let mut differs = gone;
+        differs.extend(changed);
+        differs.push("nothing written: mend what each note names, then update the reader or its watch".into());
+        return Ok(Ended::Differs(differs));
+    }
+    if !changed.is_empty() && (!o.accept || o.check) {
+        changed.push(
+            "nothing written: read the code each names, mend what its note names, then `stagehand facts --accept-engine`"
+                .into(),
+        );
+        return Ok(Ended::Differs(changed));
+    }
+    media.request_scripts(&section.value, &mut loader)?;
+    let mut values = Vec::new();
+    for spec in &section.value {
+        let (literal, source) =
+            read_value(spec, &mut loader, &mut media).with_context(|| format!("[[facts.value]] {}", spec.name))?;
+        values.push((spec.name.clone(), literal, source));
+    }
+    let module = match &section.module {
+        Some(path) => Some((o.root.join(path), module_text(&values)?)),
+        None => None,
+    };
     // A checkout may have turned the files' line ends into CRLF.
     let same = |path: &Path, text: &str| std::fs::read_to_string(path).is_ok_and(|t| t.replace("\r\n", "\n") == text);
     if o.check {
-        let mut differs = gone;
-        differs.extend(changed);
-        for code in
-            recorded.keys().filter(|c| !prints.iter().any(|(p, _, _)| p == *c) && !watches.iter().any(|(w, _)| w == *c))
-        {
+        let mut differs = Vec::new();
+        for code in recorded.keys().filter(|c| !watches.iter().any(|(w, _)| w == *c)) {
             differs.push(format!("{code} is fingerprinted but no longer watched"));
         }
         if let Some((path, text)) = &module
@@ -748,20 +1034,6 @@ pub fn run(o: &Options) -> Result<Ended> {
             Ended::Differs(differs)
         });
     }
-    if !gone.is_empty() {
-        let mut differs = gone;
-        differs.extend(changed);
-        differs
-            .push("nothing written: mend what each note names, then move or remove its watch in stagehand.toml".into());
-        return Ok(Ended::Differs(differs));
-    }
-    if !changed.is_empty() && !o.accept {
-        changed.push(
-            "nothing written: read the code each names, mend what its note names, then `stagehand facts --accept-engine`"
-                .into(),
-        );
-        return Ok(Ended::Differs(changed));
-    }
     // The fingerprints first: should the module's write then fail, the next run has no code to accept and writes it.
     let mut said = Vec::new();
     for (path, text) in fingerprints.iter().chain(module.iter()) {
@@ -775,6 +1047,8 @@ pub fn run(o: &Options) -> Result<Ended> {
     said.push(format!("facts: {} values, {} fingerprints, from {}", values.len(), prints.len(), jar.display()));
     Ok(Ended::Done(said))
 }
+
+mod files;
 
 #[cfg(test)]
 mod tests;
