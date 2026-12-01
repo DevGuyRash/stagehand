@@ -1385,3 +1385,252 @@ fn doubles_are_asked_for_and_need_the_games_jar() {
     assert_eq!(report["checks"][0]["status"], "NOT RUN");
     assert!(report["checks"][0]["detail"].as_str().unwrap().contains("holds no projectzomboid.jar"));
 }
+
+/// A project reading facts from the fake `zombie/Rules` (`fake_game::rules_class`): what each value and fingerprint
+/// is follows from that class's own description. Its unit test loads the generated module in Kahlua and checks each
+/// value against what that description gives.
+fn facts_project(lab: &Lab) -> PathBuf {
+    let root = lab.path("factsproj");
+    std::fs::create_dir_all(root.join("mod")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("stagehand.toml"),
+        r#"[mod]
+source = "mod"
+
+[unit]
+tests = ["tests/test_*.lua"]
+roots = ["lua"]
+environment = "kahlua2"
+pass = "^facts load$"
+
+[facts]
+module = "lua/Facts.lua"
+fingerprints = "facts/fingerprints.txt"
+
+[[facts.value]]
+name = "bite.reach"
+field = "zombie.Rules.REACH"
+[[facts.value]]
+name = "bite.label"
+field = "zombie.Rules.LABEL"
+[[facts.value]]
+name = "flags.on"
+field = "zombie.Rules.ON"
+[[facts.value]]
+name = "flags.quote"
+field = "zombie.Rules.QUOTE"
+[[facts.value]]
+name = "flags.negzero"
+field = "zombie.Rules.NEG_ZERO"
+[[facts.value]]
+name = "door.break"
+field = "zombie.Rules.COUNT"
+[[facts.value]]
+name = "formula.second"
+method = "zombie.Rules.formula"
+literal = 1
+[[facts.value]]
+name = "concat.width"
+method = "zombie.Rules.named"
+literal = 0
+
+[[facts.watch]]
+code = "zombie.Rules.formula"
+note = "the formula's numbers (Facts.formula)"
+[[facts.watch]]
+code = "zombie.Rules.steady"
+note = "the steady path"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_facts.lua"),
+        r#"local F = require "Facts"
+assert(F.bite.reach == 0.72, "reach")
+assert(F.bite.label == "bite", "label")
+assert(F.flags.on == true, "a boolean")
+assert(F.flags.quote == "a\"b\\\tc\1d", "escapes")
+assert(F.flags.negzero == 0 and 1 / F.flags.negzero == -math.huge, "a negative zero")
+assert(F.door["break"] == 3, "a reserved word")
+assert(F.formula.second == 40, "formula")
+assert(F.concat.width == 5, "concat")
+print("facts load")
+"#,
+    )
+    .unwrap();
+    root
+}
+
+fn facts(lab: &Lab, root: &Path, game: &Path, args: &[&str]) -> Output {
+    lab.cmd().arg("facts").arg("--root").arg(root).arg("--game").arg(game).args(args).output().unwrap()
+}
+
+#[test]
+fn facts_are_written_checked_and_stop_at_engine_code_not_as_recorded_until_accepted() {
+    let lab = Lab::quick(20.0);
+    let root = facts_project(&lab);
+    let game = lab.path("rulesgame");
+    fake_game::rules_install(&game, 0);
+    let (module_path, prints_path) = (root.join("lua/Facts.lua"), root.join("facts/fingerprints.txt"));
+
+    // Watched code no fingerprint records yet is read first, and accepted.
+    let out = facts(&lab, &root, &game, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("zombie.Rules.steady is not fingerprinted yet: the steady path"), "{stderr}");
+    assert!(
+        stderr.contains("zombie.Rules.named is not fingerprinted yet: the facts values read from its literals: concat.width (literal 0)"),
+        "{stderr}"
+    );
+    assert!(!module_path.exists() && !prints_path.exists(), "nothing written");
+    let out = facts(&lab, &root, &game, &["--accept-engine"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let module = std::fs::read_to_string(&module_path).unwrap();
+    for line in [
+        "reach = 0.72, -- zombie.Rules.REACH",
+        "label = \"bite\", -- zombie.Rules.LABEL",
+        "on = true, -- zombie.Rules.ON",
+        "[\"break\"] = 3, -- zombie.Rules.COUNT",
+        "second = 40, -- zombie.Rules.formula, literal 1",
+    ] {
+        assert!(module.contains(line), "{line} in {module}");
+    }
+    let prints = std::fs::read_to_string(&prints_path).unwrap();
+    assert!(prints.contains("zombie.Rules.steady ") && prints.contains("  the steady path"), "{prints}");
+    assert_eq!(facts(&lab, &root, &game, &["--check"]).status.code(), Some(0));
+    // The module loads in Kahlua and holds what the class gives.
+    let out =
+        lab.cmd().arg("unit").arg("--root").arg(&root).arg("--evidence").arg(lab.path("unit-facts")).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}{}", text(&out.stdout), text(&out.stderr));
+
+    // The same code rebuilt (another constant pool, ldc_w for ldc, line numbers, the bootstrap table shifted).
+    fake_game::rules_install(&game, 1);
+    let out = facts(&lab, &root, &game, &["--check"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+
+    // formula's code changed: named with its note, and nothing written until accepted.
+    fake_game::rules_install(&game, 2);
+    let out = facts(&lab, &root, &game, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("zombie.Rules.formula changed") && stderr.contains("the formula's numbers (Facts.formula)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("zombie.Rules.steady changed"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&module_path).unwrap(), module, "nothing written");
+    assert_eq!(facts(&lab, &root, &game, &["--check"]).status.code(), Some(1));
+    let out = facts(&lab, &root, &game, &["--accept-engine"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("accepted zombie.Rules.formula changed"), "{}", text(&out.stdout));
+    let module = std::fs::read_to_string(&module_path).unwrap();
+    assert!(module.contains("second = 41,"), "{module}");
+    assert_eq!(facts(&lab, &root, &game, &["--check"]).status.code(), Some(0));
+
+    // A method read only for a value is watched too: its call site's recipe changed (build 4, on build 2's code
+    // otherwise as it was: the fake's builds are each one change from build 0, so formula is back to 40 as well).
+    fake_game::rules_install(&game, 4);
+    let out = facts(&lab, &root, &game, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("zombie.Rules.named changed"), "{}", text(&out.stderr));
+    assert_eq!(facts(&lab, &root, &game, &["--accept-engine"]).status.code(), Some(0));
+
+    // A module edited by hand is not what the game gives.
+    std::fs::write(&module_path, "return {}\n").unwrap();
+    let out = facts(&lab, &root, &game, &["--check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("Facts.lua is not what the game gives now"), "{}", text(&out.stderr));
+    assert_eq!(facts(&lab, &root, &game, &[]).status.code(), Some(0));
+
+    // A note changed in stagehand.toml leaves the fingerprints file out of date though no code changed.
+    let toml = std::fs::read_to_string(root.join("stagehand.toml")).unwrap();
+    std::fs::write(root.join("stagehand.toml"), toml.replace("the steady path", "the steady path, again")).unwrap();
+    let out = facts(&lab, &root, &game, &["--check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("fingerprints.txt is not what stagehand.toml gives now"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(facts(&lab, &root, &game, &[]).status.code(), Some(0), "a note needs no accepting");
+    assert_eq!(facts(&lab, &root, &game, &["--check"]).status.code(), Some(0));
+
+    // A fingerprints file gone is no way past the gate: every watched code is new again.
+    std::fs::remove_file(&prints_path).unwrap();
+    let out = facts(&lab, &root, &game, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("is not fingerprinted yet"), "{}", text(&out.stderr));
+    assert!(!prints_path.exists());
+    assert_eq!(facts(&lab, &root, &game, &["--accept-engine"]).status.code(), Some(0));
+
+    // Watched code the game no longer has stops every run, accepted or not, until its watch moves.
+    let toml = std::fs::read_to_string(root.join("stagehand.toml")).unwrap();
+    std::fs::write(root.join("stagehand.toml"), toml.replace("zombie.Rules.steady", "zombie.Rules.vanished")).unwrap();
+    // This install has no Java runtime beside its jar, so the code may be the runtime's: said so.
+    let out = facts(&lab, &root, &game, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr)
+            .contains("zombie.Rules.vanished is not in the game's jar, and the install has no Java runtime"),
+        "{}",
+        text(&out.stderr)
+    );
+    let object = fake_game::Class {
+        access: fake_game::PUBLIC,
+        name: "java/lang/Object",
+        super_class: None,
+        interfaces: Vec::new(),
+        fields: Vec::new(),
+        methods: Vec::new(),
+    };
+    std::fs::create_dir_all(game.join("jre64/lib")).unwrap();
+    fake_game::jimage(
+        &game.join("jre64/lib/modules"),
+        &[("java.base", "java/lang/Object", fake_game::class_file(&object))],
+    );
+    for args in [&[][..], &["--accept-engine"], &["--check"]] {
+        let out = facts(&lab, &root, &game, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(
+            text(&out.stderr).contains("zombie.Rules.vanished is gone from the game: the steady path"),
+            "{}",
+            text(&out.stderr)
+        );
+    }
+    std::fs::write(root.join("stagehand.toml"), toml).unwrap();
+
+    // The fingerprints kept where the module's own temporary file would once have gone: both survive the write.
+    let toml = std::fs::read_to_string(root.join("stagehand.toml")).unwrap();
+    std::fs::write(root.join("stagehand.toml"), toml.replace("\"facts/fingerprints.txt\"", "\"lua/Facts.tmp\""))
+        .unwrap();
+    assert_eq!(facts(&lab, &root, &game, &["--accept-engine"]).status.code(), Some(0));
+    assert!(root.join("lua/Facts.tmp").exists() && module_path.exists());
+    assert_eq!(facts(&lab, &root, &game, &["--check"]).status.code(), Some(0));
+    std::fs::write(root.join("stagehand.toml"), &toml).unwrap();
+
+    // A configuration the files could not hold is refused: a note over two lines, one file for both.
+    for (from, to, said) in [
+        ("note = \"the formula's numbers", "note = \"the formula's\\nnumbers", "a note is one line"),
+        ("module = \"lua/Facts.lua\"", "module = \"facts/fingerprints.txt\"", "one file for both"),
+    ] {
+        std::fs::write(root.join("stagehand.toml"), toml.replace(from, to)).unwrap();
+        let out = facts(&lab, &root, &game, &[]);
+        assert_eq!(out.status.code(), Some(1), "{to}");
+        assert!(text(&out.stderr).contains(said), "{}", text(&out.stderr));
+    }
+    std::fs::write(root.join("stagehand.toml"), &toml).unwrap();
+
+    // Watched code needs somewhere to keep its fingerprints.
+    let toml = std::fs::read_to_string(root.join("stagehand.toml")).unwrap();
+    std::fs::write(root.join("stagehand.toml"), toml.replace("fingerprints = \"facts/fingerprints.txt\"\n", ""))
+        .unwrap();
+    let out = facts(&lab, &root, &game, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("names no `fingerprints` file"), "{}", text(&out.stderr));
+    std::fs::write(root.join("stagehand.toml"), toml).unwrap();
+
+    // No install: not run.
+    std::fs::create_dir_all(lab.path("nogame")).unwrap();
+    assert_eq!(facts(&lab, &root, &lab.path("nogame"), &[]).status.code(), Some(75));
+}

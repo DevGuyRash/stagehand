@@ -220,10 +220,16 @@ pub fn evidence_dir(root: &Path, explicit: Option<&Path>, prefix: &str) -> Resul
 
 /// Write a file whole: never left half written.
 pub fn write_whole(path: &Path, text: &str) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
-    Ok(())
+    // A name of its own beside the file, so no file of the project's is ever the one written or removed.
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.stagehand-{}.tmp", std::process::id()));
+    let written = std::fs::write(&tmp, text)
+        .with_context(|| format!("write {}", tmp.display()))
+        .and_then(|()| std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display())));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// The last lines of a file, joined: what a child said on its way out.

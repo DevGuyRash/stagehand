@@ -31,12 +31,28 @@ pub(crate) enum Constant {
     Utf8(String),
     Class(u16),
     Integer(i32),
+    /// A float, by its bits.
+    Float(u32),
+    Long(i64),
+    /// A double, by its bits.
+    Double(u64),
     String(u16),
     /// A method or interface-method reference: its class and its name-and-type.
     Method(u16, u16),
     /// A field reference: its class and its name-and-type.
     Field(u16, u16),
-    NameAndType(u16),
+    /// A name and its descriptor.
+    NameAndType(u16, u16),
+    /// A method type, by its descriptor.
+    MethodType(u16),
+    /// A method handle: its kind and the reference it names.
+    MethodHandle(u8, u16),
+    /// A dynamic constant (one value, however many instructions load it): its bootstrap method's index and its
+    /// name-and-type.
+    Dynamic(u16, u16),
+    /// A call site an `invokedynamic` links (each instruction its own): its bootstrap method's index and its
+    /// name-and-type.
+    InvokeDynamic(u16, u16),
     Other,
     /// The unusable slot after a long or a double.
     Gap,
@@ -45,16 +61,22 @@ pub(crate) enum Constant {
 pub(crate) struct ClassFile {
     pub pool: Vec<Constant>,
     pub access: u16,
+    /// Its own name, as the class file writes it (`zombie/inventory/InventoryItem`).
+    pub name: String,
     /// The superclass's name (none for `java.lang.Object`), as the class file writes it.
     pub super_class: Option<String>,
     pub interfaces: Vec<String>,
     pub fields: Vec<Member>,
     pub methods: Vec<Member>,
+    /// Its `BootstrapMethods`: each entry's method handle and static arguments, by their constants.
+    pub bootstrap: Vec<(u16, Vec<u16>)>,
 }
 
 pub(crate) struct Member {
     pub access: u16,
     pub name: String,
+    /// Its type (`(Lzombie/inventory/InventoryItem;I)V`).
+    pub descriptor: String,
     pub attributes: Vec<(String, Vec<u8>)>,
 }
 
@@ -125,36 +147,29 @@ pub(crate) fn parse_class(bytes: &[u8]) -> Result<ClassFile> {
                 Constant::Utf8(modified_utf8(r.take(n)?))
             }
             3 => Constant::Integer(r.u32()? as i32),
-            4 => {
-                r.take(4)?;
-                Constant::Other
-            }
+            4 => Constant::Float(r.u32()?),
             5 | 6 => {
-                r.take(8)?;
-                pool.push(Constant::Other);
+                if pool.len() + 1 >= count {
+                    bail!("a long or a double in the constant pool's last slot");
+                }
+                let bits = u64::from(r.u32()?) << 32 | u64::from(r.u32()?);
+                let wide = if tag == 5 { Constant::Long(bits as i64) } else { Constant::Double(bits) };
+                pool.push(wide);
                 Constant::Gap
             }
             7 => Constant::Class(r.u16()?),
             8 => Constant::String(r.u16()?),
-            16 | 19 | 20 => {
+            16 => Constant::MethodType(r.u16()?),
+            19 | 20 => {
                 r.take(2)?;
                 Constant::Other
             }
             10 | 11 => Constant::Method(r.u16()?, r.u16()?),
-            12 => {
-                let name = r.u16()?;
-                r.take(2)?;
-                Constant::NameAndType(name)
-            }
+            12 => Constant::NameAndType(r.u16()?, r.u16()?),
             9 => Constant::Field(r.u16()?, r.u16()?),
-            17 | 18 => {
-                r.take(4)?;
-                Constant::Other
-            }
-            15 => {
-                r.take(3)?;
-                Constant::Other
-            }
+            17 => Constant::Dynamic(r.u16()?, r.u16()?),
+            18 => Constant::InvokeDynamic(r.u16()?, r.u16()?),
+            15 => Constant::MethodHandle(r.u8()?, r.u16()?),
             t => bail!("unknown constant tag {t}"),
         };
         pool.push(c);
@@ -168,7 +183,7 @@ pub(crate) fn parse_class(bytes: &[u8]) -> Result<ClassFile> {
         _ => None,
     };
     let access = r.u16()?;
-    r.take(2)?;
+    let name = class_name(r.u16()?).unwrap_or_default();
     let super_class = class_name(r.u16()?);
     let mut interfaces = Vec::new();
     for _ in 0..r.u16()? {
@@ -182,7 +197,7 @@ pub(crate) fn parse_class(bytes: &[u8]) -> Result<ClassFile> {
         for _ in 0..n {
             let access = r.u16()?;
             let name = utf8(r.u16()?);
-            r.take(2)?;
+            let descriptor = utf8(r.u16()?);
             let attrs = r.u16()? as usize;
             let mut attributes = Vec::with_capacity(attrs);
             for _ in 0..attrs {
@@ -190,13 +205,26 @@ pub(crate) fn parse_class(bytes: &[u8]) -> Result<ClassFile> {
                 let len = r.u32()? as usize;
                 attributes.push((an, r.take(len)?.to_vec()));
             }
-            out.push(Member { access, name, attributes });
+            out.push(Member { access, name, descriptor, attributes });
         }
         Ok(out)
     };
     let fields = members(&mut r)?;
     let methods = members(&mut r)?;
-    Ok(ClassFile { pool, access, super_class, interfaces, fields, methods })
+    let mut bootstrap = Vec::new();
+    for _ in 0..r.u16()? {
+        let attribute = utf8(r.u16()?);
+        let len = r.u32()? as usize;
+        let mut a = Reader { bytes: r.take(len)?, at: 0 };
+        if attribute == "BootstrapMethods" {
+            for _ in 0..a.u16()? {
+                let handle = a.u16()?;
+                let args = (0..a.u16()?).map(|_| a.u16()).collect::<Result<Vec<u16>>>()?;
+                bootstrap.push((handle, args));
+            }
+        }
+    }
+    Ok(ClassFile { pool, access, name, super_class, interfaces, fields, methods, bootstrap })
 }
 
 impl ClassFile {
@@ -225,7 +253,7 @@ impl ClassFile {
     fn method_name(&self, i: u16) -> Option<&str> {
         match self.pool.get(i as usize) {
             Some(Constant::Method(_, nat)) => match self.pool.get(*nat as usize) {
-                Some(Constant::NameAndType(name)) => self.utf8(*name),
+                Some(Constant::NameAndType(name, _)) => self.utf8(*name),
                 _ => None,
             },
             _ => None,
@@ -240,7 +268,7 @@ impl ClassFile {
     fn field(&self, i: u16) -> Option<(&str, &str)> {
         match self.pool.get(i as usize) {
             Some(Constant::Field(owner, nat)) => match self.pool.get(*nat as usize) {
-                Some(Constant::NameAndType(name)) => Some((self.class_name(*owner)?, self.utf8(*name)?)),
+                Some(Constant::NameAndType(name, _)) => Some((self.class_name(*owner)?, self.utf8(*name)?)),
                 _ => None,
             },
             _ => None,
@@ -257,7 +285,7 @@ impl ClassFile {
 }
 
 /// A member's code: its `Code` attribute's instructions.
-fn code(member: &Member) -> Option<&[u8]> {
+pub(crate) fn code(member: &Member) -> Option<&[u8]> {
     let (_, attr) = member.attributes.iter().find(|(n, _)| n == "Code")?;
     let len = u32::from_be_bytes(attr.get(4..8)?.try_into().ok()?) as usize;
     attr.get(8..8usize.checked_add(len)?)
@@ -274,63 +302,75 @@ pub(crate) enum Step {
     Other,
 }
 
-/// A method's code as instructions, each with where it starts, decoded by the JVM's own lengths (switches and `wide`
-/// included). Code that ends inside an instruction is refused.
-pub(crate) fn steps(code: &[u8]) -> Result<Vec<(usize, Step)>> {
+/// A method's code as instructions: where each starts and its opcode, by the JVM's own lengths (switches and `wide`
+/// included). Code that ends inside an instruction, or that the JVM's verifier would refuse for its shape (a `wide` of
+/// an instruction that has no wide form, a `tableswitch` whose range is empty), is refused.
+pub(crate) fn instructions(code: &[u8]) -> Result<Vec<(usize, u8)>> {
     let mut out = Vec::new();
     let mut pc = 0usize;
     let byte = |at: usize| code.get(at).copied().context("code ends inside an instruction");
-    let word = |at: usize| -> Result<u16> { Ok(u16::from(byte(at)?) << 8 | u16::from(byte(at + 1)?)) };
     let int =
         |at: usize| -> Result<i32> { Ok(i32::from_be_bytes([byte(at)?, byte(at + 1)?, byte(at + 2)?, byte(at + 3)?])) };
     while pc < code.len() {
         let op = code[pc];
-        let (step, length) = match op {
-            0x12 => (Step::Load(u16::from(byte(pc + 1)?)), 2),
-            0x13 | 0x14 => (Step::Load(word(pc + 1)?), 3),
-            0xb2 => (Step::GetStatic(word(pc + 1)?), 3),
-            0x99 => {
-                let offset = i16::from_be_bytes([byte(pc + 1)?, byte(pc + 2)?]);
-                let target = pc.checked_add_signed(isize::from(offset)).context("a branch before the code")?;
-                (Step::IfZero(target), 3)
-            }
-            0xb6..=0xb8 => (Step::Call(word(pc + 1)?), 3),
-            0xb9 => (Step::Call(word(pc + 1)?), 5),
-            0x10 | 0x15..=0x19 | 0x36..=0x3a | 0xa9 | 0xbc => (Step::Other, 2),
-            0x11 | 0x84 | 0x9a..=0xa8 | 0xb3..=0xb5 | 0xbb | 0xbd | 0xc0 | 0xc1 | 0xc6 | 0xc7 => (Step::Other, 3),
-            0xc5 => (Step::Other, 4),
-            0xba | 0xc8 | 0xc9 => (Step::Other, 5),
-            0xc4 => (Step::Other, if byte(pc + 1)? == 0x84 { 6 } else { 4 }),
+        let length = match op {
+            0x10 | 0x12 | 0x15..=0x19 | 0x36..=0x3a | 0xa9 | 0xbc => 2,
+            0x11 | 0x13 | 0x14 | 0x84 | 0x99..=0xa8 | 0xb2..=0xb8 | 0xbb | 0xbd | 0xc0 | 0xc1 | 0xc6 | 0xc7 => 3,
+            0xc5 => 4,
+            0xb9 | 0xba | 0xc8 | 0xc9 => 5,
+            0xc4 => match byte(pc + 1)? {
+                0x84 => 6,
+                0x15..=0x19 | 0x36..=0x3a | 0xa9 => 4,
+                inner => bail!("a wide {inner:#04x}, which has no wide form"),
+            },
             0xaa => {
                 let base = (pc + 4) & !3;
                 let (low, high) = (int(base + 4)?, int(base + 8)?);
+                if high < low {
+                    bail!("a tableswitch from {low} to {high}");
+                }
                 let entries = usize::try_from(i64::from(high) - i64::from(low) + 1).context("a bad tableswitch")?;
-                (
-                    Step::Other,
-                    (base + 12)
-                        .checked_add(entries.checked_mul(4).context("a bad tableswitch")?)
-                        .context("a bad tableswitch")?
-                        - pc,
-                )
+                (base + 12)
+                    .checked_add(entries.checked_mul(4).context("a bad tableswitch")?)
+                    .context("a bad tableswitch")?
+                    - pc
             }
             0xab => {
                 let base = (pc + 4) & !3;
                 let pairs = usize::try_from(int(base + 4)?).context("a bad lookupswitch")?;
-                (
-                    Step::Other,
-                    (base + 8)
-                        .checked_add(pairs.checked_mul(8).context("a bad lookupswitch")?)
-                        .context("a bad lookupswitch")?
-                        - pc,
-                )
+                (base + 8)
+                    .checked_add(pairs.checked_mul(8).context("a bad lookupswitch")?)
+                    .context("a bad lookupswitch")?
+                    - pc
             }
-            _ => (Step::Other, 1),
+            _ => 1,
         };
         if pc.checked_add(length).is_none_or(|end| end > code.len()) {
             bail!("code ends inside an instruction");
         }
-        out.push((pc, step));
+        out.push((pc, op));
         pc += length;
+    }
+    Ok(out)
+}
+
+/// A method's code as instructions, each with where it starts and what the reading here needs of it.
+pub(crate) fn steps(code: &[u8]) -> Result<Vec<(usize, Step)>> {
+    let word = |at: usize| u16::from(code[at]) << 8 | u16::from(code[at + 1]);
+    let mut out = Vec::new();
+    for (pc, op) in instructions(code)? {
+        let step = match op {
+            0x12 => Step::Load(u16::from(code[pc + 1])),
+            0x13 | 0x14 => Step::Load(word(pc + 1)),
+            0xb2 => Step::GetStatic(word(pc + 1)),
+            0x99 => {
+                let offset = i16::from_be_bytes([code[pc + 1], code[pc + 2]]);
+                Step::IfZero(pc.checked_add_signed(isize::from(offset)).context("a branch before the code")?)
+            }
+            0xb6..=0xb9 => Step::Call(word(pc + 1)),
+            _ => Step::Other,
+        };
+        out.push((pc, step));
     }
     Ok(out)
 }
@@ -740,35 +780,58 @@ pub fn simple_name(java: &str) -> &str {
 }
 
 /// Class files by name, from the jar or else the game's runtime, each read once.
-struct Loader {
+pub(crate) struct Loader {
     zip: zip::ZipArchive<std::fs::File>,
     runtime: Option<Jimage>,
     cache: HashMap<String, Option<std::rc::Rc<ClassFile>>>,
 }
 
 impl Loader {
-    fn class(&mut self, java: &str) -> Option<std::rc::Rc<ClassFile>> {
+    /// The classes in the game's jar, and in the runtime beside it where there is one.
+    pub fn open(jar: &Path) -> Result<Loader> {
+        let file = std::fs::File::open(jar).with_context(|| format!("open {}", jar.display()))?;
+        let zip = zip::ZipArchive::new(file).with_context(|| format!("read {}", jar.display()))?;
+        let runtime = runtime_modules(jar).and_then(|p| Jimage::open(&p).ok());
+        Ok(Loader { zip, runtime, cache: HashMap::new() })
+    }
+
+    /// Whether the game's Java runtime is beside its jar, so the runtime's own classes can be read.
+    pub fn has_runtime(&self) -> bool {
+        self.runtime.is_some()
+    }
+
+    /// A class by name, or none where it cannot be had for any reason.
+    pub fn class(&mut self, java: &str) -> Option<std::rc::Rc<ClassFile>> {
+        self.read(java).ok().flatten()
+    }
+
+    /// A class by name: none when neither the jar nor the runtime holds it, an error when its file cannot be read.
+    pub fn read(&mut self, java: &str) -> Result<Option<std::rc::Rc<ClassFile>>> {
         if let Some(found) = self.cache.get(java) {
-            return found.clone();
+            return Ok(found.clone());
         }
-        let mut bytes = Vec::new();
-        let read = match self.zip.by_name(&format!("{java}.class")) {
-            Ok(mut entry) => entry.read_to_end(&mut bytes).ok().map(|_| bytes),
-            Err(_) => self.runtime.as_mut().and_then(|r| r.read(java)),
+        let bytes = match self.zip.by_name(&format!("{java}.class")) {
+            Ok(mut entry) => {
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).with_context(|| format!("read {java}.class from the jar"))?;
+                Some(bytes)
+            }
+            Err(zip::result::ZipError::FileNotFound) => self.runtime.as_mut().and_then(|r| r.read(java)),
+            Err(e) => return Err(e).with_context(|| format!("read {java}.class from the jar")),
         };
-        let class = read.and_then(|b| parse_class(&b).ok()).map(std::rc::Rc::new);
+        let class = match bytes {
+            Some(b) => Some(std::rc::Rc::new(parse_class(&b).with_context(|| format!("read {java}.class"))?)),
+            None => None,
+        };
         self.cache.insert(java.to_string(), class.clone());
-        class
+        Ok(class)
     }
 }
 
 impl Api {
     /// The API in the game's jar.
     pub fn read(jar: &Path) -> Result<Api> {
-        let file = std::fs::File::open(jar).with_context(|| format!("open {}", jar.display()))?;
-        let zip = zip::ZipArchive::new(file).with_context(|| format!("read {}", jar.display()))?;
-        let runtime = runtime_modules(jar).and_then(|p| Jimage::open(&p).ok());
-        let mut loader = Loader { zip, runtime, cache: HashMap::new() };
+        let mut loader = Loader::open(jar)?;
         let exposer = loader.class("zombie/Lua/LuaManager$Exposer").context("the jar has no LuaManager$Exposer")?;
         let (roots, single) = exposed_by(&exposer, &mut loader)?;
         if roots.is_empty() {

@@ -1,7 +1,6 @@
 use super::*;
 
-#[path = "../../tests/support/fake_game.rs"]
-mod fake_game;
+use crate::fake_game;
 
 fn names(set: &BTreeSet<String>) -> Vec<&str> {
     set.iter().map(String::as_str).collect()
@@ -147,9 +146,24 @@ fn code_is_read_by_the_jvms_own_instruction_lengths() {
             Step::Other
         ]
     );
-    // Code that ends inside an instruction is refused.
+    // Code that ends inside an instruction is refused, and so are shapes the JVM's verifier refuses: a wide nop, and a
+    // tableswitch from 1 to 0.
     assert!(steps(&[0x10]).is_err());
     assert!(steps(&[0xb6, 0]).is_err());
+    assert!(instructions(&[0xc4, 0x00, 0, 0]).is_err());
+    let mut empty_switch = vec![0xaa, 0, 0, 0];
+    for v in [0i32, 1, 0] {
+        empty_switch.extend(v.to_be_bytes());
+    }
+    assert!(instructions(&empty_switch).is_err());
+}
+
+#[test]
+fn a_long_in_the_pools_last_slot_is_refused() {
+    // Two slots declared (the unused zeroth and one more), and a long that would need a third.
+    let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 61, 0, 2, 5];
+    bytes.extend(7i64.to_be_bytes());
+    assert!(parse_class(&bytes).err().unwrap().to_string().contains("last slot"));
 }
 
 #[test]

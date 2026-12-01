@@ -87,6 +87,24 @@ enum Cmd {
         /// The mod's Lua (default: the mod folder stagehand.toml names).
         paths: Vec<PathBuf>,
     },
+    /// Read the game facts `[facts]` in stagehand.toml names from the installed game (no JVM): write the values into
+    /// the generated Lua module and the watched engine code's fingerprints into their file. When watched code is not
+    /// as recorded (changed, or new), name it and write nothing; --accept-engine takes the new fingerprints. Exits 0
+    /// when done, 1 when code changed or is gone (or, with --check, a file is not what the game gives), 75 with no
+    /// install.
+    Facts {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        game: Option<PathBuf>,
+        /// Write nothing; fail when the module or the fingerprints are not what the game and stagehand.toml give now.
+        #[arg(long, conflicts_with = "accept")]
+        check: bool,
+        /// Write the fingerprints of watched code that changed or is new, once it is read and what each one's note
+        /// names is mended.
+        #[arg(long = "accept-engine")]
+        accept: bool,
+    },
     /// Find the installed game and show what the lab would launch.
     Game {
         /// The folder holding projectzomboid.jar (default: $PZ_GAME_DIR, then the Steam libraries).
@@ -438,6 +456,23 @@ fn run(cli: Cli) -> Result<i32> {
                 out.display()
             );
             Ok(0)
+        }
+        Cmd::Facts { root, game, check, accept } => {
+            use stagehand::facts::{Ended, Options};
+            Ok(match stagehand::facts::run(&Options { root, game, check, accept })? {
+                Ended::Done(lines) => {
+                    lines.iter().for_each(|l| println!("{l}"));
+                    0
+                }
+                Ended::Differs(lines) => {
+                    lines.iter().for_each(|l| eprintln!("stagehand: facts: {l}"));
+                    1
+                }
+                Ended::NotRun(why) => {
+                    eprintln!("stagehand: NOT RUN ({why})");
+                    TEMPFAIL
+                }
+            })
         }
         Cmd::Game { game } => {
             let game = stagehand::game::find(game.as_deref())?;

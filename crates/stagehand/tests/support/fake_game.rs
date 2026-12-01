@@ -105,13 +105,60 @@ impl Pool {
     }
     /// A method reference: `owner.name` with a `()V` descriptor (the reader looks only at the name).
     fn method(&mut self, owner: &str, name: &str) -> u16 {
-        let (owner, name, descriptor) = (self.class(owner), self.utf8(name), self.utf8("()V"));
-        let mut nat = vec![12];
-        nat.extend(name.to_be_bytes());
-        nat.extend(descriptor.to_be_bytes());
-        let nat = self.add(&nat);
+        self.method_typed(owner, name, "()V")
+    }
+    fn field_typed(&mut self, owner: &str, name: &str, descriptor: &str) -> u16 {
+        let owner = self.class(owner);
+        let nat = self.name_and_type(name, descriptor);
+        let mut bytes = vec![9];
+        bytes.extend(owner.to_be_bytes());
+        bytes.extend(nat.to_be_bytes());
+        self.add(&bytes)
+    }
+    fn method_typed(&mut self, owner: &str, name: &str, descriptor: &str) -> u16 {
+        let owner = self.class(owner);
+        let nat = self.name_and_type(name, descriptor);
         let mut bytes = vec![10];
         bytes.extend(owner.to_be_bytes());
+        bytes.extend(nat.to_be_bytes());
+        self.add(&bytes)
+    }
+    fn name_and_type(&mut self, name: &str, descriptor: &str) -> u16 {
+        let (name, descriptor) = (self.utf8(name), self.utf8(descriptor));
+        let mut bytes = vec![12];
+        bytes.extend(name.to_be_bytes());
+        bytes.extend(descriptor.to_be_bytes());
+        self.add(&bytes)
+    }
+    fn float(&mut self, v: f32) -> u16 {
+        let mut bytes = vec![4];
+        bytes.extend(v.to_bits().to_be_bytes());
+        self.add(&bytes)
+    }
+    /// A double, which takes two slots of the pool.
+    fn double(&mut self, v: f64) -> u16 {
+        let mut bytes = vec![6];
+        bytes.extend(v.to_bits().to_be_bytes());
+        let i = self.add(&bytes);
+        self.count += 1;
+        i
+    }
+    fn method_handle(&mut self, kind: u8, reference: u16) -> u16 {
+        let mut bytes = vec![15, kind];
+        bytes.extend(reference.to_be_bytes());
+        self.add(&bytes)
+    }
+    fn method_type(&mut self, descriptor: &str) -> u16 {
+        let descriptor = self.utf8(descriptor);
+        let mut bytes = vec![16];
+        bytes.extend(descriptor.to_be_bytes());
+        self.add(&bytes)
+    }
+    /// A call site: its entry in the class's bootstrap table, and its name and type.
+    fn invoke_dynamic(&mut self, bootstrap: u16, name: &str, descriptor: &str) -> u16 {
+        let nat = self.name_and_type(name, descriptor);
+        let mut bytes = vec![18];
+        bytes.extend(bootstrap.to_be_bytes());
         bytes.extend(nat.to_be_bytes());
         self.add(&bytes)
     }
@@ -130,11 +177,22 @@ fn hidden_annotation(pool: &mut Pool) -> (u16, Vec<u8>) {
 }
 
 fn code_attribute(pool: &mut Pool, code: &[u8]) -> (u16, Vec<u8>) {
+    code_with(pool, code, &[])
+}
+
+/// A `Code` attribute with exception handlers (start, end, handler, caught class or 0 for any).
+fn code_with(pool: &mut Pool, code: &[u8], handlers: &[[u16; 4]]) -> (u16, Vec<u8>) {
     let name = pool.utf8("Code");
     let mut bytes = vec![0, 4, 0, 1];
     bytes.extend((code.len() as u32).to_be_bytes());
     bytes.extend(code);
-    bytes.extend([0, 0, 0, 0]);
+    bytes.extend((handlers.len() as u16).to_be_bytes());
+    for handler in handlers {
+        for v in handler {
+            bytes.extend(v.to_be_bytes());
+        }
+    }
+    bytes.extend([0, 0]);
     (name, bytes)
 }
 
@@ -146,6 +204,20 @@ fn write_class(
     interfaces: &[u16],
     fields: &[Member],
     methods: &[Member],
+) -> Vec<u8> {
+    write_class_with(pool, access, this, super_class, interfaces, fields, methods, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_class_with(
+    pool: Pool,
+    access: u16,
+    this: u16,
+    super_class: u16,
+    interfaces: &[u16],
+    fields: &[Member],
+    methods: &[Member],
+    class_attributes: &[(u16, Vec<u8>)],
 ) -> Vec<u8> {
     let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 61];
     out.extend((pool.count + 1).to_be_bytes());
@@ -171,7 +243,12 @@ fn write_class(
             }
         }
     }
-    out.extend(0u16.to_be_bytes());
+    out.extend((class_attributes.len() as u16).to_be_bytes());
+    for (attribute, bytes) in class_attributes {
+        out.extend(attribute.to_be_bytes());
+        out.extend((bytes.len() as u32).to_be_bytes());
+        out.extend(bytes);
+    }
     out
 }
 
@@ -671,5 +748,227 @@ pub fn install(dir: &Path) {
             ("zombie/MapThing", class_file(&map_thing)),
             ("zombie/Secret", class_file(&secret)),
         ],
+    );
+}
+
+/// `zombie/Rules`, the class the facts tests read, in builds of one source and of single changes to it:
+/// - 0: as written here;
+/// - 1: the same code rebuilt: another layout of the constant pool (so `formula` loads 1.5 with `ldc_w`, not `ldc`),
+///   a line-number table in every method, and an unused entry first in the bootstrap table;
+/// - 2: `formula`'s 40 is 41;
+/// - 3: the lambda's body multiplies by 3, not 2;
+/// - 4: the string concatenation's recipe is `new=\1`, not `old=\1`;
+/// - 5: `dispatch`'s lookupswitch key is 8, not 7;
+/// - 6: `dispatch`'s first handler catches `java/lang/Exception`, not `java/lang/RuntimeException`;
+/// - 7: `steady` is synchronized;
+/// - 8: `steady` calls `getName`, not `getType`;
+/// - 9: the lambda is named `lambda$named$1`, as when another lambda comes before it, behind an unused bootstrap entry;
+/// - 10: the enum switch's table (`rules_map_class`) maps `Kind.SPRINT`, not `Kind.RUN`;
+/// - 11: that table's class is `zombie/Rules$2`, not `zombie/Rules$1`, as when an anonymous class comes before it.
+pub fn rules_class(build: u8) -> Vec<u8> {
+    let mut pool = Pool::default();
+    if build == 1 {
+        // Another layout: names and constants that come first in this build.
+        pool.utf8("LineNumberTable");
+        pool.long(7);
+        pool.utf8("zz-unused");
+    }
+    let this = pool.class("zombie/Rules");
+    let object = pool.class("java/lang/Object");
+    let constant_value = pool.utf8("ConstantValue");
+    let reach = pool.float(0.72);
+    let count = pool.integer(3);
+    let big = pool.long(5_000_000_000);
+    let ratio = pool.double(0.25);
+    let label = pool.string("bite");
+    let on = pool.integer(1);
+    let quote = pool.string("a\"b\\\tc\u{1}d");
+    let neg_zero = pool.double(-0.0);
+    let huge = pool.long((1 << 53) + 1);
+    let one_and_a_half = pool.float(1.5);
+    assert!(one_and_a_half < 256, "within reach of ldc");
+    let get_type = pool.method("zombie/inventory/Item", if build == 8 { "getName" } else { "getType" });
+    let (f_desc, d_desc, j_desc, i_desc, z_desc, s_desc) = (
+        pool.utf8("F"),
+        pool.utf8("D"),
+        pool.utf8("J"),
+        pool.utf8("I"),
+        pool.utf8("Z"),
+        pool.utf8("Ljava/lang/String;"),
+    );
+    let field = |pool: &mut Pool, name: &str, descriptor: u16, value: Option<u16>| -> Member {
+        let attributes = value.map(|v| vec![(constant_value, v.to_be_bytes().to_vec())]).unwrap_or_default();
+        (PUBLIC | STATIC | FINAL, pool.utf8(name), descriptor, attributes)
+    };
+    let fields = vec![
+        field(&mut pool, "REACH", f_desc, Some(reach)),
+        field(&mut pool, "COUNT", i_desc, Some(count)),
+        field(&mut pool, "BIG", j_desc, Some(big)),
+        field(&mut pool, "RATIO", d_desc, Some(ratio)),
+        field(&mut pool, "LABEL", s_desc, Some(label)),
+        field(&mut pool, "SET", i_desc, None),
+        field(&mut pool, "ON", z_desc, Some(on)),
+        field(&mut pool, "QUOTE", s_desc, Some(quote)),
+        field(&mut pool, "NEG_ZERO", d_desc, Some(neg_zero)),
+        field(&mut pool, "HUGE", j_desc, Some(huge)),
+    ];
+    let lines = pool.utf8("LineNumberTable");
+    let method_code = |pool: &mut Pool, code: &[u8], handlers: &[[u16; 4]]| -> (u16, Vec<u8>) {
+        let (name, mut bytes) = code_with(pool, code, handlers);
+        if build == 1 {
+            // A line-number table: one entry, line 10 at pc 0.
+            bytes.truncate(bytes.len() - 2);
+            bytes.extend(1u16.to_be_bytes());
+            bytes.extend(lines.to_be_bytes());
+            bytes.extend(6u32.to_be_bytes());
+            bytes.extend([0, 1, 0, 0, 0, 10]);
+        }
+        (name, bytes)
+    };
+
+    // formula()V: iconst_2; bipush 40; ldc 1.5f; sipush 1000; return. formula(I)V: iconst_m1; pop; return.
+    let forty = if build == 2 { 41 } else { 40 };
+    let mut formula = vec![0x05, 0x10, forty];
+    if build == 1 {
+        formula.push(0x13);
+        formula.extend(one_and_a_half.to_be_bytes());
+    } else {
+        formula.extend([0x12, one_and_a_half as u8]);
+    }
+    formula.extend([0x11, 0x03, 0xe8, 0xb1]);
+
+    // steady()V: aload_0; invokevirtual Item.getType; ifeq +4 (to the second return); return; return.
+    let mut steady = vec![0x2a, 0xb6];
+    steady.extend(get_type.to_be_bytes());
+    steady.extend([0x99, 0x00, 0x04, 0xb1, 0xb1]);
+
+    // dispatch(I)V, by pc:
+    //  0 iload_0; 1 tableswitch (padded to 4) default +23, 0..1, +23, +59; 24 iload_0; 25 lookupswitch (padded to 28)
+    //  default +19, one pair 7: +35; 44 wide iinc 0 300; 50 goto_w +5; 55 nop; 56 iload_0; 57 ifne -2 (back to 55);
+    //  60 return; 61 pop; 62 return. Code from 55 to 60 is handled at 61, for a RuntimeException and then for any.
+    let key = if build == 5 { 8 } else { 7 };
+    let mut dispatch = vec![0x1a, 0xaa, 0, 0];
+    for v in [23i32, 0, 1, 23, 59] {
+        dispatch.extend(v.to_be_bytes());
+    }
+    dispatch.extend([0x1a, 0xab, 0, 0]);
+    for v in [19i32, 1, key, 35] {
+        dispatch.extend(v.to_be_bytes());
+    }
+    dispatch.extend([0xc4, 0x84, 0, 0, 0x01, 0x2c, 0xc8, 0, 0, 0, 5, 0x00, 0x1a, 0x9a, 0xff, 0xfe, 0xb1, 0x57, 0xb1]);
+    let caught = pool.class(if build == 6 { "java/lang/Exception" } else { "java/lang/RuntimeException" });
+
+    // named()V: invokedynamic (a lambda); pop; bipush 5; invokedynamic (a string concatenation); pop; return. The
+    // lambda's body, a synthetic method of the class: iload_0; iconst_2; imul; ireturn.
+    let lambda_name = if build == 9 { "lambda$named$1" } else { "lambda$named$0" };
+    let metafactory = pool.method_typed("java/lang/invoke/LambdaMetafactory", "metafactory", "()V");
+    let metafactory = pool.method_handle(6, metafactory);
+    let int_int = pool.method_type("(I)I");
+    let lambda = pool.method_typed("zombie/Rules", lambda_name, "(I)I");
+    let lambda = pool.method_handle(6, lambda);
+    let concat = pool.method_typed("java/lang/invoke/StringConcatFactory", "makeConcatWithConstants", "()V");
+    let concat = pool.method_handle(6, concat);
+    let recipe = pool.string(if build == 4 { "new=\u{1}" } else { "old=\u{1}" });
+    let mut bootstrap: Vec<(u16, Vec<u16>)> = Vec::new();
+    if build == 1 || build == 9 {
+        bootstrap.push((concat, vec![recipe]));
+    }
+    let first = bootstrap.len() as u16;
+    bootstrap.push((metafactory, vec![int_int, lambda, int_int]));
+    bootstrap.push((concat, vec![recipe]));
+    let make_lambda = pool.invoke_dynamic(first, "applyAsInt", "()Ljava/util/function/IntUnaryOperator;");
+    let make_text = pool.invoke_dynamic(first + 1, "makeConcatWithConstants", "(I)Ljava/lang/String;");
+    let mut named = vec![0xba];
+    named.extend(make_lambda.to_be_bytes());
+    named.extend([0, 0, 0x57, 0x10, 5, 0xba]);
+    named.extend(make_text.to_be_bytes());
+    named.extend([0, 0, 0x57, 0xb1]);
+    let lambda_body = [0x1a, if build == 3 { 0x06 } else { 0x05 }, 0x68, 0xac];
+
+    // choose(Lzombie/Kind;)V: getstatic the switch table; aload_0; invokevirtual Kind.ordinal; iaload; pop; return.
+    let table = pool.field_typed(rules_map_name(build), "$SwitchMap$zombie$Kind", "[I");
+    let ordinal = pool.method_typed("zombie/Kind", "ordinal", "()I");
+    let mut choose = vec![0xb2];
+    choose.extend(table.to_be_bytes());
+    choose.extend([0x2a, 0xb6]);
+    choose.extend(ordinal.to_be_bytes());
+    choose.extend([0x2e, 0x57, 0xb1]);
+
+    let (void, int_void) = (pool.utf8("()V"), pool.utf8("(I)V"));
+    let steady_access = if build == 7 { PUBLIC | 0x0020 } else { PUBLIC };
+    let methods = vec![
+        (PUBLIC | STATIC, pool.utf8("formula"), void, vec![method_code(&mut pool, &formula, &[])]),
+        (PUBLIC | STATIC, pool.utf8("formula"), int_void, vec![method_code(&mut pool, &[0x02, 0x57, 0xb1], &[])]),
+        (steady_access, pool.utf8("steady"), void, vec![method_code(&mut pool, &steady, &[])]),
+        (
+            PUBLIC | STATIC,
+            pool.utf8("dispatch"),
+            int_void,
+            vec![method_code(&mut pool, &dispatch, &[[55, 60, 61, caught], [55, 60, 61, 0]])],
+        ),
+        (PUBLIC | STATIC, pool.utf8("named"), void, vec![method_code(&mut pool, &named, &[])]),
+        (
+            PUBLIC | STATIC,
+            pool.utf8("choose"),
+            pool.utf8("(Lzombie/Kind;)V"),
+            vec![method_code(&mut pool, &choose, &[])],
+        ),
+        (
+            PRIVATE | STATIC | SYNTHETIC,
+            pool.utf8(lambda_name),
+            pool.utf8("(I)I"),
+            vec![method_code(&mut pool, &lambda_body, &[])],
+        ),
+    ];
+    let mut table = (bootstrap.len() as u16).to_be_bytes().to_vec();
+    for (handle, args) in &bootstrap {
+        table.extend(handle.to_be_bytes());
+        table.extend((args.len() as u16).to_be_bytes());
+        for a in args {
+            table.extend(a.to_be_bytes());
+        }
+    }
+    let attributes = [(pool.utf8("BootstrapMethods"), table)];
+    write_class_with(pool, PUBLIC, this, object, &[], &fields, &methods, &attributes)
+}
+
+/// The name of the class holding `zombie/Rules`' enum switch table in `build`.
+pub fn rules_map_name(build: u8) -> &'static str {
+    if build == 11 { "zombie/Rules$2" } else { "zombie/Rules$1" }
+}
+
+/// The class javac makes for `zombie/Rules`' switch on `zombie/Kind`: a synthetic `$SwitchMap$zombie$Kind` and a static
+/// initializer that fills it: invokestatic Kind.values; arraylength; newarray int; putstatic the table; getstatic the
+/// table; getstatic Kind.RUN (SPRINT in build 10); invokevirtual Kind.ordinal; iconst_1; iastore; return.
+pub fn rules_map_class(build: u8) -> Vec<u8> {
+    let mut pool = Pool::default();
+    let name = rules_map_name(build);
+    let this = pool.class(name);
+    let object = pool.class("java/lang/Object");
+    let values = pool.method_typed("zombie/Kind", "values", "()[Lzombie/Kind;");
+    let table = pool.field_typed(name, "$SwitchMap$zombie$Kind", "[I");
+    let kind = pool.field_typed("zombie/Kind", if build == 10 { "SPRINT" } else { "RUN" }, "Lzombie/Kind;");
+    let ordinal = pool.method_typed("zombie/Kind", "ordinal", "()I");
+    let mut code = vec![0xb8];
+    code.extend(values.to_be_bytes());
+    code.extend([0xbe, 0xbc, 10, 0xb3]);
+    code.extend(table.to_be_bytes());
+    code.push(0xb2);
+    code.extend(table.to_be_bytes());
+    code.push(0xb2);
+    code.extend(kind.to_be_bytes());
+    code.push(0xb6);
+    code.extend(ordinal.to_be_bytes());
+    code.extend([0x04, 0x4f, 0xb1]);
+    let fields = vec![(STATIC | FINAL | SYNTHETIC, pool.utf8("$SwitchMap$zombie$Kind"), pool.utf8("[I"), Vec::new())];
+    let clinit = (STATIC, pool.utf8("<clinit>"), pool.utf8("()V"), vec![code_attribute(&mut pool, &code)]);
+    write_class(pool, SYNTHETIC, this, object, &[], &fields, &[clinit])
+}
+
+pub fn rules_install(dir: &Path, build: u8) {
+    std::fs::create_dir_all(dir).unwrap();
+    jar(
+        &dir.join("projectzomboid.jar"),
+        &[("zombie/Rules", rules_class(build)), (rules_map_name(build), rules_map_class(build))],
     );
 }

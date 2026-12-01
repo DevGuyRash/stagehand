@@ -21,6 +21,9 @@ pub struct Project {
     /// The mod's unit tests, if it has them.
     #[serde(default)]
     pub unit: Option<crate::unit::UnitSection>,
+    /// The game facts the mod reads and the engine code it watches, if any.
+    #[serde(default)]
+    pub facts: Option<crate::facts::FactsSection>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
