@@ -135,7 +135,7 @@ Each run writes its evidence into `--evidence <dir>` (default `.lab/sim-<time>`)
 
 ### Game facts
 
-`stagehand facts` reads the values a mod takes from the game straight from the installed game's classes, with no JVM, into a generated Lua module, and fingerprints the engine code the mod relies on, so a game update that changes that code stops the lab until someone has read it. `[facts]` in `stagehand.toml` names both:
+`stagehand facts` reads the values a mod takes from the game straight from the installed game's classes and data files, with no JVM, into a generated Lua module, and fingerprints the engine code the mod relies on, so a game update that changes that code stops the lab until someone has read it. A value is exactly what the installed game holds and hands to its own Lua, or the run refuses it and says why. `[facts]` in `stagehand.toml` names both:
 
 ```toml
 [facts]
@@ -151,19 +151,44 @@ name = "lunge.delay"
 method = "zombie.ai.ZombieRules.lunge"   # a method's numeric literals, every overload's in turn by descriptor,
 literal = 2                              # and this one of them (0 is the first)
 
+[[facts.value]]
+name = "melee.hit"                       # an AnimSet node in the game's media folder, as the game binds it
+xml = "AnimSets/player/melee/1handed/1HDefault.xml"
+path = "m_Events[m_EventName=AttackCollisionCheck]/m_TimePc"
+
+[[facts.value]]
+name = "axe.damage"                      # an item script: the block `item Axe` in `module Base`
+script = "Base.Axe"
+key = "MaxDamage"                        # `block = "evolvedrecipe"` for an evolved recipe
+
+[[facts.value]]
+name = "bottle.capacity"
+script = "Base.WaterBottle"
+key = "component FluidContainer/Capacity"
+
+[[facts.value]]
+name = "ui.type"                         # a translation as the game's text lookup returns it (`language = "EN"` unless given)
+translation = "IGUI_invpanel_Type"
+
 [[facts.watch]]
 code = "zombie.ai.ZombieRules.lunge"     # a method with all its overloads, or a class's every method as Class.*
 note = "the lunge's timing in Model.lua"
 ```
+
+Each data file is read by the rules of the game code that loads it, and the run watches that code itself, so a game update that changes how a file is read stops it until `--accept-engine`. A project with such values must name `fingerprints`.
+- **XML:** AnimSet nodes, with their `x_extends` (a path from the node's folder, matched without regard to case as the game matches it, or a GUID in `fileGuidTable.xml`) and `x_include` resolved as the game's `PZXmlUtil` resolves them, then each value typed as the game's JAXB binding types its field: a float as Lua sees the game's float, a string as a string. `AnimSets/Defaults.xml` is read as the game's animator reads it. A `path` names elements from the root down, `a/b`, each `name`, `name[n]` (the n-th, from 0; events in the order the game sorts them) or `name[child=text]`, and must come to one element. An enum is refused unless `as = "string"` asks for its name; an element the game binds to no field, and any other XML file, are refused.
+- **Scripts:** the `.txt` files under `scripts` are read as the game's script manager reads them (folders named `tempNotWorking` and `.tmx` files are passed over), and an item's value is the field its loader stores, as the finished definition holds it after the game's own post-load passes (a fluid container's capacity raised to the game's minimum, for one). It is not a getter's result scaled by the sandbox's settings. A value the game rewrites later, from a world sprite or a model or item lookup (a moveable's weight, `StaticModel`, `MagazineType`), an item the game would not load (obsolete, disabled, or with an assignment its loader cannot take), and a block defined in more than one place are refused. Item and evolved-recipe blocks are read; other kinds are refused.
+- **Translations:** a key is looked up in the table the game routes it to by its prefix, through the language, its base language and English as the game falls back, and returned as the game's own lookup returns it to Lua (`<br>` as a line break, `%%` as `%`, `%1` as `%1$s`). A key with no routed prefix names its table with `file` (`ItemName`, `EvolvedRecipeName` and the like).
+- **Types:** a number, boolean or string as the game holds it. `as = "number"`, `"boolean"` or `"string"` asks for another form where the game's value has one.
 
 - `stagehand facts` writes the module, each value with a comment naming where it was read, and the fingerprints file, each watched piece of code with its hash and its note. A method a value is read from is watched too, so a game update that moves its literals stops the run rather than changing the value unseen.
 - When watched code is not as the fingerprints file records it (changed, or not fingerprinted yet, as on the first run or with the file gone), it writes nothing, names the code and its note, and exits 1: read that code, mend what the note names, then run `stagehand facts --accept-engine`. Watched code the game no longer has stops every run, accepted or not, until its watch is moved or removed (the Java runtime's own code is read from the runtime the game ships beside its jar). A note changed in `stagehand.toml` needs no accepting.
 - `--check` writes nothing and exits 1 when either file is not what the game and `stagehand.toml` give now: a value or a fingerprint that changed, code watched but not yet fingerprinted or fingerprinted but no longer watched, or a file edited by hand.
 - `--game <dir>` names the install, as elsewhere.
 
-A fingerprint hashes the code's instructions with what they load, call and touch, a call site's bootstrap method and arguments by what they are (a string concatenation's recipe, the method a method reference names), a lambda's body inlined where the code makes it however deep it nests, its branches (by instruction, not offset), its exception handlers and the method's access flags. It leaves out line numbers, local variable names, the layout of the class's constant pool (so `ldc` and `ldc_w` count as one, and so do a bootstrap entry's places in the table) and the numbers javac names lambdas by (`lambda$run$3`, counted through the whole class: a lambda is numbered by where it first comes in the code instead, and `Class.*` takes the class's synthetic methods without their names), so the same code rebuilt keeps its fingerprint. An enum switch's table, which javac puts in a class of its own (`Outer$1`) and fills in that class's static initializer, counts as part of the code that reads it. An anonymous class's methods are that class's own: watch them as `a.b.Outer$1.*`.
+A fingerprint hashes the code's instructions with what they load, call and touch, a call site's bootstrap method and arguments by what they are (a string concatenation's recipe, the method a method reference names), a lambda's body inlined where the code makes it however deep it nests, its branches (by instruction, not offset), its exception handlers and the method's access flags. It leaves out line numbers, local variable names, the layout of the class's constant pool (so `ldc` and `ldc_w` count as one, and so do a bootstrap entry's places in the table) and the numbers javac names lambdas by (`lambda$run$3`, counted through the whole class: a lambda is numbered by where it first comes in the code instead, and `Class.*` takes the class's synthetic methods without their names), so the same code rebuilt keeps its fingerprint. An enum switch's table, which javac puts in a class of its own (`Outer$1`) and fills in that class's static initializer, counts as part of the code that reads it. An anonymous class's methods are that class's own: watch them as `a.b.Outer$1.*`. A string constant holding a lone UTF-16 surrogate is hashed by its exact units (from this version on: a class with one, such as Guava's `CharMatcher$Invisible`, asks once for `--accept-engine`).
 
-The module is Lua 5.1 that the game's Kahlua reads alike: a float as the shortest decimal that reads back as the same float (`0.72f` as `0.72`), a boolean field as `true` or `false`, a char field as its code, a negative zero, NaN or infinity computed, a string with every byte ASCII (escapes as `\ddd`), and a key that is a reserved word quoted. A long beyond 2^53, which a Lua number cannot hold exactly, a string outside ASCII, a name inside another value's or given twice, and a field set in code rather than by a constant (read it as one of a method's literals) are refused. It exits 0 when everything is as the game gives it (and written), 1 when something differs or the configuration is wrong, and 75 when there is no install to read.
+The module is Lua 5.1 that the game's Kahlua reads alike: a float as the double the game's Kahlua gives Lua for it (`0.72f` as `0.7200000286102295`, a negative zero float as zero), a boolean as `true` or `false`, a char field as its code, a double's negative zero, NaN or infinity computed, a string's bytes in UTF-8 with anything outside printable ASCII written as `\ddd`, and a key that is a reserved word quoted. A long beyond 2^53, which a Lua number cannot hold exactly, a name inside another value's or given twice, and a field set in code rather than by a constant (read it as one of a method's literals) are refused. It exits 0 when everything is as the game gives it (and written), 1 when something differs, is refused or the configuration is wrong, and 75 when there is no install to read.
 
 ### Game sessions
 

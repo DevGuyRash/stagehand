@@ -195,7 +195,7 @@ Every session writes one structured event log, `events.jsonl`, beside the proces
   2. Sessions, fixtures with the registry, `send`, `stop`, and scenarios in Rust and TOML.
   3. The Kahlua runner, unit runs, generated doubles and std, `lint`, `fmt` and packaging (built: `stagehand unit` runs a mod's test files in kahlua-rs, each in a fresh state with Lua 5.1's `package` and `require`, and with `doubles = true` gives them `stagehand/doubles`, game doubles generated from the API in the game's jar and its Java runtime: the classes, members and refusals of Kahlua's own exposer, read from its code).
   4. The hermetic harness on the runtime repository's interpreter (`stagehand sim`, built: rounds, seeds, workers, fingerprints, the ratchet, the hunt and comparison between runs). The port and its parity check are built in that repository, in parallel.
-  5. The facts, calibrate, tune and replay plumbing (built so far: `stagehand facts`' class-file reads and fingerprints, which stop at watched code not as recorded until it is accepted; the AnimSet, item-script and translation readers come next).
+  5. The facts, calibrate, tune and replay plumbing (built so far: `stagehand facts`, its class-file reads and fingerprints, which stop at watched code not as recorded until it is accepted, and its AnimSet, item-script and translation readers, each by the rules of the game code that loads the file and watching that code; a value that depends on the sandbox, the world or an instance is refused rather than guessed).
 
 ## Open choices
 
