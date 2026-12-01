@@ -86,7 +86,7 @@ pub fn error_text(e: &kahlua::Error) -> String {
 pub fn game_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     let holds = |dir: &Path| dir.join("stdlib.lua").is_file();
     if let Some(dir) = explicit {
-        return [dir.to_path_buf(), dir.join("projectzomboid")]
+        return [dir.to_path_buf(), dir.join("projectzomboid"), dir.join("java")]
             .into_iter()
             .find(|d| holds(d))
             .with_context(|| format!("{} holds no stdlib.lua", dir.display()));
@@ -97,6 +97,23 @@ pub fn game_dir(explicit: Option<&Path>) -> Result<PathBuf> {
         return Ok(game.dir);
     }
     kahlua_pz::find_game_dir().context("no install found: give --game or set PZ_GAME_DIR")
+}
+
+/// The game's jar, for its API: in the folder given (or its `projectzomboid` or `java` folder, as `game::game_in`
+/// looks), else in the install the lab finds. Only the jar is read, so no JVM is needed.
+pub fn game_jar(explicit: Option<&Path>) -> Result<PathBuf> {
+    const JAR: &str = "projectzomboid.jar";
+    if let Some(dir) = explicit {
+        return [dir.to_path_buf(), dir.join("projectzomboid"), dir.join("java")]
+            .into_iter()
+            .map(|d| d.join(JAR))
+            .find(|jar| jar.is_file())
+            .with_context(|| format!("{} holds no {JAR}", dir.display()));
+    }
+    if let Ok(game) = crate::game::find(None) {
+        return Ok(game.jar);
+    }
+    kahlua_pz::find_game_dir().map(|d| d.join(JAR)).context("no install found: give --game or set PZ_GAME_DIR")
 }
 
 /// Folders from a project's configuration, from its root, each of which must exist.

@@ -6,6 +6,7 @@
 //! `lab\tSTAGEHAND-FILE\t<index>\t<status>\t<ms>\t<instructions>\t<error>`, the status `ok`, `error`, `limit`,
 //! `timeout` or `panic`.
 
+use crate::game_api::Api;
 use crate::lua::{self, Environment, escape};
 use anyhow::{Context, Result};
 use kahlua::{Ctx, Lua, Ret, Value, runner};
@@ -39,6 +40,9 @@ pub struct UnitSpec {
     pub instructions: Option<u64>,
     /// Each file's limit on its live heap, in bytes.
     pub memory_per_state: Option<usize>,
+    /// The game's API (`crate::game_api::Api` as JSON), when the files have doubles.
+    #[serde(default)]
+    pub api: Option<PathBuf>,
 }
 
 impl UnitSpec {
@@ -61,6 +65,14 @@ pub fn work(spec: &UnitSpec) -> Result<bool> {
         Environment::Kahlua2 => None,
     };
     lua::emit("lab", &format!("STAGEHAND-ENVIRONMENT\t{}", escape(&lua::describe(spec.environment, game)?)));
+    let api = match &spec.api {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+            Some(Arc::new(serde_json::from_str::<Api>(&text).with_context(|| format!("parse {}", path.display()))?))
+        }
+        None => None,
+    };
+    let api = api.as_ref();
     let workers = spec.workers.clamp(1, spec.files.len().max(1));
     let next = AtomicUsize::new(0);
     let all_ended = AtomicBool::new(true);
@@ -105,7 +117,7 @@ pub fn work(spec: &UnitSpec) -> Result<bool> {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(file) = spec.files.get(index) else { break };
                     let started = Instant::now();
-                    let ended = catch_unwind(AssertUnwindSafe(|| run_file(spec, game, index, file, slot)))
+                    let ended = catch_unwind(AssertUnwindSafe(|| run_file(spec, game, api, index, file, slot)))
                         .unwrap_or_else(|payload| Err(("panic", 0, panic_text(&*payload))));
                     *slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
                     let (status, instructions, error) = match ended {
@@ -151,7 +163,14 @@ pub fn work(spec: &UnitSpec) -> Result<bool> {
 type Failed = (&'static str, u64, String);
 
 /// One file in a fresh state: the instructions it ran, or how it failed.
-fn run_file(spec: &UnitSpec, game: Option<&Path>, index: usize, file: &Path, slot: &Slot) -> Result<u64, Failed> {
+fn run_file(
+    spec: &UnitSpec,
+    game: Option<&Path>,
+    api: Option<&Arc<Api>>,
+    index: usize,
+    file: &Path,
+    slot: &Slot,
+) -> Result<u64, Failed> {
     let setup = |e: kahlua::Error| ("error", 0, format!("setting up the state: {}", lua::error_text(&e)));
     let mut lua = lua::state(game).map_err(setup)?;
     let source = index.to_string();
@@ -166,6 +185,7 @@ fn run_file(spec: &UnitSpec, game: Option<&Path>, index: usize, file: &Path, slo
     }
     let roots = lua::roots(spec.environment, game, &roots);
     install_prelude(&mut lua, roots).map_err(setup)?;
+    super::doubles::install(&mut lua, api).map_err(setup)?;
     lua.set_instruction_limit(spec.instructions);
     lua.set_memory_limit(spec.memory_per_state);
     let stop = lua.interrupt_handle();

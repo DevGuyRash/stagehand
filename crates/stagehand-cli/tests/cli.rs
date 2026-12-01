@@ -3,6 +3,9 @@
 //! `STAGEHAND_AVAILABLE_FILE`, so these tests never depend on, or press on, the machine's real memory.
 
 use std::path::{Path, PathBuf};
+
+#[path = "../../stagehand/tests/support/fake_game.rs"]
+mod fake_game;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -1243,4 +1246,142 @@ fn unit_in_pz_finds_a_tests_own_double_before_the_games_module() {
     .unwrap();
     let out = unit(&lab, &root, "e", &[root.join("tests/doubles/test_double.lua").to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}
+
+/// A project whose unit tests have the game's doubles, over the fake install (`fake_game::install`): what each class
+/// and global is, written out there, is what the test below expects.
+fn doubles_project(lab: &Lab, doubles: bool) -> (PathBuf, PathBuf) {
+    let game = lab.path("fakegame");
+    fake_game::install(&game);
+    let root = lab.path("dblproj");
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::create_dir_all(root.join("mod")).unwrap();
+    std::fs::write(
+        root.join("stagehand.toml"),
+        format!("[mod]\nsource = \"mod\"\n\n[unit]\ntests = [\"tests/test_*.lua\"]\nenvironment = \"kahlua2\"\ndoubles = {doubles}\n"),
+    )
+    .unwrap();
+    (root, game)
+}
+
+fn unit_with_game(lab: &Lab, root: &Path, game: &Path, evidence: &str) -> Output {
+    lab.cmd()
+        .arg("unit")
+        .arg("--root")
+        .arg(root)
+        .arg("--evidence")
+        .arg(lab.path(evidence))
+        .arg("--game")
+        .arg(game)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn doubles_can_only_be_what_the_game_has() {
+    let lab = Lab::quick(20.0);
+    let (root, game) = doubles_project(&lab, true);
+    std::fs::write(
+        root.join("tests/test_doubles.lua"),
+        r#"
+local D = require "stagehand/doubles"
+local function raises(text, f, ...)
+    local ok, e = pcall(f, ...)
+    assert(not ok, "it did not raise: " .. text)
+    assert(string.find(tostring(e), text, 1, true), "raised " .. tostring(e) .. ", wanted " .. text)
+end
+-- An instance: its stubs, a real method left unstubbed raising when called, a name the class lacks reading as nil.
+local item = D.double("Item", { getType = "Axe", name = "axe", equals = true })
+assert(item:getType() == "Axe" and item:name() == "axe" and item:equals() == true)
+assert(type(item) == "userdata", "a double is userdata, as the game's Java objects are")
+-- Its metatable's __index is a table of its methods, where a method may be hooked as mods hook the game's.
+getmetatable(item).__index.hooked = function() return "hooked" end
+assert(item:hooked() == "hooked")
+raises("Item:getName was called, but this double does not stub it", getmetatable(item).__index.getName)
+raises("Item:getName was called, but this double does not stub it", function() return item:getName() end)
+assert(item.nothing == nil)
+raises("Item has no method getTyp (did you mean getType?)", D.double, "Item", { getTyp = 1 })
+raises("the game exposes no class Iten (did you mean Item?)", D.double, "Iten", {})
+raises("Item has no method hiddenOne", D.double, "Item", { hiddenOne = 1 })
+raises("Item has no method wait", D.double, "Item", { wait = 1 })
+raises("the game exposes no class Thing", D.double, "Thing", {})
+raises("the game exposes no class Plain", D.double, "Plain", {})
+raises("the game exposes no class Drink", D.double, "Drink", {})
+raises("the game exposes no class DebugOnly", D.double, "DebugOnly", {})
+item.getWeight = function() return 3 end
+assert(item:getWeight() == 3)
+raises("Item has no method getWieght", function() item.getWieght = 1 end)
+-- What it is: instanceof knows only the classes Kahlua exposes.
+raises("Food names several of the game's classes, so give one by its full name: zombie.inventory.Food, zombie.scripting.ItemKey.Food", D.double, "Food", {})
+local food = D.double("zombie.inventory.Food", { getHunger = 5 })
+assert(food:getHunger() == 5 and D.instanceof(food, "Food") and D.instanceof(food, "Item"))
+assert(D.instanceof(item, "Item") and not D.instanceof(item, "Food"))
+assert(not D.instanceof(item, "Thing") and not D.instanceof(item, "Named") and not D.instanceof(item, "Object"))
+assert(not D.instanceof({}, "Item") and not D.instanceof(nil, "Item"))
+-- A class whose supertype is nowhere takes any stub.
+assert(D.checked("Holder") == false and D.checked("Item") == true)
+assert(D.double("Holder", { anything = 1 }):anything() == 1)
+-- The class's table: static methods, static fields as values, `new` where it has a public constructor.
+local made = D.double("Item", {})
+D.class("Item", { create = "created", LIMIT = 7, new = function() return made end })
+assert(Item.create() == "created" and Item.LIMIT == 7 and Item.new() == made)
+raises("Item.make was called, but this double does not stub it", function() return Item.make() end)
+raises("Item has no static method or field nope", D.class, "Item", { nope = 1 })
+raises("Item has no static method or field invented", function() Item.invented = 1 end)
+raises("Gadget has no static method or field new", D.class, "Gadget", { new = 1 })
+-- A class's table at its full name, a nested class's inside its outer class's, and the simple name only where one
+-- class has it.
+D.class("zombie.scripting.ItemKey.Food", { APPLE = "apple" })
+D.class("ItemKey", { NAME = "key" })
+assert(ItemKey.NAME == "key" and ItemKey.Food.APPLE == "apple" and zombie.scripting.ItemKey.Food.APPLE == "apple")
+assert(rawget(_G, "Food") == nil, "Food is two classes' simple name")
+-- Globals: only the game's, and the rest raising once strict.
+D.stub("getPlayer", function() return "player" end)
+assert(getPlayer() == "player")
+raises("the game has no global getPlayr (did you mean getPlayer?)", D.stub, "getPlayr", 1)
+D.stub("Events", { OnTick = {} })
+D.stub("Hook", {})
+D.strict()
+raises("getSpecificPlayer is the game's, but this test did not stub it", function() return getSpecificPlayer(0) end)
+assert(type(Events) == "table" and rawget(_G, "actual") == nil, "strict leaves the tables the game's Java sets")
+assert(getPlayer() == "player")
+local listed = table.concat(D.methods("List"), ",")
+assert(listed == "equals,get,hashCode,notifyAll,size,toString", listed)
+assert(D.has("Item", "getName") and not D.has("Item", "secret"))
+assert(D.double("Secret", { reveal = 1 }):reveal() == 1)
+raises("Secret has no method other", D.double, "Secret", { other = 1 })
+print("doubles ok")
+"#,
+    )
+    .unwrap();
+    let out = unit_with_game(&lab, &root, &game, "e");
+    assert_eq!(out.status.code(), Some(0), "{}{}", text(&out.stderr), text(&out.stdout));
+    assert!(text(&out.stderr).contains("PASSED   tests/test_doubles.lua doubles ok"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn doubles_are_asked_for_and_need_the_games_jar() {
+    let lab = Lab::quick(20.0);
+    let (root, game) = doubles_project(&lab, false);
+    std::fs::write(root.join("tests/test_ask.lua"), "require 'stagehand/doubles'\n").unwrap();
+    let out = unit_with_game(&lab, &root, &game, "off");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("`doubles = true` in stagehand.toml's [unit]"), "{}", text(&out.stderr));
+    let toml =
+        std::fs::read_to_string(root.join("stagehand.toml")).unwrap().replace("doubles = false", "doubles = true");
+    std::fs::write(root.join("stagehand.toml"), toml).unwrap();
+    // A jar that is there but is not the game's: a failure, not a missing install.
+    std::fs::create_dir_all(lab.path("badjar")).unwrap();
+    std::fs::write(lab.path("badjar/projectzomboid.jar"), "not a jar").unwrap();
+    let out = unit_with_game(&lab, &root, &lab.path("badjar"), "badjar-run");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let report = report_of(&lab, "badjar-run");
+    assert_eq!(report["checks"][0]["status"], "FAILED");
+    assert!(report["checks"][0]["detail"].as_str().unwrap().contains("could not be read"));
+    std::fs::create_dir_all(lab.path("nojar")).unwrap();
+    let out = unit_with_game(&lab, &root, &lab.path("nojar"), "nojar-run");
+    assert_eq!(out.status.code(), Some(75), "{}", text(&out.stderr));
+    let report = report_of(&lab, "nojar-run");
+    assert_eq!(report["checks"][0]["status"], "NOT RUN");
+    assert!(report["checks"][0]["detail"].as_str().unwrap().contains("holds no projectzomboid.jar"));
 }

@@ -8,6 +8,7 @@
 //! fail patterns. Unit runs are light: they keep to the lab's cores and priority under the guard, but take no heavy
 //! slot and wait for no memory.
 
+pub mod doubles;
 pub mod worker;
 
 use crate::lua::{self, Environment, unescape};
@@ -46,6 +47,9 @@ pub struct UnitSection {
     /// Lines no passing file prints (regular expressions).
     #[serde(default)]
     pub fail: Vec<String>,
+    /// Give files `require "stagehand/doubles"`: game doubles generated from the API in the game's jar.
+    #[serde(default)]
+    pub doubles: bool,
 }
 
 fn default_timeout() -> u64 {
@@ -339,6 +343,47 @@ pub fn run(o: &Options, config: &Config, worker: Command) -> Result<Finished> {
             }
         },
     };
+    // The game's API, for the doubles: read once from the install's jar and handed to the child as a file.
+    let api = if section.doubles {
+        // No install is the machine's matter (NOT RUN); an install whose API cannot be read is a failure to report.
+        let stop = |mut report: Report, status: Status, detail: String| -> Result<Finished> {
+            report.checks.push(Check { name: "unit".into(), status, detail, seconds: 0.0, log: None });
+            report.write(&dir)?;
+            Ok(Finished { dir: dir.clone(), report, summary: Vec::new(), interrupted: false })
+        };
+        let jar = match lua::game_jar(o.game.as_deref()) {
+            Ok(jar) => jar,
+            Err(e) => return stop(report, Status::NotRun, format!("the doubles need the game's install: {e:#}")),
+        };
+        let api = match crate::game_api::Api::read(&jar) {
+            Ok(api) => api,
+            Err(e) => {
+                let detail = format!("the game's API could not be read from {}: {e:#}", jar.display());
+                return stop(report, Status::Failed, detail);
+            }
+        };
+        let (unchecked, outside) = api.unchecked();
+        let mut said = format!(
+            "stagehand: unit: the game's API: {} classes, {} globals, from {}",
+            api.classes.len(),
+            api.globals.len(),
+            jar.display()
+        );
+        if !unchecked.is_empty() {
+            let outside: Vec<&str> = outside.into_iter().take(8).collect();
+            said.push_str(&format!(
+                "; {} unchecked (their doubles take any method), as {} cannot be read",
+                unchecked.len(),
+                outside.join(", ")
+            ));
+        }
+        eprintln!("{said}");
+        let path = dir.canonicalize()?.join("api.json");
+        std::fs::write(&path, serde_json::to_string(&api)?)?;
+        Some(path)
+    } else {
+        None
+    };
     let limits = Limits::from_config(config)?;
     let workers = lua::workers(o.workers, &limits).min(files.len());
     let timeout_s = o.timeout_s.unwrap_or(section.timeout_s).max(1);
@@ -352,6 +397,7 @@ pub fn run(o: &Options, config: &Config, worker: Command) -> Result<Finished> {
         timeout_s,
         instructions: o.instructions,
         memory_per_state: lua::memory_per_state(&limits, workers),
+        api,
     };
     let spec_path = dir.canonicalize()?.join("spec.json");
     std::fs::write(&spec_path, serde_json::to_string_pretty(&spec)? + "\n")?;
