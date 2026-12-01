@@ -4,6 +4,7 @@
 //!   machine-wide lock, CPUs and priority).
 //! - [`check`]: lint (selene) and format (StyLua) for a mod's Lua, linked in, reading Lua 5.1 only.
 //! - [`game`]: finding the installed game and launching its own JVM.
+//! - [`game_api`]: the game's Lua API (exposed classes, their methods, global functions), read from its jar.
 //! - [`lua`]: what `sim` and `unit` share about kahlua-rs: environments, the guarded child, the line protocol.
 //! - [`package`]: a mod's Workshop package, built the same way every time, with a manifest of hashes.
 //! - [`scenario`]: scenarios written as TOML steps, and the lab's own selftest.
@@ -16,6 +17,7 @@
 
 pub mod check;
 pub mod game;
+pub mod game_api;
 pub mod lua;
 pub mod machine;
 pub mod package;
