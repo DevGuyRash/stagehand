@@ -2,7 +2,7 @@
 
 stagehand is a shared, Rust-first lab for Project Zomboid (Build 42) mods. It stages the scenes a mod is tested in: the game's own dedicated server and a headless client, fixtures that set up the world, scenarios and their judges, the game's own Kahlua interpreter for unit runs, and the packaging that ships. It keeps every project's lab to the same limits on the machine they share. In-game fixtures stay Lua, because the game runs only Lua; everything around them is Rust.
 
-The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Lint, format and packaging work. Hermetic simulations run on [kahlua-rs](https://github.com/DevGuyRash/kahlua-rs), the Rust port of the game's Kahlua: seeded rounds in worker threads, the ratchet, the hunt and fingerprints compared between runs. Kahlua unit runs, tuning, calibration and replay come next.
+The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Lint, format and packaging work. Unit runs and hermetic simulations run on [kahlua-rs](https://github.com/DevGuyRash/kahlua-rs), the Rust port of the game's Kahlua: a mod's test files each in a fresh state, and its simulation in seeded rounds on worker threads, with the ratchet, the hunt and fingerprints compared between runs. Tuning, calibration and replay come next.
 
 ## Install
 
@@ -39,6 +39,34 @@ extra = ["LICENSE"]
 ascii_lua = true
 out = "dist"
 ```
+
+### Unit runs
+
+`stagehand unit` runs a mod's own test files in kahlua-rs, in the game's Kahlua environment (`pz`, which needs only the install's own `stdlib.lua`) or upstream Kahlua2's (`kahlua2`, no install at all). No JVM and no game start, so a whole suite takes seconds.
+
+```toml
+[unit]
+tests = ["tests/unit/test_*.lua"]  # globs from the root: `*` any name's characters, `**` any folders
+roots = ["Contents/mods/MyMod/42/media/lua/client", "tests/unit"]
+environment = "pz"
+args = []                          # every file's ARGS
+timeout_s = 180                    # one file's time
+# pass = "^\\d+ passed, 0 failed$" # a line every passing file prints (a regular expression)
+# fail = ["^not ok"]               # lines no passing file prints
+```
+
+Each file runs in a fresh state of its own, so nothing one file puts in place (globals, stubs, loaded modules) reaches another. Files run from the project's root. A file gets `ARGS`, `clock()` and Lua 5.1's `package` table with a `require` that works as Lua 5.1's does, so a test can stub a module before requiring the code that uses it and the same file runs under Lua 5.1 and in the game's Kahlua alike:
+- a module already in `package.loaded` (anything but nil or false) is given back as it is;
+- else `package.preload[name]` loads it, or the first file a `package.path` template names (`?` the name, relative to the project's root), or the first `<name>.lua` in the roots, then the file's own folder, then (in `pz`) the game's own `media/lua` folders, so a double beside a test comes before the game's module of that name;
+- a module that requires itself while loading stops with Lua 5.1's "loop or previous error" message. `package.loaders` is not used.
+
+A file passes when it runs to its end without raising, and, where the project sets them, when its output holds the pass pattern and no fail pattern. A file past its time is asked to stop at its next call or loop, and fails even if a `pcall` in it caught that; one that does not stop within 10 s more (held in a native function) ends the run, and the files left are reported unfinished.
+
+- `stagehand unit [files...]` runs the files named, or else every file the globs find. `--only <text>` keeps the files whose path holds it.
+- `--arg <value>` (repeatable) adds to every file's `ARGS` after the project's own.
+- `--timeout <s>`, `--instructions N` (each file's limits), `--workers N`, `--deadline <s>` and `--profile <name>` work as they do elsewhere. A unit run is light: it keeps to the lab's cores and priority under the guard, but takes no heavy slot and waits for no memory.
+
+Each run writes `unit.log` (everything, by file), `files/<n>-<name>.log` (each file's output as it prints it, then its error and traceback), `report.json` and `report.md` into `--evidence <dir>` (default `.lab/unit-<time>`). It exits 0 when every file passed, 1 when one failed (or the run could not be set up: no `[unit]`, no files, a bad pattern), 75 when it did not run (no install for `pz`) or the guard stopped it, and 130 when it was interrupted.
 
 ### Hermetic simulations
 

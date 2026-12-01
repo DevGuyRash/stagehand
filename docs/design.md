@@ -193,7 +193,7 @@ Every session writes one structured event log, `events.jsonl`, beside the proces
 - **Order of building, once approved:** each step lands as small merged changes with its own checks.
   1. Skeleton, governor, `hold`, discovery and verifier core.
   2. Sessions, fixtures with the registry, `send`, `stop`, and scenarios in Rust and TOML.
-  3. The Kahlua runner, unit runs, generated doubles and std, `lint`, `fmt` and packaging.
+  3. The Kahlua runner, unit runs, generated doubles and std, `lint`, `fmt` and packaging (built, all but the generated doubles: `stagehand unit` runs a mod's test files in kahlua-rs, each in a fresh state with Lua 5.1's `package` and `require`).
   4. The hermetic harness on the runtime repository's interpreter (`stagehand sim`, built: rounds, seeds, workers, fingerprints, the ratchet, the hunt and comparison between runs). The port and its parity check are built in that repository, in parallel.
   5. The facts, calibrate, tune and replay plumbing.
 
