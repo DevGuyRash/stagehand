@@ -488,11 +488,14 @@ fn run(cli: Cli) -> Result<i32> {
                 eprintln!("stagehand: {line}");
             }
             println!("{} {}", if check { "verified" } else { "generated" }, calibration.module.display());
+            if !check || calibration.aside.is_some() {
+                eprintln!("stagehand: all excluded readings in {}", calibration.aside_report().display());
+            }
             Ok(0)
         }
         Cmd::Conform { root, holdout } => {
             let calibration = stagehand::calibrate::Calibration::read(&root)?;
-            use stagehand::calibrate::Verdict;
+            use stagehand::calibrate::{SamplingUnit, Verdict};
             let rows = calibration.conform(&root, holdout.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&rows)?);
             let count = |v: Verdict| rows.iter().filter(|row| row.verdict == v).count();
@@ -506,7 +509,20 @@ fn run(cli: Cli) -> Result<i32> {
                 count(Verdict::NoObservation)
             );
             if decided == 0 {
-                eprintln!("stagehand: conform: no row could be decided (no readings, or too few to tell)");
+                let too_few =
+                    |unit| rows.iter().any(|row| row.sampling == Some(unit) && row.verdict == Verdict::Undecided);
+                let reason = match (too_few(SamplingUnit::Run), too_few(SamplingUnit::Reading)) {
+                    (true, true) => "too few sessions and too few readings",
+                    (true, false) if holdout.is_some() => {
+                        "too few sessions: a session rank needs hundreds of sessions to reach the threshold"
+                    }
+                    (true, false) => {
+                        "too few sessions. With leave-one-out, session ranks cannot reach the shared threshold"
+                    }
+                    (false, true) => "too few readings for the tests to resolve the threshold",
+                    (false, false) => "no usable training readings or observations",
+                };
+                eprintln!("stagehand: conform: no row could be decided ({reason})");
             }
             Ok(i32::from(decided == 0 || rows.iter().any(|row| row.fails())))
         }

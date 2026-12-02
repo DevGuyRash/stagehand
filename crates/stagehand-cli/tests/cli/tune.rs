@@ -164,7 +164,7 @@ fn tune_refuses_a_facts_output_even_if_it_looks_like_an_opted_in_constants_file(
     assert!(text(&out.stderr).contains("overlaps"));
     assert_eq!(std::fs::read_to_string(root.join("sim/Policy.lua")).unwrap(), POLICY);
     // Nor what calibration measured from play.
-    let measured = "\n[calibrate]\nmodule='sim/Policy.lua'\nruns=['r']\n[calibrate.measure.t]\nevent='e'\nfield='f'\n";
+    let measured = "\n[calibrate]\nmodule='sim/Policy.lua'\nruns=['r']\n[calibrate.measure.t]\nevent='e'\nsampling='run'\nfield='f'\n";
     std::fs::write(
         &config,
         std::fs::read_to_string(&config).unwrap().replace("\n[facts]\nmodule='sim/Policy.lua'\n", measured),
@@ -433,4 +433,339 @@ fn tune_keeps_its_evidence_out_of_the_code_it_watches_and_lets_roots_repeat() {
         "{}",
         text(&out.stdout)
     );
+}
+
+#[test]
+fn tune_tests_the_magnitude_of_losses_alongside_wins() {
+    let lab = Lab::quick(20.0);
+    let root = project(&lab, "3");
+    let config = root.join("stagehand.toml");
+    std::fs::write(
+        &config,
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .replace(r#"direction = "minimize""#, r#"direction = "maximize""#)
+            .replace("validation_rounds = 8", "validation_rounds = 13")
+            .replace("passes = 2", "passes = 1"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("sim/World.lua"),
+        r#"
+        local gain = require("Policy")["retry--gain"]
+        return {scenarios={"stream"}, play=function(_, round)
+            local score = 0
+            if gain > 1 then
+                if round == 12 then score = -3.5 else score = 1 end
+            end
+            return {passed=true, metrics={cost=score}}
+        end}
+    "#,
+    )
+    .unwrap();
+    let out = run(&lab, &root, "skewed", &["--write"]);
+    assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+    let log = journal(&lab, "skewed");
+    let v = event(&log, "validation");
+    assert_eq!(v["candidate_score"], 8.5);
+    // The flipped subset sums to <= 0 when empty or when it has the -3.5 and 0 to 3 of the 12 others.
+    // That is (1 + 1 + 12 + 66 + 220) / 8192. A sign-only test would count just 14 / 8192.
+    assert_eq!(v["chance"], 300.0 / 8192.0);
+    assert_eq!(v["accepted"], false);
+    assert_eq!(std::fs::read_to_string(root.join("sim/Policy.lua")).unwrap(), POLICY);
+}
+
+#[cfg(unix)]
+#[test]
+fn tune_rejects_file_and_directory_aliases_to_the_tuned_module() {
+    use std::os::unix::fs::symlink;
+    let lab = Lab::quick(20.0);
+    let root = project(&lab, "3");
+    let alias = root.join("sim/Alias.lua");
+    symlink("Policy.lua", &alias).unwrap();
+    let out = run(&lab, &root, "file-alias", &["--write"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("aliases tune.file"), "{}", text(&out.stderr));
+    std::fs::remove_file(alias).unwrap();
+    symlink(".", root.join("sim/other")).unwrap();
+    let out = run(&lab, &root, "dir-alias", &["--write"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("aliases a directory containing tune.file"), "{}", text(&out.stderr));
+    assert_eq!(std::fs::read_to_string(root.join("sim/Policy.lua")).unwrap(), POLICY);
+}
+
+#[test]
+fn tune_plays_the_saved_seed_and_its_hunted_rounds() {
+    let lab = Lab::quick(20.0);
+    let root = project(&lab, "3");
+    std::fs::write(
+        root.join("sim/World.lua"),
+        r#"
+        local gain = require("Policy")["retry--gain"]
+        return {scenarios={"stream"}, play=function(_, round)
+            return {passed=round ~= 40 or gain ~= 3, metrics={cost=3-gain}}
+        end}
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("sim-baseline.toml"),
+        "rounds=6\nseed=89\n[passed]\nstream=6\n[[hunted]]\nscenario='stream'\nround=40\npassed=true\n",
+    )
+    .unwrap();
+    let out = run(&lab, &root, "record-seed", &["--write"]);
+    assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+    let log = journal(&lab, "record-seed");
+    let record = event(&log, "record");
+    assert_eq!(record["taken"], false);
+    for trial in record["trials"].as_array().unwrap() {
+        let played = sim_json(&lab, &format!("record-seed/{}", trial.as_str().unwrap()));
+        assert_eq!(played["plan"]["seed"], 89);
+        assert_eq!(played["plan"]["extra"][0]["round"], 40);
+    }
+    assert_eq!(std::fs::read_to_string(root.join("sim/Policy.lua")).unwrap(), POLICY);
+}
+
+#[test]
+fn tune_refuses_to_write_when_the_record_changes_during_search() {
+    let lab = Lab::quick(1.0);
+    let root = project(&lab, "3");
+    let baseline = root.join("sim-baseline.toml");
+    let record = "rounds=6\nseed=0\n[passed]\nstream=6\n";
+    std::fs::write(&baseline, record).unwrap();
+    let child = lab
+        .cmd()
+        .arg("tune")
+        .arg("--root")
+        .arg(&root)
+        .arg("--evidence")
+        .arg(lab.path("changed"))
+        .args(["--seed", "17", "--write", "--wait-max", "15"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = wait_for(|| lab.path("changed/trial-1/spec.json").is_file().then_some(()), Duration::from_secs(10));
+    // The first worker cannot have passed the memory gate. At this point tune has already captured the record.
+    std::fs::write(&baseline, format!("# edited while tune waited\n{record}")).unwrap();
+    lab.set_available(20.0);
+    let (out, _) = finish(child, Duration::from_secs(30));
+    assert!(started.is_some(), "{}{}", text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(text(&out.stdout).contains("simulation baseline changed during search"), "{}", text(&out.stdout));
+    assert_eq!(std::fs::read_to_string(root.join("sim/Policy.lua")).unwrap(), POLICY);
+}
+
+#[test]
+fn a_declared_gain_bound_accounts_for_rare_large_losses() {
+    let lab = Lab::quick(20.0);
+    let root = project(&lab, "3");
+    let config = root.join("stagehand.toml");
+    let base = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("validation_rounds = 8", "validation_rounds = 20")
+        .replace("[tune]\n", "[tune]\nround_gain_bound = 100\n");
+    std::fs::write(&config, &base).unwrap();
+    std::fs::write(
+        root.join("sim/World.lua"),
+        r#"
+        local gain = require("Policy")["retry--gain"]
+        return {scenarios={"stream"}, play=function()
+            return {passed=true, metrics={cost= gain == 1 and 1 or 0}}
+        end}
+    "#,
+    )
+    .unwrap();
+    let preview = run(&lab, &root, "bounded", &["--write"]);
+    assert!(preview.status.success(), "{}{}", text(&preview.stdout), text(&preview.stderr));
+    let log = journal(&lab, "bounded");
+    let v = event(&log, "validation");
+    // Each observed gain is +1. The eight factors are 1 + j/800 for j from 1 through 8.
+    let chance = 8.0 / (1..=8).map(|j| (1.0 + f64::from(j) / 800.0).powi(20)).sum::<f64>();
+    assert!((v["chance"].as_f64().unwrap() - chance).abs() < 1e-13);
+    assert_eq!(v["accepted"], false);
+    assert_eq!(std::fs::read_to_string(root.join("sim/Policy.lua")).unwrap(), POLICY);
+    std::fs::write(&config, base.replace("bound = 100", "bound = 0.5")).unwrap();
+    let out = run(&lab, &root, "violated", &["--write"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    assert!(text(&out.stdout).contains("exceeds round_gain_bound"));
+}
+
+#[test]
+fn tune_counts_the_exact_sign_flips_for_twenty_rounds_when_affordable() {
+    let lab = Lab::quick(20.0);
+    let root = project(&lab, "3");
+    let config = root.join("stagehand.toml");
+    let base = std::fs::read_to_string(&config).unwrap().replace("validation_rounds = 8", "validation_rounds = 20");
+    std::fs::write(&config, base).unwrap();
+    std::fs::write(
+        root.join("sim/World.lua"),
+        r#"
+        local gain = require("Policy")["retry--gain"]
+        return {scenarios={"stream","mirror"}, play=function(_, round)
+            local cost = 1
+            if gain ~= 1 then
+                if round < 4 then cost = 2 else cost = 0 end
+            end
+            return {passed=true, metrics={cost=cost}}
+        end}
+    "#,
+    )
+    .unwrap();
+    let out = run(&lab, &root, "twenty", &[]);
+    assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+    let log = journal(&lab, "twenty");
+    let v = event(&log, "validation");
+    // Both scenarios move together within each round. At most four losses among twenty fair signs gives
+    // (1+20+190+1140+4845) / 2^20.
+    assert_eq!(v["chance"], 6196.0 / 1_048_576.0);
+    assert_eq!(v["accepted"], true);
+}
+
+#[test]
+fn record_lock_failure_still_produces_sim_and_report() {
+    let lab = Lab::quick(20.0);
+    let root = project(&lab, "3");
+    std::fs::create_dir_all(root.join(".lab")).unwrap();
+    let lock = std::fs::File::create(root.join(".lab/tune.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let out = sim(&lab, &root, "locked", &["--record"]);
+    assert_eq!(out.status.code(), Some(1), "{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(sim_json(&lab, "locked")["rounds"].is_array());
+    let report = report_of(&lab, "locked");
+    let checks = report["checks"].as_array().unwrap();
+    assert!(checks.iter().any(|c| c["name"] == "record"
+        && c["status"] == "FAILED"
+        && c["detail"].as_str().unwrap().contains("another sim --record or tune")));
+    assert!(!root.join("sim-baseline.toml").exists());
+}
+
+#[test]
+fn tune_ignores_private_trees_but_cannot_validate_using_an_alias_inside_them() {
+    let lab = Lab::quick(20.0);
+    let original = project(&lab, "3");
+    let ancestor = lab.path(".git/projects/.lab");
+    std::fs::create_dir_all(&ancestor).unwrap();
+    let root = ancestor.join("proj");
+    std::fs::rename(original, &root).unwrap();
+    let hidden = root.join("sim/.lab");
+    std::fs::create_dir_all(&hidden).unwrap();
+    std::fs::write(hidden.join("Old.lua"), "this is stale evidence").unwrap();
+    let out = lab.cmd().args(["tune", "--root"]).arg(&root).args(["--seed", "17", "--no-wait"]).output().unwrap();
+    assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../Policy.lua", hidden.join("Alias.lua")).unwrap();
+    #[cfg(not(unix))]
+    std::fs::write(hidden.join("Alias.lua"), "return 1").unwrap();
+    let model = root.join("sim/World.lua");
+    let old = std::fs::read_to_string(&model).unwrap();
+    std::fs::write(model, format!("pcall(require, '.lab/Alias')\n{old}")).unwrap();
+    let out = run(&lab, &root, "hidden", &["--write"]);
+    assert_eq!(out.status.code(), Some(1), "{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(text(&out.stdout).contains("tune cannot require .lab/Alias"));
+    assert_eq!(std::fs::read_to_string(root.join("sim/Policy.lua")).unwrap(), POLICY);
+}
+
+#[test]
+fn a_single_pass_scenario_uses_the_exact_non_tied_sign_tail() {
+    let lab = Lab::quick(20.0);
+    let root = project(&lab, "3");
+    let config = root.join("stagehand.toml");
+    let base = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace(r#"metric = "cost""#, "")
+        .replace(r#"direction = "minimize""#, "")
+        .replace("validation_rounds = 8", "validation_rounds = 20");
+    std::fs::write(config, base).unwrap();
+    std::fs::write(
+        root.join("sim/World.lua"),
+        r#"
+        local changed = require("Policy")["retry--gain"] ~= 1
+        return {scenarios={"stream"}, play=function(_, round)
+            local pass = false
+            if round >= 20 or round < 12 then pass = changed
+            elseif round < 14 then pass = not changed end
+            return {passed=pass}
+        end}
+    "#,
+    )
+    .unwrap();
+    let out = run(&lab, &root, "sign", &["--write"]);
+    assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+    let log = journal(&lab, "sign");
+    let v = event(&log, "validation");
+    // There are twelve wins, two losses, and six ties. The fair upper tail is
+    // (C(14,0) + C(14,1) + C(14,2)) / 2^14.
+    assert!((v["chance"].as_f64().unwrap() - 106.0 / 16_384.0).abs() < 1e-15);
+    assert_eq!(v["accepted"], true);
+}
+
+#[test]
+fn several_pass_scenarios_use_the_wider_mixture_at_the_attainable_round_counts() {
+    let lab = Lab::quick(20.0);
+    let root = project(&lab, "3");
+    let config = root.join("stagehand.toml");
+    let base = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace(r#"metric = "cost""#, "")
+        .replace(r#"direction = "minimize""#, "");
+    std::fs::write(
+        root.join("sim/World.lua"),
+        r#"
+        local changed = require("Policy")["retry--gain"] ~= 1
+        return {scenarios={"a","b","c","d","e"}, play=function(s)
+            return {passed=changed and s == "a"}
+        end}
+    "#,
+    )
+    .unwrap();
+    std::fs::write(&config, &base).unwrap();
+    let out = run(&lab, &root, "eight", &[]);
+    assert_eq!(out.status.code(), Some(1), "{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(text(&out.stdout).contains("at least 9"));
+    for (n, accepted) in [(32, false), (33, true)] {
+        std::fs::write(&config, base.replace("validation_rounds = 8", &format!("validation_rounds = {n}"))).unwrap();
+        let evidence = format!("rounds-{n}");
+        let out = run(&lab, &root, &evidence, &[]);
+        assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+        let log = journal(&lab, &evidence);
+        let v = event(&log, "validation");
+        // Each round gains one pass out of five. The uniform mixture wealth is
+        // the average of (1 + j/40)^n for j from 1 through 8.
+        let chance = 8.0 / (1..=8).map(|j| (1.0 + f64::from(j) / 40.0).powi(n)).sum::<f64>();
+        assert!((v["chance"].as_f64().unwrap() - chance).abs() < 1e-14);
+        assert_eq!(v["accepted"], accepted);
+    }
+}
+
+#[test]
+fn tune_resampling_repeats_the_validation_judgment() {
+    let lab = Lab::quick(20.0);
+    let root = project(&lab, "3");
+    let config = root.join("stagehand.toml");
+    let base = std::fs::read_to_string(&config).unwrap().replace("validation_rounds = 8", "validation_rounds = 40");
+    std::fs::write(config, base).unwrap();
+    std::fs::write(
+        root.join("sim/World.lua"),
+        r#"
+        local changed = require("Policy")["retry--gain"] ~= 1
+        return {scenarios={"stream"}, play=function(_, round)
+            local cost = 2
+            if changed then
+                if round < 4 then cost = 3 else cost = 0 end
+            end
+            return {passed=true, metrics={cost=cost}}
+        end}
+    "#,
+    )
+    .unwrap();
+    let preview = |name, workers| {
+        let out = run(&lab, &root, name, &["--workers", workers]);
+        assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+        event(&journal(&lab, name), "validation").clone()
+    };
+    let first = preview("one", "1");
+    assert_eq!(first, preview("two", "2"));
+    assert!(first["resampling_seed"].is_u64());
+    assert_eq!(first["accepted"], true);
 }

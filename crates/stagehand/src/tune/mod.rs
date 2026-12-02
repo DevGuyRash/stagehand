@@ -3,7 +3,8 @@ mod constants;
 
 use crate::machine::{Config, Wait, guard};
 use crate::package::Project;
-use crate::sim::{self, Baseline, Outcome, RoundId, SimRecord};
+use crate::resampling::{self, Random, WORK};
+use crate::sim::{self, Baseline, Outcome, SimRecord};
 use crate::verify::{Report, Status};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -78,6 +79,9 @@ pub struct TuneSection {
     pub parameters: BTreeMap<String, Parameter>,
     /// Sum this metric over all rounds. Without one, count passing rounds.
     pub metric: Option<String>,
+    /// An a priori absolute bound on the paired score change summed over one round's scenarios.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub round_gain_bound: Option<f64>,
     #[serde(default)]
     pub direction: Direction,
     /// The least improvement in the total that counts, on the training block and on the held-out one. Ties
@@ -98,7 +102,6 @@ impl TuneSection {
         gain > 0.0 && gain >= self.margin
     }
 
-    /// Whether one score beats another in the search's direction.
     fn beats(&self, a: f64, b: f64) -> bool {
         match self.direction {
             Direction::Maximize => a > b,
@@ -133,25 +136,102 @@ fn total(scores: &Scores) -> Result<f64> {
     Ok(total)
 }
 
-/// The chance that values no better than the starting ones win at least `wins` of the `wins + losses` rounds where
-/// the two differ, each such round going either way alike: the binomial tail at one half (the sign test).
-fn sign_chance(wins: usize, losses: usize) -> f64 {
+/// A uniform mixture over stakes 1/8 through 8/8. Under independent bounded gains with
+/// nonpositive expectation, each product has expectation at most one. Its reciprocal
+/// mixture, capped at one, is a p-value by Markov's inequality without a symmetry assumption.
+fn betting_chance(log_wealth: impl Fn(f64) -> f64) -> f64 {
+    let logs: [f64; 8] = std::array::from_fn(|i| log_wealth((i + 1) as f64 / 8.0));
+    let max = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mean = logs.iter().map(|v| (v - max).exp()).sum::<f64>() / logs.len() as f64;
+    ((-max).exp() / mean).min(1.0)
+}
+
+/// For a single pass/fail scenario, nonpositive expected gain implies at most half of
+/// non-tied gains are wins. Under independent rounds the fair binomial tail bounds their
+/// count. Scale all masses relative to the mode to avoid overflowing binomial coefficients.
+fn pass_chance(wins: usize, losses: usize) -> f64 {
     let n = wins + losses;
-    if wins == 0 {
-        return 1.0;
-    }
-    // ln (C(n, j) / 2^n), from j = 0 up.
-    let mut ln = n as f64 * 0.5_f64.ln();
-    let mut tail = 0.0;
-    for j in 0..=n {
-        if j >= wins {
-            tail += ln.exp();
-        }
-        if j < n {
-            ln += ((n - j) as f64 / (j + 1) as f64).ln();
+    let mode = n / 2;
+    let mut total = 1.0;
+    let mut tail = f64::from(mode >= wins);
+    let mut weight = 1.0;
+    for i in (1..=mode).rev() {
+        weight *= i as f64 / (n - i + 1) as f64;
+        total += weight;
+        if i > wins {
+            tail += weight;
         }
     }
-    tail.min(1.0)
+    weight = 1.0;
+    for i in mode..n {
+        weight *= (n - i) as f64 / (i + 1) as f64;
+        total += weight;
+        if i + 1 >= wins {
+            tail += weight;
+        }
+    }
+    tail / total
+}
+
+/// One-sided sign-flip test of the sum. Independent validation rounds have paired differences
+/// symmetric about a common center (the mean, if finite). At zero, conditional on nonzero
+/// magnitudes, signs are independent fair flips. Rejection at a smaller common center is less
+/// likely because the event that a flipped subset sums to zero or less is monotone in the
+/// original differences. Each round combines all scenarios.
+fn symmetric_chance(differences: &[f64]) -> (f64, Option<u64>) {
+    // Keep zero rounds in the work calculation and in random masks, so both stay fixed
+    // when reasoning about a common location shift.
+    let scale = differences.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    if scale == 0.0 {
+        return (1.0, None);
+    }
+    let values: Vec<_> = differences.iter().map(|v| v / scale).collect();
+    let n = values.len();
+    let half = n.div_ceil(2);
+    let slack = 8.0 * n as f64 * f64::EPSILON;
+    if 1_usize.checked_shl(u32::try_from(half).unwrap_or(u32::MAX)).is_some_and(|subsets| subsets <= WORK / half) {
+        // Count all 2^n flipped subsets by splitting them in two and searching one sorted half.
+        let subtotal = |slice: &[f64]| {
+            let mut sums = vec![0.0];
+            for &value in slice {
+                sums.extend_from_within(..);
+                let mid = sums.len() / 2;
+                sums[mid..].iter_mut().for_each(|sum| *sum += value);
+            }
+            sums
+        };
+        let left = subtotal(&values[..half]);
+        let mut right = subtotal(&values[half..]);
+        right.sort_by(f64::total_cmp);
+        let tail: usize = left.iter().map(|&x| right.partition_point(|&y| x + y <= slack)).sum();
+        return (tail as f64 / (left.len() * right.len()) as f64, None);
+    }
+    if let Some(deals) = resampling::deals(n, crate::calibrate::LEVEL) {
+        let (seed, mut random) = Random::for_design(0x7475_6e65_0000_0001, n, n, deals);
+        let mut far = 0;
+        for _ in 0..deals {
+            let mut bits = 0;
+            let mut subset = 0.0;
+            for (i, &v) in values.iter().enumerate() {
+                if i % 16 == 0 {
+                    bits = random.index(1 << 16);
+                }
+                if bits & 1 != 0 {
+                    subset += v;
+                }
+                bits >>= 1;
+            }
+            far += usize::from(subset <= slack);
+        }
+        return ((far + 1) as f64 / (deals + 1) as f64, Some(seed));
+    }
+    if values.iter().all(|&d| d > 0.0) {
+        return (2.0_f64.powf(-(n as f64)), None);
+    }
+    // A Rademacher sum has sub-Gaussian variance proxy equal to the sum of its squared weights.
+    let sum = (crate::calibrate::mean(&values) * n as f64 - slack).max(0.0);
+    let squares = values.iter().map(|v| v * v).sum::<f64>();
+    ((-0.5 * sum * sum / squares).exp(), None)
 }
 
 /// What a candidate loses that the starting values keep, in plain runs of the project's record: a round that
@@ -189,12 +269,21 @@ fn losses(candidate: &(SimRecord, Report), initial: &(SimRecord, Report)) -> Vec
             out.push(format!("{scenario}: {got} of the record's rounds passed, against {kept} at the starting values"));
         }
     }
-    let passes = |record: &SimRecord, id: &RoundId| {
-        record.rounds.iter().any(|r| r.scenario == id.scenario && r.round == id.round && r.outcome == Outcome::Pass)
+    let hunted = |record: &SimRecord| {
+        record.rounds.iter().map(|r| ((r.scenario.clone(), r.round), r.outcome)).collect::<HashMap<_, _>>()
     };
+    let mine = hunted(candidate);
+    let theirs = hunted(initial);
     for id in &plan.extra {
-        if passes(initial, id) && !passes(candidate, id) {
-            out.push(format!("{} hunted round {} lost", id.scenario, id.round));
+        let key = (id.scenario.clone(), id.round);
+        match (theirs.get(&key), mine.get(&key)) {
+            (None, _) | (_, None) => {
+                out.push(format!("{} hunted round {} was not played in both trials", id.scenario, id.round))
+            }
+            (Some(Outcome::Pass), Some(outcome)) if *outcome != Outcome::Pass => {
+                out.push(format!("{} hunted round {} lost", id.scenario, id.round));
+            }
+            _ => {}
         }
     }
     out
@@ -209,17 +298,38 @@ fn sources(roots: &[PathBuf], tuned: &Path, evidence: Option<&Path>) -> Result<S
     let mut stack: Vec<(usize, PathBuf)> = roots.iter().cloned().enumerate().collect();
     while let Some((root, dir)) = stack.pop() {
         let real = dir.canonicalize()?;
-        if evidence.is_some_and(|e| real.starts_with(e)) || !seen.insert(real) {
+        if evidence.is_some_and(|e| real.starts_with(e))
+            || sim::worker::private_under_roots(roots, &real)
+            || !seen.insert(real)
+        {
             continue;
         }
         for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
-            let path = entry?.path();
-            let Ok(meta) = std::fs::metadata(&path) else { continue };
-            if meta.is_dir() && !matches!(path.file_name().and_then(|n| n.to_str()), Some(".lab" | ".git")) {
+            let entry = entry?;
+            let path = entry.path();
+            if sim::worker::private_under_roots(roots, &path) {
+                continue;
+            }
+            let ty = entry.file_type()?;
+            let meta = match std::fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && ty.is_symlink() => continue,
+                Err(e) => return Err(e).with_context(|| format!("inspect {}", path.display())),
+            };
+            if meta.is_dir() {
+                ensure!(
+                    !ty.is_symlink() || !tuned.starts_with(path.canonicalize()?),
+                    "{} aliases a directory containing tune.file",
+                    path.display()
+                );
                 stack.push((root, path));
-            } else if meta.is_file() && path.extension().is_some_and(|e| e == "lua") && path.canonicalize()? != tuned {
-                let place = path.strip_prefix(&roots[root]).unwrap_or(&path);
-                files.insert((root, crate::display_path(place).into_owned()), path);
+            } else if meta.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lua")) {
+                if path.canonicalize()? == tuned {
+                    ensure!(path == tuned, "{} aliases tune.file", path.display());
+                } else if !sim::worker::private_under_roots(roots, &path.canonicalize()?) {
+                    let place = path.strip_prefix(&roots[root]).unwrap_or(&path);
+                    files.insert((root, crate::display_path(place).into_owned()), path);
+                }
             }
         }
     }
@@ -306,7 +416,7 @@ pub fn run(
 ) -> Result<Finished> {
     let manifest = o.root.join("stagehand.toml");
     let declarations = std::fs::read_to_string(&manifest).with_context(|| format!("read {}", manifest.display()))?;
-    let project: Project = toml::from_str(&declarations).with_context(|| format!("parse {}", manifest.display()))?;
+    let project = Project::parse(&manifest, &declarations)?;
     let spec = project.tune.context("project has no [tune] section")?;
     let sim = project.sim.context("tuning needs [sim]")?;
     ensure!(!spec.parameters.is_empty() && spec.passes > 0, "declare parameters and at least one search pass");
@@ -314,6 +424,10 @@ pub fn run(
         spec.train_rounds >= 2 && spec.validation_rounds >= 2,
         "training and validation each need at least two rounds per scenario"
     );
+    if let Some(bound) = spec.round_gain_bound {
+        ensure!(spec.metric.is_some(), "round_gain_bound requires a metric objective");
+        ensure!(bound.is_finite() && bound > 0.0, "round_gain_bound must be finite and positive");
+    }
     ensure!(spec.margin.is_finite() && spec.margin >= 0.0, "margin must be finite and nonnegative");
     let constants = constants::Constants::read(&o.root, &spec.file, &spec.parameters)?;
     let target = o.root.join(&spec.file).canonicalize()?;
@@ -342,11 +456,13 @@ pub fn run(
         places.push(place.to_path_buf());
     }
     ensure!(!places.is_empty(), "tune.file must lie under one of [sim] roots, where the simulation's require finds it");
-    let baseline = Baseline::read(&o.root.join(&sim.baseline))?;
+    let baseline_path = o.root.join(&sim.baseline);
+    let record_bytes = Baseline::snapshot(&baseline_path)?;
+    let baseline = record_bytes.as_deref().map(|text| Baseline::parse(&baseline_path, text)).transpose()?;
     let mut train_first = sim.rounds.max(spec.validation_rounds);
-    if let Some(b) = baseline {
+    if let Some(b) = &baseline {
         train_first = train_first.max(b.rounds);
-        for h in b.hunted {
+        for h in &b.hunted {
             train_first = train_first.max(h.round.checked_add(1).context("hunted round out of range")?);
         }
     }
@@ -374,7 +490,7 @@ pub fn run(
     )?;
     let mut trial = 0usize;
     // `rounds` is a block (first, count) played on the search's seed; `None` plays the project's own record as a
-    // plain `stagehand sim` does.
+    // captured when this search began.
     let mut simulate = |values: &Values, rounds: Option<(u64, u64)>| -> Result<(String, sim::Finished)> {
         check_interrupt()?;
         trial += 1;
@@ -393,7 +509,7 @@ pub fn run(
             rounds: rounds.map(|(_, count)| count),
             first: rounds.map(|(first, _)| first),
             hunt: None,
-            seed: rounds.map(|_| seed),
+            seed: rounds.map(|_| seed).or_else(|| baseline.as_ref().map(|b| b.seed)),
             set: Vec::new(),
             overlay: Some(overlay),
             record: false,
@@ -404,7 +520,8 @@ pub fn run(
             wait: o.wait,
             deadline: o.trial_deadline,
         };
-        Ok((label, sim::run(&options, machine, worker(), &mut note)?))
+        let run = sim::run_section(&options, machine, worker(), &mut note, sim.clone(), baseline.clone(), None)?;
+        Ok((label, run))
     };
     let mut summary = Vec::new();
     let search = (|| -> Result<&str> {
@@ -438,14 +555,23 @@ pub fn run(
             )?;
             Ok(scores)
         };
+        // One sign per validation round, even when several scenarios share the round.
+        ensure!(
+            2.0_f64.powf(-(spec.validation_rounds as f64)) < crate::calibrate::LEVEL,
+            "{} held-out rounds could never show a gain beyond chance: raise validation_rounds",
+            spec.validation_rounds
+        );
         let mut values = constants.initial.clone();
         let first = evaluate(&values, train_first, spec.train_rounds, &mut log)?;
-        // The held-out rounds must be able to show a gain beyond chance at all: as many wins as they hold.
-        let held = spec.validation_rounds as usize * first.keys().map(|(s, _)| s).collect::<BTreeSet<_>>().len();
-        ensure!(
-            sign_chance(held, 0) < crate::calibrate::LEVEL,
-            "{held} held-out rounds could never show a gain beyond chance: raise validation_rounds"
-        );
+        let scenario_count = first.keys().map(|(scenario, _)| scenario).collect::<BTreeSet<_>>().len();
+        let bounded = spec.round_gain_bound.is_some() || spec.metric.is_none() && scenario_count > 1;
+        if bounded {
+            ensure!(
+                betting_chance(|bet| spec.validation_rounds as f64 * bet.ln_1p()) < crate::calibrate::LEVEL,
+                "{} held-out rounds could never show a bounded gain beyond chance: set validation_rounds to at least 9",
+                spec.validation_rounds
+            );
+        }
         let mut best = total(&first)?;
         let mut moved = false;
         for pass in 1..=spec.passes {
@@ -483,18 +609,44 @@ pub fn run(
         let original = evaluate(&constants.initial, 0, spec.validation_rounds, &mut log)?;
         let found = evaluate(&values, 0, spec.validation_rounds, &mut log)?;
         let (mut wins, mut lost) = (0, 0);
+        let mut rounds = BTreeMap::<_, Vec<f64>>::new();
+        let scale = if original.values().chain(found.values()).any(|v| v.abs() > f64::MAX / 2.0) { 2.0 } else { 1.0 };
         for (round, &theirs) in &original {
             let mine =
                 *found.get(round).with_context(|| format!("{} round {} was not played twice", round.0, round.1))?;
-            wins += usize::from(spec.beats(mine, theirs));
-            lost += usize::from(spec.beats(theirs, mine));
+            let difference = match spec.direction {
+                Direction::Maximize => mine / scale - theirs / scale,
+                Direction::Minimize => theirs / scale - mine / scale,
+            };
+            wins += usize::from(difference > 0.0);
+            lost += usize::from(difference < 0.0);
+            rounds.entry(round.1).or_default().push(difference);
         }
         let (before, after) = (total(&original)?, total(&found)?);
-        let chance = sign_chance(wins, lost);
+        let bound = if spec.metric.is_none() {
+            rounds.values().next().map(|ds| ds.len() as f64)
+        } else {
+            spec.round_gain_bound
+        };
+        let (chance, resampling_seed) = if spec.metric.is_none() && scenario_count == 1 {
+            (pass_chance(wins, lost), None)
+        } else if let Some(bound) = bound {
+            let changes: Vec<_> =
+                rounds.values().map(|ds| crate::calibrate::mean(ds) * ds.len() as f64 * scale).collect();
+            ensure!(
+                changes.iter().all(|d| d.abs() <= bound),
+                "observed validation round gain exceeds round_gain_bound {bound}"
+            );
+            (betting_chance(|bet| changes.iter().map(|gain| (bet * (gain / bound)).ln_1p()).sum()), None)
+        } else {
+            // Every round has the same number of scenarios, so averaging preserves the objective.
+            let differences: Vec<_> = rounds.values().map(|ds| crate::calibrate::mean(ds)).collect();
+            symmetric_chance(&differences)
+        };
         let accepted = spec.better(after, before) && chance < crate::calibrate::LEVEL;
         append(
             &mut log,
-            json!({"event":"validation","initial_score":before,"candidate_score":after,"wins":wins,"losses":lost,"chance":chance,"accepted":accepted,"values":values}),
+            json!({"event":"validation","initial_score":before,"candidate_score":after,"wins":wins,"losses":lost,"chance":chance,"round_gain_bound":bound,"resampling_seed":resampling_seed,"accepted":accepted,"values":values}),
         )?;
         summary.push(format!(
             "held-out rounds: {before} to {after}, better in {wins} and worse in {lost} of the rounds that differ (by chance {chance:.3e})"
@@ -532,14 +684,14 @@ pub fn run(
             return Ok("validated (preview)");
         }
         check_interrupt()?;
-        // Serialize compare-and-replace on a stable file. Locking the Lua file itself would lock
-        // the old inode after rename and prevent other processes reading it on Windows.
-        let lab = o.root.join(".lab");
-        std::fs::create_dir_all(&lab)?;
-        let lock = File::options().read(true).write(true).create(true).truncate(false).open(lab.join("tune.lock"))?;
-        lock.try_lock().context("another tune is writing this project")?;
+        let _lock = sim::lock_record(&o.root)?;
         ensure!(std::fs::read_to_string(&manifest)? == declarations, "stagehand.toml changed during search");
-        ensure!(sources(&roots, &target, Some(&kept))? == code, "the simulation's Lua changed during search");
+        ensure!(
+            crate::lua::project_dirs(&o.root, &sim.roots, "[sim] roots")? == roots
+                && sources(&roots, &target, Some(&kept))? == code,
+            "the simulation's Lua changed during search"
+        );
+        ensure!(Baseline::snapshot(&baseline_path)? == record_bytes, "simulation baseline changed during search");
         constants.write(&values)?;
         Ok("validated and written")
     })();
@@ -552,18 +704,4 @@ pub fn run(
     };
     append(&mut log, json!({"event":"finish","status":status,"decision":decision}))?;
     Ok(Finished { evidence, status, interrupted, decision, summary })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::sign_chance;
-
-    #[test]
-    fn the_sign_chance_is_the_binomial_tail_by_hand() {
-        // Eight wins of eight: 1 / 2^8. Six of eight: (C(8, 6) + C(8, 7) + C(8, 8)) / 2^8 = 37 / 256.
-        assert!((sign_chance(8, 0) - 1.0 / 256.0).abs() < 1e-15);
-        assert!((sign_chance(6, 2) - 37.0 / 256.0).abs() < 1e-15);
-        assert_eq!(sign_chance(0, 5), 1.0);
-        assert!((sign_chance(1, 0) - 0.5).abs() < 1e-15);
-    }
 }

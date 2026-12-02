@@ -253,3 +253,60 @@ fn a_model_that_keeps_state_between_rounds_has_no_window_judged() {
         assert!(reason.starts_with("the simulation's workers check:") && reason.contains("keeps state"), "{reason}");
     }
 }
+
+#[test]
+fn replay_receives_fixture_booleans_and_judges_one_ulp_beyond_tolerance() {
+    use stagehand::session::events::{EventLog, Said, fields, parse};
+
+    let lab = Lab::quick(20.0);
+    let root = sim_project(
+        &lab,
+        r#"
+        return {replay = function(state)
+            assert(state.indoors == false and state.checked == true and state.label == "a_b")
+            return {level = 1 + 2^-52}
+        end}
+    "#,
+        "kahlua2",
+    );
+    let config = root.join("stagehand.toml");
+    fs::write(
+        &config,
+        fs::read_to_string(&config).unwrap()
+            + &format!(
+                "\n[replay]\nsnapshot='s'\noutcome='o'\n[replay.metrics]\nlevel={{better='higher', tolerance={:e}}}\n",
+                3.0 * 2.0_f64.powi(-54)
+            ),
+    )
+    .unwrap();
+    let session = lab.path("capture");
+    fs::create_dir(&session).unwrap();
+    let log = EventLog::create(&session.join("events.jsonl")).unwrap();
+    for line in [
+        "[STAGEHAND] EV s id=true clock_ms=1 indoors=false checked=true label=a_b",
+        "[STAGEHAND] EV o id=true clock_ms=2 level=1",
+    ] {
+        let Some(Said::Event { kind, text }) = parse(line) else { panic!("{line}") };
+        log.emit("server", &kind, Value::Object(fields(&text)));
+    }
+    drop(log);
+    let out = lab
+        .cmd()
+        .arg("replay")
+        .arg(session)
+        .arg("--root")
+        .arg(root)
+        .arg("--evidence")
+        .arg(lab.path("evidence"))
+        .args(["--rounds", "2", "--no-wait"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+    let report: Value = serde_json::from_slice(&fs::read(lab.path("evidence/replay.json")).unwrap()).unwrap();
+    let row = &report["comparisons"][0];
+    assert_eq!(row["snapshot"], "server/true");
+    // The model is one ULP above 1 and the tolerance is three quarters of that ULP.
+    assert_eq!(row["model_min"], 1.0 + 2.0_f64.powi(-52));
+    assert_eq!(row["verdict"], "kinder");
+    assert_eq!(row["kinder"], 1.0);
+}

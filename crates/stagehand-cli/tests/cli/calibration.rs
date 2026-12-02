@@ -28,11 +28,13 @@ module = "model/Measured.lua"
 runs = ["a","b"]
 [calibrate.measure.time]
 event = "cycle"
+sampling = "run"
 source = "client0"
 field = "ms"
 min = 0
 [calibrate.measure.success]
 event = "cycle"
+sampling = "run"
 field = "ok"
 compare = "mean"
 "#;
@@ -102,8 +104,10 @@ assert(#M.runs.a == 64 and #M.runs.b == 64)
 fn ten_and_ten(lab: &Lab) -> String {
     // Two runs of ten cycles: 100 to 109 ms and 110 to 119 ms, every other one a success. The limit of 150 sets
     // nothing of theirs aside.
-    let config =
-        CONFIG.replace("runs = [\"a\",\"b\"]", "runs = [\"c\",\"d\"]").replace("min = 0", "min = 0\nmax = 150");
+    let config = CONFIG
+        .replace("runs = [\"a\",\"b\"]", "runs = [\"c\",\"d\"]")
+        .replace("min = 0", "min = 0\nmax = 150")
+        .replace(r#"sampling = "run""#, "sampling = 'reading'");
     fs::write(lab.path("stagehand.toml"), &config).unwrap();
     run(lab, "c", &(0..10).map(|i| (100 + i, i % 2)).collect::<Vec<_>>());
     run(lab, "d", &(0..10).map(|i| (110 + i, i % 2)).collect::<Vec<_>>());
@@ -198,7 +202,9 @@ fn conform_says_outside_only_where_chance_does_not_explain_it() {
 #[test]
 fn a_rate_that_never_varies_is_judged_like_any_other() {
     let lab = project();
-    let config = CONFIG.replace("runs = [\"a\",\"b\"]", "runs = [\"e\",\"f\"]");
+    let config = CONFIG
+        .replace("runs = [\"a\",\"b\"]", "runs = [\"e\",\"f\"]")
+        .replace(r#"sampling = "run""#, "sampling = 'reading'");
     fs::write(lab.path("stagehand.toml"), config).unwrap();
     // Twenty cycles a run, every one a success, the times 100 to 119 ms in an order of each run's own (the same
     // trace twice would be refused as one run).
@@ -223,7 +229,7 @@ fn a_rate_that_never_varies_is_judged_like_any_other() {
 fn fixture_outcomes_are_rates_and_a_kind_a_run_never_showed_does_not_fail_it() {
     use stagehand::session::events::{EventLog, fields};
     let lab = project();
-    // b's cycles as the fixture writes them: `EV cycle ms=12 ok=true` becomes the text "true" in the log.
+    // The fixture line `EV cycle ms=12 ok=true` gives b a boolean in the log.
     fs::remove_file(lab.path("b/events.jsonl")).unwrap();
     let log = EventLog::create(&lab.path("b/events.jsonl")).unwrap();
     for line in ["ms=12 ok=true", "ms=16 ok=true"] {
@@ -294,7 +300,7 @@ fn signed_zero_survives_generation_and_loading_in_kahlua() {
     use std::io::Write;
     let lab = project();
     let mut config = fs::OpenOptions::new().append(true).open(lab.path("stagehand.toml")).unwrap();
-    writeln!(config, "[calibrate.measure.offset]\nevent = 'move'\nfield = 'offset'").unwrap();
+    writeln!(config, "[calibrate.measure.offset]\nevent = 'move'\nsampling = 'run'\nfield = 'offset'").unwrap();
     let mut trace = fs::OpenOptions::new().append(true).open(lab.path("a/events.jsonl")).unwrap();
     let movement = r#"{"source":"client0","kind":"move","offset":-0.0}"#;
     writeln!(trace, "{movement}").unwrap();
@@ -311,4 +317,286 @@ end
     .unwrap();
     let out = lab.run(&["unit", "--evidence", "unit-evidence"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+#[test]
+fn conform_counts_sessions_even_when_they_repeat_a_reading() {
+    let lab = project();
+    run(&lab, "a", &[(10, 0); 100]);
+    run(&lab, "b", &[(-1, 1); 100]);
+    run(&lab, "fresh", &[(100, 1); 100]);
+    assert!(lab.run(&["calibrate"]).status.success());
+    let out = lab.run(&["conform", "--holdout", "fresh"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("too few sessions"));
+    let r = rows(&out);
+    assert!(r.iter().all(|row| row["sampling"] == "run"));
+    // With session means of 0, 1 and 1, the two-sided rank probability for either 1 is capped at 1.
+    assert_eq!((r[0]["chance"].clone(), r[0]["verdict"].clone()), (json!(1.0), json!("undecided")));
+    // One of the two sessions with usable times has the highest upper endpoint.
+    assert_eq!((r[1]["chance"].clone(), r[1]["verdict"].clone()), (json!(1.0), json!("undecided")));
+    // All three sessions have numbered times. All have a fraction at least the holdout's zero.
+    assert_eq!(r[1]["aside_chance"], 1.0);
+    let loo = rows(&lab.run(&["conform"]));
+    assert_eq!(loo[3]["aside_chance"], 0.5); // One of two sessions has a fraction as high as b's one.
+    assert_eq!(loo[3]["verdict"], "undecided");
+}
+
+#[test]
+fn independent_continuous_means_keep_the_exact_chance_of_separation_at_large_scales() {
+    let lab = project();
+    fs::write(
+        lab.path("stagehand.toml"),
+        CONFIG.replace(r#"runs = ["a","b"]"#, r#"runs = ["a"]"#).replace(r#"sampling = "run""#, "sampling = 'reading'"),
+    )
+    .unwrap();
+    for (name, value) in [("a", 6e306), ("b", 5e306)] {
+        let line = json!({"kind":"cycle", "source":"client0", "ms":1, "ok":value}).to_string() + "\n";
+        fs::write(lab.path(name).join("events.jsonl"), line.repeat(20)).unwrap();
+    }
+    assert!(lab.run(&["calibrate"]).status.success());
+    let r = rows(&lab.run(&["conform", "--holdout", "b"]));
+    // Exactly the two unmixed deals of C(40, 20) part the means by the observed 1e306.
+    assert!(close(&r[0]["chance"], 2.0 / 137_846_528_820.0), "{}", r[0]);
+    assert_eq!(r[0]["verdict"], "outside");
+}
+
+#[test]
+fn calibrate_lists_exclusions_past_the_lua_examples_and_checks_the_full_list() {
+    let lab = project();
+    run(&lab, "a", &[(-1, 0); 12]);
+    let out = lab.run(&["calibrate"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains(".lab/calibrate/aside.jsonl"));
+    let module = fs::read_to_string(lab.path("model/Measured.lua")).unwrap();
+    assert!(module.contains("events.jsonl:10"));
+    assert!(!module.contains("events.jsonl:11"));
+    let report = lab.path(".lab/calibrate/aside.jsonl");
+    let rows: Vec<Value> =
+        fs::read_to_string(&report).unwrap().lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[11], json!({"run":"a","kind":"time","at":"events.jsonl:12","value":-1.0,"reason":"ms under 0"}));
+    assert!(lab.run(&["calibrate", "--check"]).status.success());
+    fs::remove_file(&report).unwrap();
+    assert!(lab.run(&["calibrate", "--check"]).status.success());
+    fs::write(&report, "").unwrap();
+    assert!(lab.run(&["calibrate", "--check"]).status.success());
+    let tracked = CONFIG.replace("[calibrate]\n", "[calibrate]\naside='audit/aside.jsonl'\n");
+    fs::write(lab.path("stagehand.toml"), tracked).unwrap();
+    let out = lab.run(&["calibrate", "--check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("audit/aside.jsonl"));
+    assert!(lab.run(&["calibrate"]).status.success());
+    assert!(lab.run(&["calibrate", "--check"]).status.success());
+    fs::write(lab.path("audit/aside.jsonl"), "").unwrap();
+    let out = lab.run(&["calibrate", "--check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("aside.jsonl differs"));
+    fs::write(lab.path("stagehand.toml"), CONFIG).unwrap();
+
+    events(&lab, "a", &[r#"{"kind":"cycle","source":"client0","ms":-1}"#; 12]);
+    events(&lab, "b", &[r#"{"kind":"cycle","source":"client0","ms":-2}"#]);
+    let out = lab.run(&["calibrate"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("no usable readings across calibration runs"));
+    assert!(text(&out.stderr).contains("all excluded readings in"));
+    assert_eq!(fs::read_to_string(lab.path("model/Measured.lua")).unwrap(), module);
+    let full = fs::read_to_string(report).unwrap();
+    // Each of thirteen events excludes its negative time and provides no numeric outcome.
+    assert_eq!(full.lines().count(), 26);
+    assert!(full.contains(r#""value":null"#));
+}
+
+fn mean_config(runs: &[String], sampling: &str) -> String {
+    format!(
+        "[mod]\nsource='model'\n[calibrate]\nmodule='model/common/media/lua/shared/Measured.lua'\nruns={}\n[calibrate.measure.rate]\nevent='cycle'\nfield='ok'\ncompare='mean'\n{sampling}",
+        json!(runs)
+    )
+}
+
+#[test]
+fn conformance_requires_the_unit_and_can_decide_a_fresh_session_given_enough_training() {
+    let lab = project();
+    let config = lab.path("stagehand.toml");
+    fs::write(&config, mean_config(&["a".into(), "b".into()], "")).unwrap();
+    let out = lab.run(&["calibrate"]);
+    assert_eq!(out.status.code(), Some(1));
+    let why = text(&out.stderr);
+    for phrase in ["sampling = \"run\"", "hundreds", "sampling = \"reading\"", "independent readings"] {
+        assert!(why.contains(phrase), "{why}");
+    }
+
+    let out = lab.run(&["conform"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("needs sampling"));
+    fs::create_dir_all(lab.path("model/42")).unwrap();
+    fs::write(lab.path("model/42/mod.info"), "name=Evidence\nid=Evidence\nmodversion=1\n").unwrap();
+    let out = lab.run(&["package"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+
+    let runs: Vec<_> = (0..200).map(|i| format!("train-{i}")).collect();
+    fs::write(&config, mean_config(&runs, "sampling='run'")).unwrap();
+    for (i, name) in runs.iter().enumerate() {
+        run(&lab, name, &[(0, i as i32)]);
+    }
+    run(&lab, "fresh", &[(0, 200)]);
+    assert!(lab.run(&["calibrate"]).status.success());
+    let out = lab.run(&["conform", "--holdout", "fresh"]);
+    let r = &rows(&out)[0];
+    // The greatest of 201 ranks occurs once, and the two-sided test doubles it.
+    assert_eq!(r["sampling"], "run");
+    assert_eq!(r["verdict"], "outside");
+    assert!(close(&r["chance"], 2.0 / 201.0), "{r}");
+    assert!(close(&r["chance_floor"], 2.0 / 201.0), "{r}");
+    let out = lab.run(&["conform"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("too few sessions"));
+    assert!(text(&out.stderr).contains("leave-one-out"));
+}
+
+#[test]
+fn the_exclusion_report_is_not_packaged_and_refuses_shipped_destinations() {
+    let lab = project();
+    let config = lab.path("stagehand.toml");
+    let base = mean_config(&["a".into(), "b".into()], "sampling='reading'");
+    fs::write(&config, &base).unwrap();
+    fs::create_dir_all(lab.path("model/42")).unwrap();
+    fs::write(lab.path("model/42/mod.info"), "name=Evidence\nid=Evidence\nmodversion=1\n").unwrap();
+    assert!(lab.run(&["calibrate"]).status.success());
+    let out = lab.run(&["package"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let manifest: Value = serde_json::from_slice(&fs::read(lab.path("dist/manifest.json")).unwrap()).unwrap();
+    let paths: Vec<_> =
+        manifest["files"].as_array().unwrap().iter().map(|entry| entry["path"].as_str().unwrap()).collect();
+    assert_eq!(
+        paths,
+        ["Contents/mods/Evidence/42/mod.info", "Contents/mods/Evidence/common/media/lua/shared/Measured.lua",]
+    );
+    for (path, expected) in [
+        ("model/evidence.jsonl", "outside [mod] source"),
+        ("a/events.jsonl", "overlaps a calibration input"),
+        ("custom.jsonl", "must not be included in [package] extra"),
+    ] {
+        let mut config_text = base.replace("[calibrate]\n", &format!("[calibrate]\naside='{path}'\n"));
+        if path == "custom.jsonl" {
+            config_text += "\n[package]\nallow=[]\nextra=['custom.jsonl']\nascii_lua=false\nout='dist'\n";
+        }
+        fs::write(&config, config_text).unwrap();
+        let out = lab.run(&["calibrate"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains(expected), "{}", text(&out.stderr));
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("model", lab.path("link")).unwrap();
+        fs::write(&config, base.replace("[calibrate]\n", "[calibrate]\naside='link/absent/evidence.jsonl'\n")).unwrap();
+        let out = lab.run(&["calibrate"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains("outside [mod] source"));
+    }
+    fs::write(&config, base.replace("[calibrate]\n", "[calibrate]\naside='custom/exclusions.jsonl'\n")).unwrap();
+    assert!(lab.run(&["calibrate"]).status.success());
+    assert!(lab.path("custom/exclusions.jsonl").is_file());
+}
+
+#[test]
+fn continuous_mean_inference_budgets_small_draws_by_the_number_of_combinations() {
+    let lab = project();
+    fs::write(lab.path("stagehand.toml"), mean_config(&["a".into()], "sampling='reading'")).unwrap();
+    let train: Vec<_> = (0..100).map(|i| (0, 1000 + i)).collect();
+    run(&lab, "a", &train);
+    run(&lab, "fresh", &[(0, 1_000_000), (0, 1_000_001)]);
+    assert!(lab.run(&["calibrate"]).status.success());
+    let r = &rows(&lab.run(&["conform", "--holdout", "fresh"]))[0];
+    // Only drawing the two greatest values separates the means this much. There are 102 * 101 / 2 pairs.
+    assert!(close(&r["chance"], 1.0 / 5151.0), "{r}");
+    assert!(close(&r["chance_floor"], 1.0 / 5151.0), "{r}");
+    assert!(r["resampling_seed"].is_null(), "{r}");
+    assert_eq!(r["verdict"], "outside");
+}
+
+#[test]
+fn continuous_mean_inference_uses_seeded_deals_when_the_exact_work_is_too_large() {
+    let lab = project();
+    fs::write(lab.path("stagehand.toml"), mean_config(&["a".into()], "sampling='reading'")).unwrap();
+    let mut train = vec![(0, 0); 200];
+    train[0].1 = 10;
+    run(&lab, "a", &train);
+    run(&lab, "fresh", &[(0, 3); 10]);
+    assert!(lab.run(&["calibrate"]).status.success());
+    let r = &rows(&lab.run(&["conform", "--holdout", "fresh"]))[0];
+    // A draw needs sum >= 30 to be as far from the pooled mean as the holdout.
+    // It must take all ten threes or the ten and at least seven threes.
+    // (1 + 120*C(199,2) + 45*199 + 10) / C(210,10) is below 10^-9.
+    assert!(r["resampling_seed"].is_u64(), "{r}");
+    assert!(close(&r["chance_floor"], 0.0001), "{r}");
+    assert!(r["chance"].as_f64().unwrap() <= 0.0002, "{r}");
+    assert_eq!(r["verdict"], "outside");
+}
+
+#[test]
+fn two_valued_nonbinary_means_report_the_reachable_tail() {
+    let lab = project();
+    fs::write(lab.path("stagehand.toml"), mean_config(&["a".into()], "sampling='reading'")).unwrap();
+    let train: Vec<_> = (0..100).map(|i| (0, if i < 50 { 16 } else { 33 })).collect();
+    run(&lab, "a", &train);
+    run(&lab, "fresh", &[(0, 33); 2]);
+    assert!(lab.run(&["calibrate"]).status.success());
+    let out = lab.run(&["conform", "--holdout", "fresh"]);
+    let r = &rows(&out)[0];
+    // For a holdout of two 33s, 52 of 102 values are high. Either drawing two highs
+    // or two lows is at least as far from the pooled mean. Two 16s gives the mirrored test.
+    let least = (52.0 * 51.0 + 50.0 * 49.0) / (102.0 * 101.0);
+    assert!(close(&r["chance_floor"], least), "{r}");
+    assert_eq!(r["verdict"], "undecided");
+    assert!(text(&out.stderr).contains("too few readings"));
+}
+
+#[test]
+fn the_reading_mean_can_decide_when_a_nonbinary_constant_repeats() {
+    let lab = project();
+    fs::write(lab.path("stagehand.toml"), mean_config(&["a".into()], "sampling='reading'")).unwrap();
+    run(&lab, "a", &[(0, 25); 20]);
+    run(&lab, "fresh", &[(1, 25); 20]);
+    assert!(lab.run(&["calibrate"]).status.success());
+    let out = lab.run(&["conform", "--holdout", "fresh"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let rows = rows(&out);
+    // All observed allocations tie. If the holdout had a distinct constant, only the two
+    // unmixed allocations out of C(40,20) would be extreme enough.
+    assert_eq!(rows[0]["chance"], 1.0);
+    assert!(close(&rows[0]["chance_floor"], 2.0 / 137_846_528_820.0));
+    assert_eq!(rows[0]["verdict"], "consistent");
+}
+
+#[test]
+fn conformance_deals_repeat_and_the_floor_includes_extreme_ties() {
+    let lab = project();
+    fs::write(lab.path("stagehand.toml"), mean_config(&["a".into()], "sampling='reading'")).unwrap();
+    let partition = |held: i32| {
+        let mut train = vec![(0, held); 23];
+        train.extend([(0, 1); 2]);
+        train.extend([(0, 2 - held); 29]);
+        run(&lab, "a", &train);
+        run(&lab, "fresh", &[(0, held); 6]);
+        assert!(lab.run(&["calibrate"]).status.success());
+        lab.run(&["conform", "--holdout", "fresh"])
+    };
+    let first = partition(0);
+    let repeat = lab.run(&["conform", "--holdout", "fresh"]);
+    assert_eq!(first.stdout, repeat.stdout);
+    assert_eq!(first.stderr, repeat.stderr);
+    let reflected = partition(2);
+    let r = &rows(&first)[0];
+    let s = &rows(&reflected)[0];
+    assert!(r["resampling_seed"].is_u64());
+    assert_eq!(r["resampling_seed"], s["resampling_seed"]);
+    assert_eq!(r["chance"], s["chance"]);
+    assert_eq!(r["chance"], r["chance_floor"]);
+    // The exact extreme mass of the pooled values is 2*C(29,6)/C(60,6), about 0.019.
+    // A six-reading group consisting entirely of either endpoint achieves the maximum.
+    let mass = 2.0 * 475_020.0 / 50_063_860.0;
+    assert!((r["chance"].as_f64().unwrap() - mass).abs() < 0.005, "{r}");
+    assert_eq!(r["verdict"], "undecided");
+    assert_eq!(first.status.code(), Some(1));
 }

@@ -1,5 +1,7 @@
 //! Project configuration for measurements already emitted as session event fields.
-use super::{Comparison, LEVEL, Reading, Run, Statistic, Value, judge, tally, write_module};
+use super::{
+    Comparison, LEVEL, Reading, Run, SamplingUnit, Statistic, Value, judge, tally, write_aside_report, write_module,
+};
 use crate::{display_path, package::Project};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -10,6 +12,7 @@ use std::path::{Component, Path, PathBuf};
 #[serde(deny_unknown_fields)]
 pub struct Calibration {
     pub module: PathBuf,
+    pub aside: Option<PathBuf>,
     /// Session evidence folders, inside the project: the module names them, so it names no machine's paths.
     pub runs: Vec<PathBuf>,
     pub measure: BTreeMap<String, Measurement>,
@@ -27,6 +30,7 @@ pub struct Measurement {
     pub max: Option<f64>,
     #[serde(default)]
     pub compare: Statistic,
+    pub sampling: Option<SamplingUnit>,
 }
 
 impl Calibration {
@@ -75,6 +79,15 @@ impl Calibration {
         self.measure.iter().map(|(name, m)| (name.clone(), m.compare)).collect()
     }
 
+    fn judged_kinds(&self) -> Result<BTreeMap<String, (Statistic, SamplingUnit)>> {
+        self.measure.iter().map(|(name, m)| {
+            let sampling = m.sampling.with_context(|| format!(
+                "[calibrate.measure.{name}] needs sampling = \"run\" (whole exchangeable sessions, needing hundreds to decide) or sampling = \"reading\" (independent readings within and across sessions)"
+            ))?;
+            Ok((name.clone(), (m.compare, sampling)))
+        }).collect()
+    }
+
     fn runs(&self, root: &Path) -> Result<Vec<Run>> {
         ensure!(!self.runs.is_empty() && !self.measure.is_empty(), "calibration needs runs and measurement kinds");
         for dir in &self.runs {
@@ -99,9 +112,50 @@ impl Calibration {
     /// Verify or atomically replace the project's generated Lua module, and say what each measurement rests on.
     /// Never regenerate from an incomplete input set.
     pub fn generate(&self, root: &Path, check: bool) -> Result<Vec<String>> {
+        self.judged_kinds()?;
         let runs = self.runs(root)?;
-        write_module(&root.join(&self.module), &runs, &self.kinds(), check)?;
-        Ok(tally(&runs, &self.kinds()))
+        let kinds = self.kinds();
+        let module = root.join(&self.module);
+        if check {
+            write_module(&module, &runs, &kinds, true)?;
+            if self.aside.is_some() {
+                let aside = self.checked_aside(root, &Project::read(root)?)?;
+                super::write_asides(&aside, &runs, &kinds, true)?;
+            }
+        } else {
+            let aside = self.checked_aside(root, &Project::read(root)?)?;
+            ensure!(module.extension().is_some_and(|e| e == "lua"), "calibration module needs a .lua path");
+            write_aside_report(&aside, &runs, &kinds)?;
+            write_module(&module, &runs, &kinds, false)
+                .with_context(|| format!("all excluded readings in {}", aside.display()))?;
+        }
+        Ok(tally(&runs, &kinds))
+    }
+
+    /// The calibration module's companion report with one JSON object per excluded reading.
+    pub fn aside_report(&self) -> PathBuf {
+        self.aside.clone().unwrap_or_else(|| PathBuf::from(".lab/calibrate/aside.jsonl"))
+    }
+
+    pub(crate) fn checked_aside(&self, root: &Path, project: &Project) -> Result<PathBuf> {
+        let configured = self.aside_report();
+        ensure!(configured.extension().is_some_and(|ext| ext == "jsonl"), "[calibrate] aside must name a .jsonl file");
+        let aside = resolved_path(&root.join(&configured))?;
+        let source = resolved_path(&root.join(&project.mod_.source))?;
+        ensure!(!aside.starts_with(source), "[calibrate] aside must be outside [mod] source");
+        for extra in &project.package.extra {
+            ensure!(
+                aside != resolved_path(&root.join(extra))?,
+                "[calibrate] aside must not be included in [package] extra"
+            );
+        }
+        for run in &self.runs {
+            ensure!(
+                aside != resolved_path(&root.join(run).join("events.jsonl"))?,
+                "[calibrate] aside overlaps a calibration input"
+            );
+        }
+        Ok(aside)
     }
 
     /// With an explicit holdout, all configured runs train the judgment. Otherwise each configured run is held out
@@ -109,20 +163,31 @@ impl Calibration {
     /// share [`LEVEL`]: each row's test of its readings, and its test of what it set aside where the measurement has
     /// limits that can set a reading aside.
     pub fn conform(&self, root: &Path, holdout: Option<&Path>) -> Result<Vec<Comparison>> {
+        let kinds = self.judged_kinds()?;
         let runs = self.runs(root)?;
-        let kinds = self.kinds();
-        write_module(&root.join(&self.module), &runs, &kinds, true)
+        write_module(&root.join(&self.module), &runs, &self.kinds(), true)
             .context("the module is not what the runs give: run stagehand calibrate first")?;
+        let runs: Vec<_> = runs.iter().collect();
         if let Some(dir) = holdout {
             let held = self.load(root, dir)?;
-            return judge(&runs.iter().collect::<Vec<_>>(), &held, &kinds, LEVEL / self.tests() as f64);
+            return judge(&runs, &held, &kinds, LEVEL / self.tests() as f64);
         }
         let level = LEVEL / (runs.len() * self.tests()) as f64;
-        let mut rows = Vec::new();
-        for (idx, held) in runs.iter().enumerate() {
-            let others: Vec<_> = runs[..idx].iter().chain(&runs[idx + 1..]).collect();
-            rows.extend(judge(&others, held, &kinds, level)?);
+        Ok(super::conform::judge_folds(&runs, 0..runs.len(), &kinds, level)?.into_iter().flatten().collect())
+    }
+}
+
+// Resolve links in existing ancestors as well as the file itself, even on the first generation.
+fn resolved_path(path: &Path) -> Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if path.is_symlink() {
+                return Err(e).with_context(|| format!("resolve {}", path.display()));
+            }
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            Ok(resolved_path(parent)?.join(path.file_name().context("output path needs a name")?))
         }
-        Ok(rows)
+        Err(e) => Err(e).with_context(|| format!("resolve {}", path.display())),
     }
 }

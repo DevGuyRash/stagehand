@@ -21,7 +21,7 @@ use crate::lua::{self, write_whole};
 use crate::machine::{self, Config, Limits, Wait, guard};
 use crate::package::Project;
 use crate::verify::{Check, Report, Status};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -100,15 +100,23 @@ pub struct Hunted {
 impl Baseline {
     /// The baseline at `path`, or `None` when there is no file yet.
     pub fn read(path: &Path) -> Result<Option<Baseline>> {
-        if !path.exists() {
-            return Ok(None);
+        Self::snapshot(path)?.as_deref().map(|text| Self::parse(path, text)).transpose()
+    }
+
+    pub(crate) fn snapshot(path: &Path) -> Result<Option<String>> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
         }
-        let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        let baseline: Baseline = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    }
+
+    pub(crate) fn parse(path: &Path, text: &str) -> Result<Self> {
+        let baseline: Baseline = toml::from_str(text).with_context(|| format!("parse {}", path.display()))?;
         if baseline.rounds == 0 || baseline.rounds > MAX_ROUND {
             bail!("{}: rounds must be from 1 to {MAX_ROUND}", path.display());
         }
-        Ok(Some(baseline))
+        Ok(baseline)
     }
 
     pub fn write(&self, path: &Path) -> Result<()> {
@@ -118,6 +126,16 @@ impl Baseline {
         }
         write_whole(path, &text)
     }
+}
+
+/// Serialize the project writes that depend on its simulation record. The lock survives file replacement.
+pub(crate) fn lock_record(root: &Path) -> Result<std::fs::File> {
+    let lab = root.join(".lab");
+    std::fs::create_dir_all(&lab)?;
+    let lock =
+        std::fs::File::options().read(true).write(true).create(true).truncate(false).open(lab.join("tune.lock"))?;
+    lock.try_lock().context("another sim --record or tune is writing this project")?;
+    Ok(lock)
 }
 
 /// How a run is judged.
@@ -556,7 +574,11 @@ pub fn judge(plan: &Plan, baseline: Option<&Baseline>, c: &Collected, seconds: f
         problems.push(format!("the workers found different numbers of rounds to play: {counts:?}"));
     }
     let mut seen: HashMap<(&str, u64), &Round> = HashMap::new();
+    let mut by_scenario = HashMap::<&str, Vec<&Round>>::new();
     for r in &c.rounds {
+        if plan.regular(r.round) {
+            by_scenario.entry(&r.scenario).or_default().push(r);
+        }
         if seen.insert((r.scenario.as_str(), r.round), r).is_some() {
             problems.push(format!("{} round {} was played twice", r.scenario, r.round));
         }
@@ -605,8 +627,7 @@ pub fn judge(plan: &Plan, baseline: Option<&Baseline>, c: &Collected, seconds: f
     let (mut passed_all, mut played_all, mut errors_all) = (0u64, 0u64, 0u64);
     let mut metrics: BTreeMap<String, f64> = BTreeMap::new();
     for name in c.scenarios.iter().filter(|n| plan.keeps(n)) {
-        let mut regular: Vec<&Round> =
-            c.rounds.iter().filter(|r| &r.scenario == name && plan.regular(r.round)).collect();
+        let mut regular = by_scenario.remove(name.as_str()).unwrap_or_default();
         regular.sort_by_key(|r| r.round);
         regular.dedup_by_key(|r| r.round);
         let played = regular.len() as u64;
@@ -705,7 +726,8 @@ pub fn judge(plan: &Plan, baseline: Option<&Baseline>, c: &Collected, seconds: f
     {
         let known: BTreeSet<&str> = c.scenarios.iter().map(String::as_str).collect();
         let (mut kept, mut played, mut again, mut now, mut missing) = (0, 0, Vec::new(), Vec::new(), Vec::new());
-        let asked = |h: &&Hunted| plan.extra.iter().any(|x| x.scenario == h.scenario && x.round == h.round);
+        let extra: BTreeSet<_> = plan.extra.iter().map(|x| (x.scenario.as_str(), x.round)).collect();
+        let asked = |h: &&Hunted| extra.contains(&(h.scenario.as_str(), h.round));
         for h in b.hunted.iter().filter(asked).filter(|h| known.contains(h.scenario.as_str())) {
             let label = format!("{} round {}", h.scenario, h.round);
             match seen.get(&(h.scenario.as_str(), h.round)) {
@@ -1027,6 +1049,7 @@ pub(crate) fn run_section(
     let limits = Limits::from_config(config)?;
     let workers = lua::workers(o.workers, &limits);
     let spec = worker::WorkerSpec {
+        watch_sources: o.overlay.is_some(),
         environment: section.environment,
         game_dir: game,
         roots,
@@ -1109,9 +1132,15 @@ pub(crate) fn run_section(
     let mut recorded = None;
     let mut record_check = None;
     if o.record {
-        match record(&plan, baseline.as_ref(), &collected, &judged) {
+        let save = || {
+            let (next, changes) = record(&plan, baseline.as_ref(), &collected, &judged)?;
+            let _lock = lock_record(&o.root)?;
+            ensure!(Baseline::read(&baseline_path)? == baseline, "simulation baseline changed during recording");
+            next.write(&baseline_path)?;
+            Ok::<_, anyhow::Error>((next, changes))
+        };
+        match save() {
             Ok((next, changes)) => {
-                next.write(&baseline_path)?;
                 if plan.mode != Mode::Hunt {
                     let played: BTreeSet<(&str, u64)> =
                         collected.rounds.iter().map(|r| (r.scenario.as_str(), r.round)).collect();

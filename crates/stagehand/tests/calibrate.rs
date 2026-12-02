@@ -49,3 +49,89 @@ fn a_mod_can_measure_paired_events_and_judge_its_own_prediction() {
     assert_eq!((rows[0].verdict, rows[0].beyond, rows[0].chance), (Verdict::Consistent, Some(0), None));
     assert_eq!(rows[1].verdict, Verdict::NoObservation);
 }
+
+#[test]
+fn the_mean_prediction_reports_the_pooled_training_mean_for_either_sampling_unit() {
+    use stagehand::calibrate::{SamplingUnit, judge};
+
+    let run = |name: &str, values: &[f64]| {
+        Run::measure(name.into(), name.as_bytes(), |_| {
+            Ok(values
+                .iter()
+                .map(|&value| Reading { kind: "rate".into(), location: "sample".into(), value: Value::Used(value) })
+                .collect())
+        })
+        .unwrap()
+    };
+    let a = run("a", &[1.0]);
+    let b = run("b", &[3.0; 3]);
+    let held = run("held", &[5.0; 8]);
+    let sessions = BTreeMap::from([("rate".into(), (Statistic::Mean, SamplingUnit::Run))]);
+    let row = &judge(&[&a, &b], &held, &sessions, 0.01).unwrap()[0];
+    // The module's average is (1 + 3 + 3 + 3) / 4 = 2.5. The highest of three session ranks gives 2/3.
+    assert_eq!(row.prediction.unwrap().min, 2.5);
+    assert_eq!(row.chance, Some(2.0 / 3.0));
+    assert_eq!(row.verdict, Verdict::Undecided);
+    let independent = BTreeMap::from([("rate".into(), (Statistic::Mean, SamplingUnit::Reading))]);
+    let row = &judge(&[&a, &b], &held, &independent, 0.01).unwrap()[0];
+    assert_eq!(row.prediction.unwrap().min, 2.5);
+}
+
+#[test]
+fn continuous_heldout_means_use_variance_when_deals_cannot_resolve_the_level() {
+    use stagehand::calibrate::{SamplingUnit, judge};
+
+    let sample = |name: &str, groups: [(f64, usize); 3]| {
+        Run::measure(name.into(), name.as_bytes(), |_| {
+            Ok(groups
+                .into_iter()
+                .flat_map(|(v, n)| {
+                    (0..n).map(move |_| Reading {
+                        kind: "score".into(),
+                        location: "sample".into(),
+                        value: Value::Used(v),
+                    })
+                })
+                .collect())
+        })
+        .unwrap()
+    };
+    let trained = sample("a", [(0.0, 900), (0.5, 200), (1.0, 100)]);
+    let held = sample("b", [(0.0, 100), (0.5, 200), (1.0, 900)]);
+    let kinds = BTreeMap::from([("score".into(), (Statistic::Mean, SamplingUnit::Reading))]);
+    let r = &judge(&[&trained], &held, &kinds, 1e-6).unwrap()[0];
+    // The pool has mean 1/2 and variance 5/24. The held mean is 5/6.
+    // The largest possible held mean is 11/12 (the 1,000 ones and 200 halves).
+    let exponent = |gap: f64| 2.0_f64.ln() - 1200.0 * gap.powi(2) / (2.0 * (5.0 / 24.0 + gap / 3.0));
+    assert!((r.chance.unwrap().ln() - exponent(1.0 / 3.0)).abs() < 1e-8, "{r:?}");
+    assert!((r.chance_floor.unwrap().ln() - exponent(5.0 / 12.0)).abs() < 1e-8, "{r:?}");
+    assert!(r.resampling_seed.is_none());
+    assert_eq!(r.verdict, Verdict::Outside);
+}
+
+#[test]
+fn rust_extractors_can_write_the_full_companion_report() {
+    use stagehand::calibrate::write_aside_report;
+
+    let run = Run::measure("custom".into(), b"input", |_| {
+        Ok((1..=11)
+            .map(|i| Reading {
+                kind: "rate".into(),
+                location: format!("packet {i}"),
+                value: Value::Unreadable(format!("reason {i}")),
+            })
+            .collect())
+    })
+    .unwrap();
+    let kinds = BTreeMap::from([("rate".into(), Statistic::Mean)]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("evidence/aside.jsonl");
+    write_aside_report(&path, &[run], &kinds).unwrap();
+    let text = std::fs::read_to_string(path).unwrap();
+    assert_eq!(text.lines().count(), 11);
+    let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        last,
+        serde_json::json!({"run":"custom","kind":"rate","at":"packet 11","value":null,"reason":"reason 11"})
+    );
+}

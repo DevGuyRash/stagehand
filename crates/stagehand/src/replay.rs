@@ -116,6 +116,8 @@ impl ReplaySection {
             let source = event.get("source").and_then(Value::as_str).filter(|s| !s.is_empty() && !s.contains('/'));
             let id = match event.get("id") {
                 Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+                // Fixture identifiers spelled true or false remain the same textual keys.
+                Some(Value::Bool(id)) => Some(id.to_string()),
                 Some(Value::Number(n)) => {
                     n.as_f64().filter(|n| n.fract() == 0.0 && n.abs() <= MAX_EXACT as f64).map(|n| format!("{n:.0}"))
                 }
@@ -263,8 +265,8 @@ fn playable<'a>(capture: &'a Capture, metrics: &BTreeMap<String, Metric>) -> (Ve
         let Some(end) = &s.outcome else { continue };
         let mut set_aside = |reason: String| aside.push(Aside { name: s.name.clone(), reason });
         let span = end.end_ms - s.start_ms;
-        if !(s.start_ms.is_finite() && end.end_ms.is_finite() && span > 0.0) {
-            set_aside("no positive span between its snapshot and its outcome".into());
+        if !(span.is_finite() && span > 0.0) {
+            set_aside("no finite positive span between its snapshot and its outcome".into());
             continue;
         }
         let missing: Vec<&str> = metrics
@@ -343,17 +345,22 @@ struct Comparison<'a> {
 /// The game played its window once and the model several rounds: each round is kinder than the game, harsher, or
 /// within the tolerance of it. The model agrees unless every round was kinder, or every round harsher.
 fn sides(game: f64, values: &[f64], metric: &Metric) -> (f64, f64, &'static str) {
-    let kinder_than = |v: f64| match metric.better {
-        Better::Higher => v > game + metric.tolerance,
-        Better::Lower => v < game - metric.tolerance,
-    };
-    let harsher_than = |v: f64| match metric.better {
-        Better::Higher => v < game - metric.tolerance,
-        Better::Lower => v > game + metric.tolerance,
+    let exceeds = |a: f64, b: f64| {
+        let delta = a - b;
+        if delta != metric.tolerance {
+            return delta > metric.tolerance;
+        }
+        // Recover the subtraction's rounding error if it landed exactly on the tolerance.
+        let split = delta - a;
+        (a - (delta - split)) + (-b - split) > 0.0
     };
     let n = values.len() as f64;
-    let kinder = values.iter().filter(|&&v| kinder_than(v)).count() as f64 / n;
-    let harsher = values.iter().filter(|&&v| harsher_than(v)).count() as f64 / n;
+    let higher = values.iter().filter(|&&v| exceeds(v, game)).count() as f64 / n;
+    let lower = values.iter().filter(|&&v| exceeds(game, v)).count() as f64 / n;
+    let (kinder, harsher) = match metric.better {
+        Better::Higher => (higher, lower),
+        Better::Lower => (lower, higher),
+    };
     let verdict = if kinder == 1.0 {
         "kinder"
     } else if harsher == 1.0 {
@@ -591,14 +598,15 @@ mod tests {
                 window("unbounded", 0.0, 5.0, Some(f64::INFINITY), json!({})),
                 window("null", 0.0, 5.0, Some(1.0), json!({"ok": null})),
                 window("huge", 0.0, 5.0, Some(1.0), json!({"id": 76561198000000001_u64})),
+                window("overflow", -f64::MAX, f64::MAX, Some(1.0), json!({})),
             ],
             aside: Vec::new(),
         };
         let (windows, aside) = playable(&capture, &metrics);
         assert_eq!(windows.iter().map(|w| w.snapshot.name.as_str()).collect::<Vec<_>>(), ["good"]);
         let reasons: Vec<(&str, &str)> = aside.iter().map(|a| (a.name.as_str(), a.reason.as_str())).collect();
-        assert_eq!(reasons[0], ("still", "no positive span between its snapshot and its outcome"));
-        assert_eq!(reasons[1], ("nan", "no positive span between its snapshot and its outcome"));
+        assert_eq!(reasons[0], ("still", "no finite positive span between its snapshot and its outcome"));
+        assert_eq!(reasons[1], ("nan", "no finite positive span between its snapshot and its outcome"));
         assert_eq!(reasons[2], ("silent", "the game gave no number for level"));
         assert_eq!(reasons[3], ("unbounded", "the game gave no number for level"));
         assert!(
@@ -606,6 +614,7 @@ mod tests {
             "{reasons:?}"
         );
         assert!(reasons[5].0 == "huge" && reasons[5].1.contains("exact range"), "{reasons:?}");
+        assert_eq!(reasons[6], ("overflow", "no finite positive span between its snapshot and its outcome"));
         // Any number of metrics: each one's local lives in a block of its own.
         let many: BTreeMap<String, Metric> =
             (0..250).map(|i| (format!("m{i}"), Metric { better: Better::Lower, tolerance: 0.0 })).collect();

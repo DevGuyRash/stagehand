@@ -52,3 +52,5 @@ pub(crate) fn forward_slashes(name: Cow<'_, str>) -> Cow<'_, str> {
 #[cfg(test)]
 #[path = "../tests/support/fake_game.rs"]
 mod fake_game;
+
+mod resampling;

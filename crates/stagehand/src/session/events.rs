@@ -50,8 +50,7 @@ impl EventLog {
     }
 }
 
-/// A fixture field as a number: a number, or an outcome (a boolean, or the text `true` or `false`, as `fields`
-/// keeps a Lua boolean the fixture wrote) as 1 or 0.
+/// Return the fixture field as a number, treating a boolean (or its spelling in older logs) as 1 or 0.
 pub fn number(v: &Value) -> Option<f64> {
     match v {
         Value::Number(n) => n.as_f64(),
@@ -62,16 +61,21 @@ pub fn number(v: &Value) -> Option<f64> {
     }
 }
 
-/// The fields of a fixture's `key=value ...` text, values read as numbers where they are numbers.
+/// The fields of a fixture's unquoted `key=value` text. Boolean tokens and finite numbers take precedence
+/// over strings because the text protocol gives them the same spelling.
 pub fn fields(text: &str) -> Map<String, Value> {
     let mut out = Map::new();
     for word in text.split_whitespace() {
         if let Some((k, v)) = word.split_once('=')
             && !k.is_empty()
         {
-            let value = match v.parse::<f64>() {
-                Ok(n) if n.is_finite() => json!(n),
-                _ => json!(v),
+            let value = match v {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                _ => match v.parse::<f64>() {
+                    Ok(n) if n.is_finite() => json!(n),
+                    _ => json!(v),
+                },
             };
             out.insert(k.to_string(), value);
         }

@@ -6,7 +6,7 @@
 mod config;
 mod conform;
 pub use config::{Calibration, Measurement};
-pub use conform::{Comparison, LEVEL, Range, Statistic, Verdict, compare, judge};
+pub use conform::{Comparison, LEVEL, Range, SamplingUnit, Statistic, Verdict, compare, judge};
 
 use crate::lua::{lua_number, lua_string};
 use anyhow::{Context, Result, bail, ensure};
@@ -17,6 +17,7 @@ use std::path::Path;
 
 /// How many of a measurement's set-aside readings the module lists by name (it counts every one, by reason).
 const EXAMPLES: usize = 10;
+const REASONS: usize = 10;
 
 /// What one reading gave.
 #[derive(Clone, Debug, PartialEq)]
@@ -114,15 +115,18 @@ impl Samples<'_> {
 fn samples<'a>(runs: &[&'a Run], declared: &'a BTreeMap<String, Statistic>) -> BTreeMap<&'a str, Samples<'a>> {
     let mut kinds: BTreeMap<_, _> = declared.keys().map(|k| (k.as_str(), Samples::default())).collect();
     for run in runs {
-        for (kind, s) in &mut kinds {
-            let before = s.values.len();
-            for reading in run.readings.iter().filter(|r| r.kind == *kind) {
-                match reading.value {
-                    Value::Used(v) => s.values.push(v),
-                    _ => s.aside.push((&run.name, reading)),
+        let mut used = BTreeSet::new();
+        for reading in &run.readings {
+            let Some(s) = kinds.get_mut(reading.kind.as_str()) else { continue };
+            match reading.value {
+                Value::Used(v) => {
+                    s.values.push(v);
+                    if used.insert(reading.kind.as_str()) {
+                        s.runs += 1;
+                    }
                 }
+                _ => s.aside.push((&run.name, reading)),
             }
-            s.runs += usize::from(s.values.len() > before);
         }
     }
     kinds
@@ -135,8 +139,8 @@ fn sorted(runs: &[Run]) -> Vec<&Run> {
 }
 
 /// Generate a deterministic Lua module: each run's digest, then for every declared measurement how many readings
-/// count and from how many runs, their least, median, greatest and mean, how many were set aside by reason, and the
-/// first few set aside by name. Readings of kinds not declared stay with the mod's own predictor. A measurement with
+/// count and from how many runs, their least, median, greatest and mean, the exclusion count, and bounded
+/// summaries of the reasons and examples. Readings of kinds not declared stay with the mod's own predictor. A measurement with
 /// no reading that counts gets its counts and no estimate; when none has one, nothing is generated.
 pub fn module(runs: &[Run], declared: &BTreeMap<String, Statistic>) -> Result<String> {
     independent(runs)?;
@@ -171,10 +175,19 @@ pub fn module(runs: &[Run], declared: &BTreeMap<String, Statistic>) -> Result<St
             )?;
         }
         write!(out, " aside = {}, reasons = {{", s.aside.len())?;
-        for (why, count) in s.reasons() {
-            write!(out, " [{}] = {count},", lua_string(why))?;
+        let mut other_reasons = 0;
+        for (i, (why, count)) in s.reasons().into_iter().enumerate() {
+            if i < REASONS {
+                write!(out, " [{}] = {count},", lua_string(why))?;
+            } else {
+                other_reasons += count;
+            }
         }
-        out.push_str(" }, examples = {");
+        out.push_str(" },");
+        if other_reasons != 0 {
+            write!(out, " other_reasons = {other_reasons},")?;
+        }
+        out.push_str(" examples = {");
         for (run, reading) in s.aside.iter().take(EXAMPLES) {
             write!(out, "\n      {{ run = {}, at = {},", lua_string(run), lua_string(&reading.location))?;
             if let Some(v) = reading.value.number() {
@@ -237,6 +250,7 @@ pub(crate) fn mean(v: &[f64]) -> f64 {
 
 /// Generate or verify a mod's Lua module, including modules built with custom Rust extractors.
 /// Check mode only reads. Generation creates missing parent directories and replaces the module whole.
+/// Use [`write_aside_report`] to list all exclusions at an evidence path outside the shipped files.
 pub fn write_module(path: &Path, runs: &[Run], kinds: &BTreeMap<String, Statistic>, check: bool) -> Result<()> {
     ensure!(path.extension().is_some_and(|e| e == "lua"), "calibration module needs a .lua path");
     let text = module(runs, kinds)?;
@@ -250,4 +264,34 @@ pub fn write_module(path: &Path, runs: &[Run], kinds: &BTreeMap<String, Statisti
         crate::lua::write_whole(path, &text)?;
     }
     Ok(())
+}
+
+/// Write a complete companion list for a module produced from the same runs and measurement kinds.
+pub fn write_aside_report(path: &Path, runs: &[Run], kinds: &BTreeMap<String, Statistic>) -> Result<()> {
+    independent(runs)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    write_asides(path, runs, kinds, false)
+}
+
+fn write_asides(path: &Path, runs: &[Run], kinds: &BTreeMap<String, Statistic>, check: bool) -> Result<()> {
+    let mut out = String::new();
+    for run in sorted(runs) {
+        for reading in run.readings().iter().filter(|r| kinds.contains_key(&r.kind)) {
+            let Some(reason) = reading.value.why() else { continue };
+            let entry = serde_json::json!({
+                "run": run.name(), "kind": reading.kind, "at": reading.location,
+                "value": reading.value.number(), "reason": reason,
+            });
+            writeln!(out, "{entry}")?;
+        }
+    }
+    if check {
+        let current = std::fs::read(path).with_context(|| format!("check {}", path.display()))?;
+        ensure!(current == out.as_bytes(), "{} differs from source runs: run stagehand calibrate", path.display());
+        Ok(())
+    } else {
+        crate::lua::write_whole(path, &out)
+    }
 }

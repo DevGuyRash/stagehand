@@ -75,7 +75,11 @@ impl Project {
     pub fn read(root: &Path) -> Result<Project> {
         let path = root.join("stagehand.toml");
         let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
+        Self::parse(&path, &text)
+    }
+
+    pub(crate) fn parse(path: &Path, text: &str) -> Result<Project> {
+        toml::from_str(text).with_context(|| format!("parse {}", path.display()))
     }
 }
 
@@ -152,6 +156,9 @@ fn mod_version(mod_root: &Path) -> Result<String> {
 /// Build the package of the project at `root`: `<out>/<id>-<version>.zip` and `<out>/manifest.json`.
 pub fn build(root: &Path) -> Result<Manifest> {
     let project = Project::read(root)?;
+    if let Some(calibration) = &project.calibrate {
+        calibration.checked_aside(root, &project)?;
+    }
     let source = root.join(&project.mod_.source);
     let id = crate::game::mod_id(&source)?;
     let version = mod_version(&source)?;
