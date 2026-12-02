@@ -1,5 +1,6 @@
 //! `stagehand`: the shared Project Zomboid lab's command.
 
+mod replay;
 mod tune;
 
 use anyhow::Result;
@@ -189,6 +190,8 @@ enum Cmd {
     },
     /// Search the mod's declared decision constants on paired seeded rounds and validate on unseen rounds.
     Tune(tune::Args),
+    /// Replay a session's fixture snapshots in the mod's hermetic simulation.
+    Replay(replay::Args),
     /// The child process `sim` starts under the machine's guard (not for use by hand).
     #[command(hide = true)]
     SimWorker {
@@ -424,6 +427,7 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Selftest { session } => play(&session, &[stagehand::scenario::selftest()]),
         Cmd::Tune(args) => tune::run(args),
         Cmd::Sim { sim: args } => sim(&args),
+        Cmd::Replay(args) => replay::run(args),
         Cmd::SimWorker { spec } => {
             let spec = stagehand::sim::worker::WorkerSpec::read(&spec)?;
             Ok(if stagehand::sim::worker::work(&spec)? { 0 } else { 1 })

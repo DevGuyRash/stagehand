@@ -21,6 +21,9 @@ pub struct Project {
     /// The decision constants the mod lets `stagehand tune` search, if any.
     #[serde(default)]
     pub tune: Option<crate::tune::TuneSection>,
+    /// Fixture events and outcome metrics for replaying game windows.
+    #[serde(default)]
+    pub replay: Option<crate::replay::ReplaySection>,
     /// The mod's unit tests, if it has them.
     #[serde(default)]
     pub unit: Option<crate::unit::UnitSection>,

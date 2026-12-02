@@ -50,6 +50,18 @@ impl EventLog {
     }
 }
 
+/// A fixture field as a number: a number, or an outcome (a boolean, or the text `true` or `false`, as `fields`
+/// keeps a Lua boolean the fixture wrote) as 1 or 0.
+pub fn number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::Bool(b) => Some(f64::from(*b)),
+        Value::String(s) if s == "true" => Some(1.0),
+        Value::String(s) if s == "false" => Some(0.0),
+        _ => None,
+    }
+}
+
 /// The fields of a fixture's `key=value ...` text, values read as numbers where they are numbers.
 pub fn fields(text: &str) -> Map<String, Value> {
     let mut out = Map::new();

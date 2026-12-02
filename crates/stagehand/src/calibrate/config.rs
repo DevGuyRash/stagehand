@@ -29,19 +29,6 @@ pub struct Measurement {
     pub compare: Statistic,
 }
 
-/// A field as a number: a number, or an outcome (a boolean, or the text `true` or `false`, as the fixture's event
-/// log writes a Lua boolean) as 1 or 0.
-fn number(v: &serde_json::Value) -> Option<f64> {
-    use serde_json::Value as J;
-    match v {
-        J::Number(n) => n.as_f64(),
-        J::Bool(b) => Some(f64::from(*b)),
-        J::String(s) if s == "true" => Some(1.0),
-        J::String(s) if s == "false" => Some(0.0),
-        _ => None,
-    }
-}
-
 impl Calibration {
     pub fn read(root: &Path) -> Result<Self> {
         Project::read(root)?.calibrate.context("no [calibrate] in stagehand.toml")
@@ -62,7 +49,7 @@ impl Calibration {
                     if m.event != kind || m.source.as_deref().is_some_and(|s| s != source) {
                         continue;
                     }
-                    let value = match event.get(&m.field).map(number) {
+                    let value = match event.get(&m.field).map(crate::session::events::number) {
                         None => Value::Unreadable(format!("no {}", m.field)),
                         Some(None) => Value::Unreadable(format!("{} is neither a number nor a boolean", m.field)),
                         Some(Some(x)) => match (m.min, m.max) {

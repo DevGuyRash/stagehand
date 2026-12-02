@@ -28,6 +28,7 @@ pub mod game_api;
 pub mod lua;
 pub mod machine;
 pub mod package;
+pub mod replay;
 pub mod scenario;
 pub mod session;
 pub mod sim;

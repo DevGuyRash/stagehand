@@ -967,6 +967,19 @@ pub fn run(o: &Options, config: &Config, worker: Command, note: impl FnMut(&str)
     };
     let baseline_path = o.root.join(&section.baseline);
     let baseline = Baseline::read(&baseline_path)?;
+    run_section(o, config, worker, note, section, baseline, None)
+}
+
+pub(crate) fn run_section(
+    o: &Options,
+    config: &Config,
+    worker: Command,
+    note: impl FnMut(&str),
+    mut section: SimSection,
+    baseline: Option<Baseline>,
+    adapter: Option<&str>,
+) -> Result<Finished> {
+    let baseline_path = o.root.join(&section.baseline);
     let plan = Plan::new(&section, baseline.as_ref(), o)?;
     let other = o.compare.as_deref().map(SimRecord::read).transpose()?;
     let dir = lua::evidence_dir(&o.root, o.evidence.as_deref(), "sim")?;
@@ -991,6 +1004,25 @@ pub fn run(o: &Options, config: &Config, worker: Command, note: impl FnMut(&str)
     let mut roots = lua::project_dirs(&o.root, &section.roots, "[sim] roots")?;
     if let Some(overlay) = &o.overlay {
         roots.insert(0, overlay.canonicalize().with_context(|| format!("open {}", overlay.display()))?);
+    }
+    if let Some(source) = adapter {
+        let search = lua::roots(section.environment, game.as_deref(), &roots);
+        let model = kahlua::runner::module_path(&section.module);
+        let generated = dir.join("modules");
+        std::fs::create_dir(&generated)?;
+        for index in 0u64.. {
+            let name = format!("__stagehand_replay_{index}");
+            let file = format!("{name}.lua");
+            if model.as_deref().and_then(Path::to_str).is_some_and(|m| m.eq_ignore_ascii_case(&file))
+                || search.iter().any(|root| root.join(&file).is_file())
+            {
+                continue;
+            }
+            std::fs::write(generated.join(file), source)?;
+            section.module = name;
+            break;
+        }
+        roots.push(generated.canonicalize()?);
     }
     let limits = Limits::from_config(config)?;
     let workers = lua::workers(o.workers, &limits);
