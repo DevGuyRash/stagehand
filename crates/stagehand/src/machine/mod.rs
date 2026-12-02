@@ -7,6 +7,7 @@ pub mod config;
 pub mod guard;
 pub mod lock;
 pub mod memory;
+pub mod queue;
 
 pub use config::{Config, OnLow};
 pub use guard::{Enforcement, Guarded, Limits, MemoryWatch, Outcome, Stop, Verdict};
@@ -42,12 +43,6 @@ impl Wait {
             OnLow::Fail => Wait::No,
         }
     }
-}
-
-/// The memory a heavy run starts above: the start line, or, for a run that will take `need_gib` itself, that much
-/// above the stop line where that is more.
-fn start_gate(start_above_gib: f64, stop_below_gib: f64, need_gib: f64) -> f64 {
-    start_above_gib.max(stop_below_gib + need_gib)
 }
 
 /// Why a run that needs `need_gib` can never start on this machine: at no time of day (in no window, nor under the
@@ -99,26 +94,16 @@ pub fn start_heavy_needing(
     if let Some(why) = never_fits(config, need_gib) {
         return Ok(Err(NotRun { reason: why }));
     }
+    // A place in line, taken at the first try and kept until the run is let in or gives up.
+    let mut ticket: Option<queue::Ticket> = None;
     loop {
-        let reason = match lock::try_take(config, command)? {
-            Ok(held) => {
-                let now = config.at_minute(held.at);
-                let (start, stop) = (now.memory.start_above_gib, now.memory.stop_below_gib);
-                let gate = start_gate(start, stop, need_gib);
-                let available = probe.available_gib();
-                if available > gate {
-                    return Ok(Ok(held));
-                }
-                drop(held);
-                if gate > start {
-                    format!(
-                        "memory: {available:.1} GiB available; this run needs {need_gib:.1} GiB above the stop line at \
-                         {stop}, so it starts above {gate:.1}"
-                    )
-                } else {
-                    format!("memory: {available:.1} GiB available, a heavy run starts above {start}")
-                }
-            }
+        // Each try waits for the admission lock no longer than the run may still wait.
+        let left = match wait {
+            Wait::Up(max) => max.saturating_sub(started.elapsed()).clamp(Duration::from_millis(100), ADMISSION_TRY),
+            _ => ADMISSION_TRY,
+        };
+        let reason = match lock::try_admit(config, command, need_gib, left, &mut ticket, &mut probe)? {
+            Ok(held) => return Ok(Ok(held)),
             Err(busy) => busy.to_string(),
         };
         let waited = started.elapsed();
@@ -141,14 +126,17 @@ pub fn start_heavy_needing(
     }
 }
 
+/// How long one try waits at most for the admission lock.
+const ADMISSION_TRY: Duration = Duration::from_secs(2);
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn a_run_that_needs_more_than_the_start_line_leaves_waits_for_room_above_the_stop_line() {
         // A session of a 3 GiB server and a 4 GiB client (7 GiB): on 16 GiB the lines are 3.9 and 1.9, so it waits
         // for 8.9; on 64 GiB (16 and 8) the start line already leaves room. A run that says nothing keeps the line.
-        assert!((super::start_gate(3.9, 1.9, 7.0) - 8.9).abs() < 1e-9);
-        assert_eq!(super::start_gate(16.0, 8.0, 7.0), 16.0);
-        assert_eq!(super::start_gate(3.9, 1.9, 0.0), 3.9);
+        assert!((super::lock::start_gate(3.9, 1.9, 7.0) - 8.9).abs() < 1e-9);
+        assert_eq!(super::lock::start_gate(16.0, 8.0, 7.0), 16.0);
+        assert_eq!(super::lock::start_gate(3.9, 1.9, 0.0), 3.9);
     }
 }

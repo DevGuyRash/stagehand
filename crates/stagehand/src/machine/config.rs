@@ -407,18 +407,20 @@ impl Default for Cpu {
     }
 }
 
-/// The machine-wide lock: how many heavy runs at once, and other projects' lock files to honour as well.
+/// The machine-wide lock: how many heavy runs at once, and how long a game session may idle while others wait. (Other
+/// tools share the machine by running under `stagehand hold`, not by lock files of their own.)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Locks {
     pub heavy_slots: u32,
-    /// Lock files other tools take with `flock` (or `LockFileEx`): a heavy run takes them too.
-    pub extra: Vec<PathBuf>,
+    /// A game session that has had no request for this many seconds while another project's run waits in line is
+    /// stopped gently, giving up its slot; 0 never stops one.
+    pub idle_s: u64,
 }
 
 impl Default for Locks {
     fn default() -> Self {
-        Locks { heavy_slots: 1, extra: Vec::new() }
+        Locks { heavy_slots: 1, idle_s: 30 * 60 }
     }
 }
 

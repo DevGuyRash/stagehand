@@ -432,7 +432,19 @@ pub struct Session {
     seq: u64,
     done: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    /// How long `serve` may go without a request while another project waits for a slot (`locks.idle_s`).
+    idle: Option<Duration>,
+    /// The machine's limits, to tell whether every slot is held when the session idles.
+    machine: machine::Config,
     _held: Held,
+}
+
+/// How `serve` ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Served {
+    pub why: String,
+    /// Stopped by the lab for idling while another project waited for its slot: not a failure.
+    pub stopped: bool,
 }
 
 fn wait_until<T>(state: &State, timeout: Duration, mut check: impl FnMut(&Shared) -> Option<T>) -> Result<T> {
@@ -569,6 +581,8 @@ impl Session {
             seq: 0,
             done,
             threads,
+            idle: (config.locks.idle_s > 0).then(|| Duration::from_secs(config.locks.idle_s)),
+            machine: config.clone(),
             _held: held,
         };
         session.record(port)?;
@@ -837,22 +851,51 @@ impl Session {
     }
 
     /// Serve other stagehand processes' requests (`<evidence>/control/*.req`, each `<target> <line>`, target `server`,
-    /// `client<N>`, `console` or `lab`) until a `lab stop`, the guard stops the session, a process ends or the lab is
-    /// interrupted. Answers go to the matching `*.res` as JSON.
-    pub fn serve(&mut self) -> Result<String> {
+    /// `client<N>`, `console` or `lab`) until a `lab stop`, the guard stops the session, a process ends, the lab is
+    /// interrupted, or no request has come for `locks.idle_s` while another project's run waits in line for a slot.
+    /// Answers go to the matching `*.res` as JSON.
+    pub fn serve(&mut self) -> Result<Served> {
         let control = self.dir.join("control");
-        loop {
-            if guard::interrupted() {
-                return Ok("interrupted".into());
-            }
-            if let Err(e) = self.check_alive() {
-                return Ok(e.to_string());
-            }
-            let mut requests: Vec<PathBuf> = std::fs::read_dir(&control)?
+        let project = machine::queue::this_project();
+        let mut idle = self.idle.map(IdleWatch::new);
+        let ended = |why: String, stopped: bool| Ok(Served { why, stopped });
+        let pending = |control: &Path| -> Result<Vec<PathBuf>> {
+            let mut requests: Vec<PathBuf> = std::fs::read_dir(control)?
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| p.extension().is_some_and(|x| x == "req"))
                 .collect();
             requests.sort();
+            Ok(requests)
+        };
+        loop {
+            if guard::interrupted() {
+                return ended("interrupted".into(), false);
+            }
+            if let Err(e) = self.check_alive() {
+                return ended(e.to_string(), false);
+            }
+            let requests = pending(&control)?;
+            // Idle only with nothing asked of it: a request already waiting is served first.
+            if requests.is_empty()
+                && let Some(watch) = idle.as_mut()
+                && watch.due(Instant::now())
+            {
+                match machine::lock::wanted_by_another(&self.machine, &project) {
+                    Ok(Some(next)) => {
+                        let why = idle_stop(watch.idle, &next);
+                        self.log.emit("lab", "idle-stop", json!({ "reason": why, "idle_s": watch.idle.as_secs() }));
+                        // A request that came meanwhile is answered rather than left to time out.
+                        for path in pending(&control)? {
+                            write_answer(&path, false, &format!("the session ended: {why}"));
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        return ended(why, true);
+                    }
+                    Ok(None) => {}
+                    // Never stopped on a guess: the line could not be read this time.
+                    Err(e) => self.log.emit("lab", "idle-look-failed", json!({ "error": format!("{e:#}") })),
+                }
+            }
             for path in requests {
                 // Claimed before it is carried out: a sender that gives up waiting can then tell it was started.
                 let running = path.with_extension("run");
@@ -865,7 +908,7 @@ impl Session {
                 let answer = match (target, line) {
                     ("lab", "stop") => {
                         write_answer(&path, true, "stopping");
-                        return Ok("stopped on request".into());
+                        return ended("stopped on request".into(), false);
                     }
                     ("lab", l) if l.starts_with("speed ") => match l[6..].trim().parse::<u64>() {
                         Ok(n) => self.speed(n).map(|a| (a.ok, a.result)),
@@ -884,10 +927,55 @@ impl Session {
                     Ok((ok, result)) => write_answer(&path, ok, &result),
                     Err(e) => write_answer(&path, false, &format!("{e:#}")),
                 }
+                // Quiet is counted from when a request is done, not from when it came.
+                if let Some(watch) = idle.as_mut() {
+                    watch.busy(Instant::now());
+                }
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// When an idle session looks whether another project wants its slot: once it has been quiet for `idle` since its last
+/// request was done, and then every few seconds.
+struct IdleWatch {
+    idle: Duration,
+    quiet_since: Instant,
+    looked: Option<Instant>,
+}
+
+impl IdleWatch {
+    const EVERY: Duration = Duration::from_secs(5);
+
+    fn new(idle: Duration) -> IdleWatch {
+        IdleWatch { idle, quiet_since: Instant::now(), looked: None }
+    }
+
+    fn busy(&mut self, now: Instant) {
+        self.quiet_since = now;
+        self.looked = None;
+    }
+
+    fn due(&mut self, now: Instant) -> bool {
+        let due = now.duration_since(self.quiet_since) >= self.idle
+            && self.looked.is_none_or(|at| now.duration_since(at) >= Self::EVERY);
+        if due {
+            self.looked = Some(now);
+        }
+        due
+    }
+}
+
+/// Why a session quiet for `idle` gives up its slot to `next`.
+fn idle_stop(idle: Duration, next: &machine::queue::Waiter) -> String {
+    format!(
+        "idle: no request for {} min while pid {} ({}) of {} waited for a slot",
+        idle.as_secs() / 60,
+        next.pid,
+        next.program,
+        next.project.name
+    )
 }
 
 fn write_answer(request: &Path, ok: bool, result: &str) {
@@ -1089,6 +1177,20 @@ pub fn stop_recorded(dir: &Path) -> Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_session_looks_once_quiet_for_its_time_since_its_last_request_was_done() {
+        let start = Instant::now();
+        let mut watch = IdleWatch { idle: Duration::from_secs(60), quiet_since: start, looked: None };
+        assert!(!watch.due(start + Duration::from_secs(59)));
+        assert!(watch.due(start + Duration::from_secs(60)));
+        assert!(!watch.due(start + Duration::from_secs(62)), "then every five seconds");
+        assert!(watch.due(start + Duration::from_secs(65)));
+        // A request that took 90 s and ended at 155 s starts the quiet anew.
+        watch.busy(start + Duration::from_secs(155));
+        assert!(!watch.due(start + Duration::from_secs(156)));
+        assert!(watch.due(start + Duration::from_secs(215)));
+    }
 
     #[test]
     fn the_games_own_give_up_while_loading_is_fatal_and_an_answer_is_heard() {

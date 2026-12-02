@@ -3,7 +3,7 @@
 mod replay;
 mod tune;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use stagehand::machine::{self, Config, Limits, Outcome, Wait, guard, lock, memory};
 use std::path::PathBuf;
@@ -56,6 +56,19 @@ enum Cmd {
         /// Show the limits as this profile sets them.
         #[arg(long)]
         profile: Option<String>,
+    },
+    /// Pause a project's heavy runs: those waiting keep their place in line but are passed over, and new ones wait,
+    /// until `stagehand resume`. Its running runs go on.
+    Pause {
+        /// A folder of the project (by default the current one); every worktree of a repository is one project.
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Let a paused project's heavy runs go again.
+    Resume {
+        /// A folder of the project (by default the current one).
+        #[arg(long)]
+        project: Option<PathBuf>,
     },
     /// Build a mod's Workshop package from its stagehand.toml: only what the allowlist says it ships, zipped the same
     /// way every time, with manifest.json listing every file's SHA-256.
@@ -383,6 +396,24 @@ fn run(cli: Cli) -> Result<i32> {
             hold(profile.as_deref(), light, no_wait, wait_max, deadline, needs_gib, &command)
         }
         Cmd::Status { profile } => status(profile.as_deref()),
+        Cmd::Pause { project } => {
+            let project = project_named(project)?;
+            lock::pause(&project)?;
+            println!(
+                "paused {}: its waiting heavy runs keep their place but let others go first, until `stagehand resume`",
+                project.name
+            );
+            Ok(0)
+        }
+        Cmd::Resume { project } => {
+            let project = project_named(project)?;
+            if lock::resume(&project)? {
+                println!("resumed {}", project.name);
+            } else {
+                println!("{} was not paused", project.name);
+            }
+            Ok(0)
+        }
         Cmd::Session { session } => {
             let mut s = match start_session(&session)? {
                 Ok(s) => s,
@@ -393,9 +424,14 @@ fn run(cli: Cli) -> Result<i32> {
                 s.dir.display(),
                 s.dir.display()
             );
-            let why = s.serve()?;
-            eprintln!("stagehand: session ending ({why})");
-            Ok(0)
+            let served = s.serve()?;
+            if served.stopped {
+                eprintln!("stagehand: STOPPED ({})", served.why);
+                Ok(TEMPFAIL)
+            } else {
+                eprintln!("stagehand: session ending ({})", served.why);
+                Ok(0)
+            }
         }
         Cmd::Send { evidence, target, line, timeout } => {
             let (ok, result) =
@@ -588,12 +624,7 @@ fn hold(
         };
         let need = needs_gib.unwrap_or(0.0);
         match machine::start_heavy_needing(&config, &line, need, wait, |note| eprintln!("stagehand: {note}"))? {
-            Ok(held) => {
-                for path in &held.missing {
-                    eprintln!("stagehand: note: extra lock {} does not exist; not held", path.display());
-                }
-                Some(held)
-            }
+            Ok(held) => Some(held),
             Err(not_run) => {
                 eprintln!("stagehand: NOT RUN ({not_run})");
                 return Ok(TEMPFAIL);
@@ -734,6 +765,15 @@ fn unit(a: &UnitArgs) -> Result<i32> {
     })
 }
 
+/// The project a folder belongs to (by default the current folder's).
+fn project_named(folder: Option<PathBuf>) -> Result<machine::queue::Project> {
+    let folder = match folder {
+        Some(f) => f.canonicalize().with_context(|| format!("no folder {}", f.display()))?,
+        None => std::env::current_dir()?,
+    };
+    Ok(machine::queue::project_of(&folder))
+}
+
 fn status(profile: Option<&str>) -> Result<i32> {
     let (machine, source) = Config::load()?;
     let config = match profile {
@@ -805,15 +845,19 @@ fn status(profile: Option<&str>) -> Result<i32> {
     );
     println!("lock folder: {}", lock::run_dir().display());
     println!("heavy runs at a time: {}", now.locks.heavy_slots);
-    let state = lock::state(&now.locks)?;
-    for (slot, held) in &state.slots {
+    // One look under the admission lock: the slots, the line and the paused projects as they were at one moment.
+    let look = lock::look(&config)?;
+    for (slot, held) in &look.slots {
         match held {
             None => println!("heavy slot {slot}: free"),
             Some(holder) => println!(
                 "heavy slot {slot}: held{}{}",
-                holder.as_ref().map(|h| format!(" by pid {} ({}) in {}", h.pid, h.command, h.cwd)).unwrap_or_default(),
-                // A run keeps the slot it was admitted to when a window closes, and counts until it ends.
-                if *slot >= now.locks.heavy_slots {
+                holder
+                    .as_ref()
+                    .map(|h| format!(" by pid {} ({}) of {}", h.pid, h.program, h.project))
+                    .unwrap_or_default(),
+                // A run keeps the slot it was let into when a window closes, and counts until it ends.
+                if *slot >= look.heavy_slots {
                     " (beyond the slots of this time; it counts until it ends)"
                 } else {
                     ""
@@ -821,21 +865,52 @@ fn status(profile: Option<&str>) -> Result<i32> {
             ),
         }
     }
-    let busy = state.extra.iter().find(|(_, what)| *what == "held by another tool");
-    println!(
-        "heavy run now: {}",
-        if state.held() >= now.locks.heavy_slots as usize {
-            format!("would wait (every heavy slot is held: {} of {})", state.held(), now.locks.heavy_slots)
-        } else if let Some((path, _)) = busy {
-            format!("would wait ({} is held by another tool)", path.display())
-        } else if available > m.start_above_gib {
-            "could start".to_string()
+    let project = machine::queue::this_project();
+    println!("heavy run now (from {}): {}", project.name, look.verdict(&project, m.start_above_gib));
+    let waited = |since: u64| {
+        let s = look.now_unix.saturating_sub(since);
+        if s >= 120 { format!("{} min", s / 60) } else { format!("{s} s") }
+    };
+    let state = |w: &machine::queue::Waiter| {
+        if !w.fresh(look.now_unix) {
+            " (not trying: stopped or hung?)".to_string()
+        } else if !w.could_start(look.available_gib, look.now_unix) {
+            format!(" (needs {:.1} GiB)", w.wants_gib)
         } else {
-            format!("would wait ({available:.1} GiB is not above {})", m.start_above_gib)
+            String::new()
         }
-    );
-    for (path, what) in &state.extra {
-        println!("extra lock {}: {what}", path.display());
+    };
+    if look.line.waiting.is_empty() && look.line.passed_over.is_empty() {
+        println!("line: no heavy run waiting");
+    }
+    for (i, w) in look.line.waiting.iter().enumerate() {
+        println!(
+            "line {}: pid {} ({}) of {}, waiting {}{}",
+            i + 1,
+            w.pid,
+            w.program,
+            w.project.name,
+            waited(w.since_unix),
+            state(w)
+        );
+    }
+    for w in &look.line.passed_over {
+        println!(
+            "line (paused): pid {} ({}) of {}, waiting {}",
+            w.pid,
+            w.program,
+            w.project.name,
+            waited(w.since_unix)
+        );
+    }
+    for p in &look.paused {
+        println!("paused: {} for {}", p.project.name, waited(p.since_unix));
+    }
+    if now.locks.idle_s > 0 {
+        println!(
+            "idle sessions: a session with no request for {} min gives up its slot when another project waits",
+            now.locks.idle_s / 60
+        );
     }
     for (name, p) in &machine.profiles {
         println!("profile {name}: {}", p.summary());

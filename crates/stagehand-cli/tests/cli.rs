@@ -77,6 +77,82 @@ impl Lab {
         self.cmd().args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
     }
 
+    /// A project of its own (a repository) in the lab's folder, by the path it is known by (resolved: macOS's
+    /// temporary folder is a link).
+    fn project(&self, name: &str) -> PathBuf {
+        let dir = self.path(name);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    /// Wait until `status` lists the run `pid` in line, and give its line.
+    fn in_line(&self, pid: u32) -> String {
+        let needle = format!(": pid {pid} (");
+        wait_for(
+            || {
+                let stdout = self.status_on(8);
+                stdout.lines().find(|l| l.starts_with("line") && l.contains(&needle)).map(str::to_string)
+            },
+            Duration::from_secs(15),
+        )
+        .unwrap_or_else(|| panic!("pid {pid} never in line:\n{}", self.status_on(8)))
+    }
+
+    /// Start stagehand in `dir`, as that project's lab would.
+    fn spawn_in(&self, dir: &Path, args: &[&str]) -> Child {
+        self.cmd().current_dir(dir).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    }
+
+    fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
+        self.cmd().current_dir(dir).args(args).output().unwrap()
+    }
+
+    /// Hold the one heavy slot from a project of its own until `release` is called with what this returns.
+    fn hold_slot(&self) -> (Child, u32) {
+        let holder = self.project("holder");
+        let child =
+            self.spawn_in(&holder, &["hold", "--", "sh", "-c", "echo $$ > ../held; while :; do sleep 0.1; done"]);
+        let pid = self.pid("held");
+        (child, pid)
+    }
+
+    fn release((child, pid): (Child, u32)) {
+        Command::new("kill").arg(pid.to_string()).status().unwrap();
+        let _ = finish(child, Duration::from_secs(30));
+    }
+
+    /// Queue a heavy run in `dir` that writes `name` to the lab's `order` file once let in; it is in line on return.
+    fn queue(&self, dir: &Path, name: &str) -> Child {
+        self.queue_with(dir, name, &[])
+    }
+
+    fn queue_with(&self, dir: &Path, name: &str, flags: &[&str]) -> Child {
+        let line = format!("echo {name} >> {}", self.path("order").display());
+        let mut args = vec!["hold", "--wait-max", "90"];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&["--", "sh", "-c", &line]);
+        let child = self.spawn_in(dir, &args);
+        self.in_line(child.id());
+        child
+    }
+
+    /// Queue a heavy run in `dir` that, let in, writes `name` to the lab's `order` file and holds its slot until
+    /// `release`d.
+    fn queue_holding(&self, dir: &Path, name: &str) -> (Child, String) {
+        let line = format!(
+            "echo {name} >> {}; echo $$ > {}; while :; do sleep 0.1; done",
+            self.path("order").display(),
+            self.path(&format!("{name}.pid")).display()
+        );
+        let child = self.spawn_in(dir, &["hold", "--wait-max", "90", "--", "sh", "-c", &line]);
+        self.in_line(child.id());
+        (child, format!("{name}.pid"))
+    }
+
+    fn order(&self) -> String {
+        std::fs::read_to_string(self.path("order")).unwrap_or_default()
+    }
+
     /// The pid a run wrote to `name`, once it has.
     fn pid(&self, name: &str) -> u32 {
         let path = self.path(name);
@@ -305,11 +381,11 @@ fn one_heavy_run_at_a_time_while_light_runs_go_on() {
     assert!(wait_for(|| holder.exists().then_some(()), Duration::from_secs(10)).is_some());
     let out = lab.run(&["hold", "--no-wait", "--", "true"]);
     assert_eq!(out.status.code(), Some(75));
-    let expected = format!("NOT RUN (every heavy slot is held: pid {} (sleep 3))", first.id());
+    let expected = format!("NOT RUN (every heavy slot is held (1 of 1): pid {} (sleep) of ", first.id());
     assert!(text(&out.stderr).contains(&expected), "{}", text(&out.stderr));
     let status = lab.run(&["status"]);
     assert!(
-        text(&status.stdout).contains(&format!("heavy slot 0: held by pid {} (sleep 3)", first.id())),
+        text(&status.stdout).contains(&format!("heavy slot 0: held by pid {} (sleep) of ", first.id())),
         "{}",
         text(&status.stdout)
     );
@@ -320,42 +396,6 @@ fn one_heavy_run_at_a_time_while_light_runs_go_on() {
     let (first, _) = finish(first, Duration::from_secs(30));
     assert_eq!(first.status.code(), Some(0));
     assert!(!holder.exists(), "the holder's note is removed with its slot");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn another_tools_lock_file_is_honoured() {
-    let lab = Lab::quick(20.0);
-    let theirs = lab.path("heavy.lock");
-    std::fs::write(&theirs, "").unwrap();
-    let missing = lab.path("absent.lock");
-    std::fs::write(
-        lab.path("machine.toml"),
-        format!(
-            "{QUICK}\n[locks]\nextra = [{:?}, {:?}]\n",
-            theirs.display().to_string(),
-            missing.display().to_string()
-        ),
-    )
-    .unwrap();
-    // As another tool takes its own lock file: with flock(1).
-    let mut other = Command::new("flock").arg(&theirs).args(["sleep", "2"]).spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    let out = lab.run(&["hold", "--no-wait", "--", "true"]);
-    assert_eq!(out.status.code(), Some(75));
-    assert!(
-        text(&out.stderr).contains(&format!("{} is held by another tool", theirs.display())),
-        "{}",
-        text(&out.stderr)
-    );
-    other.wait().unwrap();
-    let out = lab.run(&["hold", "--no-wait", "--", "true"]);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    assert!(
-        text(&out.stderr).contains(&format!("extra lock {} does not exist; not held", missing.display())),
-        "{}",
-        text(&out.stderr)
-    );
 }
 
 #[cfg(target_os = "linux")]
@@ -388,7 +428,7 @@ fn status_says_why_a_heavy_run_would_wait() {
         format!("config: {}", lab.path("machine.toml").display()),
         "machine: 64.0 GiB of memory, 8 CPUs this process may use (0-7)".into(),
         "memory: 10.0 GiB available; heavy runs start above 16, everything is stopped below 8 and killed below 5.3; per-run cap none".into(),
-        "heavy run now: would wait (10.0 GiB is not above 16)".into(),
+        "): would wait (10.0 GiB is not above 16)".into(),
         "cpu: cores quarter (6-7), nice 19".into(),
         "heavy runs at a time: 1".into(),
         "heavy slot 0: free".into(),
@@ -409,7 +449,7 @@ fn the_defaults_are_made_from_the_machine_and_the_file_overrides_them() {
     for line in [
         "machine: 8.0 GiB of memory, 2 CPUs this process may use (0-1)",
         "heavy runs start above 2, everything is stopped below 1 and killed below 0.7",
-        "heavy run now: could start",
+        "): could start",
         "cpu: cores quarter (0-1), nice 19",
     ] {
         assert!(stdout.contains(line), "missing `{line}` in\n{stdout}");
@@ -491,14 +531,14 @@ fn a_window_of_the_schedule_holds_its_limits_while_it_lasts() {
     assert_ne!(out.status.code(), Some(75), "{}", text(&out.stderr));
     let out = lab.run(&["hold", "--no-wait", "--", "true"]);
     assert_eq!(out.status.code(), Some(75));
-    assert!(text(&out.stderr).contains("NOT RUN (every heavy slot is held: pid"), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("NOT RUN (every heavy slot is held (1 of 1): pid"), "{}", text(&out.stderr));
     let stdout = lab.status_on(8);
     for line in [
         "now (10:00 rehearsed): in no window, the machine's own limits",
         "heavy runs at a time: 1",
         "heavy slot 0: free",
         "(beyond the slots of this time; it counts until it ends)",
-        "heavy run now: would wait (every heavy slot is held: 1 of 1)",
+        "): would wait (every heavy slot is held: 1 of 1)",
     ] {
         assert!(stdout.contains(line), "missing `{line}` in\n{stdout}");
     }
@@ -516,31 +556,6 @@ fn a_window_of_the_schedule_holds_its_limits_while_it_lasts() {
     assert!(stderr.contains("STOPPED (memory: 4.5 GiB available, below 8)"), "{stderr}");
     assert!(!stderr.contains("killed at once"), "{stderr}");
     assert!(all_gone(&[night_pid]));
-}
-
-#[cfg(unix)]
-#[test]
-fn stagehands_runs_share_another_tools_lock_while_that_tool_is_kept_out() {
-    let lab = Lab::quick(20.0);
-    let tool = lab.path("tool.lock");
-    std::fs::write(&tool, "").unwrap();
-    std::fs::write(lab.path("machine.toml"), format!("{QUICK}[locks]\nheavy_slots = 2\nextra = [{:?}]\n", tool))
-        .unwrap();
-    let first = lab.spawn(&["hold", "--", "sh", "-c", "echo $$ > first; while :; do sleep 0.1; done"]);
-    let first_pid = lab.pid("first");
-    let out = lab.run(&["hold", "--no-wait", "--", "true"]);
-    assert_eq!(out.status.code(), Some(0), "two slots and a shared lock: both go\n{}", text(&out.stderr));
-    // The other tool, taking its file exclusively, waits for stagehand's run.
-    let file = std::fs::File::open(&tool).unwrap();
-    assert!(file.try_lock().is_err(), "the tool is kept out while a stagehand run holds its lock");
-    Command::new("kill").arg(first_pid.to_string()).status().unwrap();
-    let _ = finish(first, Duration::from_secs(30));
-    // And stagehand's runs wait for the tool.
-    file.lock().unwrap();
-    let out = lab.run(&["hold", "--no-wait", "--", "true"]);
-    assert_eq!(out.status.code(), Some(75));
-    assert!(text(&out.stderr).contains("is held by another tool"), "{}", text(&out.stderr));
-    assert!(lab.status_on(8).contains("heavy run now: would wait ("), "status sees the tool");
 }
 
 #[cfg(target_os = "linux")]
@@ -622,6 +637,145 @@ fn a_schedule_read_in_no_known_time_zone_does_not_apply() {
     let stdout = text(&out.stdout);
     assert!(stdout.contains(" UTC): in the window "), "{stdout}");
     assert!(stdout.contains("heavy runs at a time: 2"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn projects_take_turns_in_line_so_none_crowds_out_the_others() {
+    let lab = Lab::quick(20.0);
+    let (a, b) = (lab.project("a"), lab.project("b"));
+    let held = lab.hold_slot();
+    let a1 = lab.queue(&a, "a1");
+    let a2 = lab.queue(&a, "a2");
+    let b1 = lab.queue(&b, "b1");
+    // Project a queued two runs before b queued one: one of a's, then b's, then a's other.
+    for (n, (run, project)) in [(&a1, &a), (&b1, &b), (&a2, &a)].into_iter().enumerate() {
+        let line = lab.in_line(run.id());
+        assert!(line.starts_with(&format!("line {}: ", n + 1)), "{line}");
+        assert!(line.contains(&format!(") of {}, waiting ", project.display())), "{line}");
+    }
+    Lab::release(held);
+    for run in [a1, b1, a2] {
+        let (out, _) = finish(run, Duration::from_secs(60));
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    }
+    assert_eq!(lab.order(), "a1\nb1\na2\n");
+    assert!(lab.status_on(8).contains("line: no heavy run waiting"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_paused_project_keeps_its_place_but_lets_the_others_go_first() {
+    let lab = Lab::quick(20.0);
+    let (a, b) = (lab.project("a"), lab.project("b"));
+    let held = lab.hold_slot();
+    let mut a1 = lab.queue(&a, "a1");
+    let out = lab.run_in(&a.join(".git"), &["pause"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains(&format!("paused {}", a.display())), "{}", text(&out.stdout));
+    let (b1, b1_pid) = lab.queue_holding(&b, "b1");
+    let b2 = lab.queue(&b, "b2");
+    let stdout = lab.status_on(8);
+    for line in [
+        format!("line 1: pid {} (", b1.id()),
+        format!("line (paused): pid {} (", a1.id()),
+        format!("paused: {} for", a.display()),
+    ] {
+        assert!(stdout.contains(&line), "missing `{line}` in\n{stdout}");
+    }
+    // A paused project's new run waits too, and says why.
+    let out = lab.run_in(&a, &["hold", "--no-wait", "--", "true"]);
+    assert_eq!(out.status.code(), Some(75));
+    assert!(text(&out.stderr).contains(&format!("{} is paused", a.display())), "{}", text(&out.stderr));
+
+    // With a paused, b1 goes first and holds the slot; a1 waits.
+    Lab::release(held);
+    let b1_pid = lab.pid(&b1_pid);
+    assert!(a1.try_wait().unwrap().is_none(), "paused, a1 waits");
+    // Resumed, a keeps the place it had: it began waiting before b2, and b was just served, so a1 goes before b2.
+    let out = lab.run(&["resume", "--project", a.to_str().unwrap()]);
+    assert!(text(&out.stdout).contains(&format!("resumed {}", a.display())), "{}", text(&out.stdout));
+    assert!(lab.in_line(a1.id()).starts_with("line 1: "));
+    Lab::release((b1, b1_pid));
+    for run in [a1, b2] {
+        let (out, _) = finish(run, Duration::from_secs(60));
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    }
+    assert_eq!(lab.order(), "b1\na1\nb2\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_waiter_that_dies_leaves_the_line_by_itself() {
+    let lab = Lab::quick(20.0);
+    let (a, b) = (lab.project("a"), lab.project("b"));
+    let held = lab.hold_slot();
+    let mut a1 = lab.queue(&a, "a1");
+    let b1 = lab.queue(&b, "b1");
+    let a1_pid = a1.id();
+    a1.kill().unwrap();
+    let _ = a1.wait();
+    let gone_from_line =
+        wait_for(|| (!lab.status_on(8).contains(&format!(": pid {a1_pid} ("))).then_some(()), Duration::from_secs(10));
+    assert!(gone_from_line.is_some(), "a dead waiter's ticket is cleared:\n{}", lab.status_on(8));
+    Lab::release(held);
+    let (out, took) = finish(b1, Duration::from_secs(30));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(lab.order(), "b1\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_waiter_that_could_not_start_now_lets_the_next_one_go() {
+    // a1 needs 30 GiB above the stop line of 8 (38 in all) with 20 available: it keeps its place, and b1 behind it,
+    // which needs only the start line of 16, takes the slot.
+    let lab = Lab::quick(20.0);
+    let (a, b) = (lab.project("a"), lab.project("b"));
+    let held = lab.hold_slot();
+    let mut a1 = lab.queue_with(&a, "a1", &["--needs-gib", "30"]);
+    let b1 = lab.queue(&b, "b1");
+    Lab::release(held);
+    let (out, _) = finish(b1, Duration::from_secs(30));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let line = lab.in_line(a1.id());
+    assert!(line.starts_with("line 1: ") && line.ends_with("(needs 38.0 GiB)"), "{line}");
+    assert!(a1.try_wait().unwrap().is_none());
+    lab.set_available(40.0);
+    let (out, _) = finish(a1, Duration::from_secs(30));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(lab.order(), "b1\na1\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stopped_waiter_keeps_its_place_but_holds_no_one_up() {
+    let lab = Lab::quick(20.0);
+    let (a, b) = (lab.project("a"), lab.project("b"));
+    let held = lab.hold_slot();
+    let a1 = lab.queue(&a, "a1");
+    let b1 = lab.queue(&b, "b1");
+    // Stopped (as Ctrl-Z stops it), a1 tries no more: after a few seconds b1 goes past it.
+    Command::new("kill").args(["-STOP", &a1.id().to_string()]).status().unwrap();
+    Lab::release(held);
+    let (out, took) = finish(b1, Duration::from_secs(40));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(took < Duration::from_secs(30), "{took:?}");
+    assert!(lab.in_line(a1.id()).ends_with("(not trying: stopped or hung?)"));
+    // Continued, it takes its turn.
+    Command::new("kill").args(["-CONT", &a1.id().to_string()]).status().unwrap();
+    let (out, _) = finish(a1, Duration::from_secs(30));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(lab.order(), "b1\na1\n");
+}
+
+#[test]
+fn a_lock_file_of_another_tool_is_no_longer_named_in_the_machines_file() {
+    // Other tools share the machine by running under `stagehand hold`: a file still naming one is refused, saying so.
+    let lab = Lab::new("[locks]\nextra = [\"/some/heavy.lock\"]\n", 20.0);
+    let out = lab.run(&["status"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("unknown field `extra`"), "{}", text(&out.stderr));
 }
 
 #[test]
