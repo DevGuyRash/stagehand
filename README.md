@@ -195,7 +195,7 @@ The module is Lua 5.1 that the game's Kahlua reads alike: a float as the double 
 
 A session is the game's own dedicated server and any number of headless clients on loopback. Each process has a private X display, its own cache, free ports and a random admin password. The lab's fixture mod (`StagehandLab`, carried in the binary) is loaded beside the mods under test. A session is a heavy run: it waits for a heavy slot and for memory, and the guard watches all of its processes together. It needs Linux with `Xvfb` and `xdotool`, a local install of the game, and the game's terms accepted once in your own game. The lab copies that recorded acceptance and never accepts terms itself.
 
-- `stagehand session --evidence .lab/run1 [--mod <dir>]... [--clients N] [--profile <name>]` starts a session and keeps it until `stagehand stop`, Ctrl-C or the guard ends it. Other options:
+- `stagehand session --evidence .lab/run1 [--mod <dir>]... [--clients N] [--profile <name>]` starts a session and keeps it until `stagehand stop`, Ctrl-C or the guard ends it, or it gives up its slot after `locks.idle_s` without a request while another project waits (see [Waiting in line](#waiting-in-line)). Other options:
   - `--window WxH`: the clients' window, which may be smaller than the game's options allow.
   - `--software-gl`: Mesa on the lab's own cores, off the graphics card.
   - `--debug`: the game's `-debug` flag.

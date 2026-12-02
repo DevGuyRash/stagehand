@@ -1047,7 +1047,7 @@ pub(crate) fn run_section(
         roots.push(generated.canonicalize()?);
     }
     let wait = o.wait;
-    let held = match machine::start_heavy(config, "stagehand sim", wait, note)? {
+    let held = match machine::start_heavy(config, "sim", wait, note)? {
         Ok(held) => held,
         Err(why) => return not_run(report, why.reason),
     };

@@ -146,7 +146,7 @@ const ADMISSION_LOOK: Duration = Duration::from_secs(5);
 /// note beside it. It is tried for up to `within`, and given up on at once when the lab is interrupted: `None` then.
 /// A stagehand stopped while it holds it (Ctrl-Z) holds every other up until it is continued or ended, which the
 /// others then say, naming it.
-fn admission(dir: &Path, within: Duration) -> Result<Option<File>> {
+fn admission(dir: &Path, within: Duration) -> Result<Option<Admission>> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let path = dir.join("admission.lock");
     let file = OpenOptions::new()
@@ -158,8 +158,9 @@ fn admission(dir: &Path, within: Duration) -> Result<Option<File>> {
     let until = Instant::now() + within;
     loop {
         if try_hold(&file).with_context(|| format!("lock {}", path.display()))? {
-            let _ = std::fs::write(dir.join("admission.holder"), format!("{}\n", std::process::id()));
-            return Ok(Some(file));
+            let note = dir.join("admission.holder");
+            let _ = std::fs::write(&note, format!("{}\n", std::process::id()));
+            return Ok(Some(Admission { note, _file: file }));
         }
         if super::guard::interrupted() || Instant::now() >= until {
             return Ok(None);
@@ -168,12 +169,25 @@ fn admission(dir: &Path, within: Duration) -> Result<Option<File>> {
     }
 }
 
+/// The admission lock, held; its holder's note goes with it (before the lock is let go), so a note never names a
+/// holder that has let go.
+struct Admission {
+    note: PathBuf,
+    _file: File,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.note);
+    }
+}
+
 /// Who holds the admission lock, as its note says.
 fn admission_holder(dir: &Path) -> Option<u32> {
     std::fs::read_to_string(dir.join("admission.holder")).ok()?.trim().parse().ok()
 }
 
-fn admission_or_error(dir: &Path) -> Result<File> {
+fn admission_or_error(dir: &Path) -> Result<Admission> {
     admission(dir, ADMISSION_LOOK)?
         .ok_or_else(|| anyhow::anyhow!("{}", Busy::Admission { holder: admission_holder(dir) }))
 }
@@ -372,7 +386,8 @@ pub fn try_admit(
             std::fs::write(&note, serde_json::to_string(&holder)? + "\n")
                 .with_context(|| format!("write {}", note.display()))?;
             let mine = me.waiter.seq;
-            let waiting: Vec<Waiter> = moment.line.waiting.iter().filter(|w| w.seq != mine).cloned().collect();
+            let waiting: Vec<Waiter> =
+                moment.line.waiting.iter().chain(&moment.line.passed_over).filter(|w| w.seq != mine).cloned().collect();
             counters.serve(&me.waiter.project.id, &waiting);
             counters.write(&dir)?;
             *ticket = None;
@@ -436,10 +451,18 @@ pub fn look(config: &Config) -> Result<Look> {
         None => "could start".to_string(),
         Some((_, busy)) => format!("would wait ({busy})"),
     };
-    let waiting = moment
-        .line
-        .waiting
+    // In the order slots would go: those that could start now, as admission would serve them, then the rest in turn.
+    let first = moment.line.eligible(
+        &moment.counters.served,
+        |w| gate_of(config, moment.at, w),
+        moment.available,
+        moment.now_unix,
+        None,
+    );
+    let rest = moment.line.waiting.iter().filter(|w| !first.iter().any(|f| f.seq == w.seq));
+    let waiting = first
         .iter()
+        .chain(rest)
         .map(|w| {
             let gate_gib = gate_of(config, moment.at, w);
             Shown {
@@ -528,9 +551,11 @@ fn wanted_by_another_in(
 ) -> Result<Option<(Waiter, Releasing)>> {
     let dir = dir.to_path_buf();
     let Some(_admission) = admission(&dir, ADMISSION_TRY)? else { return Ok(None) };
+    // The slots being given up are counted before the slots held: a session lets its slot go before its note, so a
+    // session that ends between the two counts is never counted as holding a slot it is no longer giving up.
+    let giving = releasing_now(&dir)?;
     let mut moment = Moment::read(&dir, config, queue::scan(&dir)?, &mut Probe::new())?;
     let held = moment.held().len();
-    let giving = releasing_now(&dir)?;
     if held.saturating_sub(giving) != moment.now.locks.heavy_slots as usize {
         return Ok(None);
     }

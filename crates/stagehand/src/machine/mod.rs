@@ -97,7 +97,7 @@ pub fn start_heavy_needing(
     // A place in line, taken at the first try and kept until the run is let in or gives up.
     let mut ticket: Option<queue::Ticket> = None;
     let until = match wait {
-        Wait::Up(max) => Some(started + max),
+        Wait::Up(max) => started.checked_add(max),
         _ => None,
     };
     loop {

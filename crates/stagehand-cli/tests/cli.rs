@@ -755,6 +755,10 @@ fn a_stopped_waiter_keeps_its_place_but_holds_no_one_up() {
     impl Drop for Stopped {
         fn drop(&mut self) {
             let _ = Command::new("kill").args(["-CONT", &self.0.to_string()]).status();
+            // Ended too when the test fails, so nothing of it is left behind.
+            if std::thread::panicking() {
+                let _ = Command::new("kill").arg(self.0.to_string()).status();
+            }
         }
     }
     let lab = Lab::quick(20.0);

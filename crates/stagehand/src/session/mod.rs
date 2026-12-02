@@ -504,11 +504,10 @@ impl Session {
         // The session's JVMs take their heaps as they get going: it starts only with room for them above the stop line.
         let need_gib =
             (f64::from(spec.server_heap_mb) + f64::from(spec.clients) * f64::from(spec.client_heap_mb)) / 1024.0;
-        let held =
-            match machine::start_heavy_needing(config, &format!("session {}", dir.display()), need_gib, wait, note)? {
-                Ok(held) => held,
-                Err(not_run) => return Ok(Err(not_run)),
-            };
+        let held = match machine::start_heavy_needing(config, "session", need_gib, wait, note)? {
+            Ok(held) => held,
+            Err(not_run) => return Ok(Err(not_run)),
+        };
         std::fs::create_dir_all(dir.join("control"))?;
         let dir = dir.canonicalize()?;
         let log = Arc::new(EventLog::create(&dir.join("events.jsonl"))?);
@@ -890,8 +889,8 @@ impl Session {
                         // Closed first, then looked at once more: a request that came before the close is served (and
                         // the session stays), one sent after it is refused at once by its sender (`request`).
                         let closed = control.join("closed");
-                        let _ = std::fs::write(&closed, &why);
-                        if pending(&control)?.is_empty() {
+                        // A session that cannot say it is closing stays: a late request would wait for nothing.
+                        if std::fs::write(&closed, &why).is_ok() && pending(&control)?.is_empty() {
                             self.log.emit("lab", "idle-stop", json!({ "reason": why, "idle_s": watch.idle.as_secs() }));
                             self.releasing = Some(releasing);
                             return ended(why, true);

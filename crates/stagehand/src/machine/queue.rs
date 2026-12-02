@@ -95,10 +95,11 @@ impl Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        // Removed while still locked (the file closes after), so no one sees it unlocked and takes it for a dead
-        // waiter's.
-        let _ = std::fs::remove_file(&self.note_path);
+        // Its lock file goes first, while still locked (the file closes after), then its note: a scan sees no lock
+        // file, or a locked one whose note may be going (a ticket leaving), never an unlocked one it would take for a
+        // dead waiter's.
         let _ = std::fs::remove_file(&self.lock_path);
+        let _ = std::fs::remove_file(&self.note_path);
     }
 }
 
@@ -205,14 +206,17 @@ fn shown(path: &Path) -> String {
 /// else `dir` itself.
 pub fn project_of(dir: &Path) -> Project {
     let dir = resolved(dir);
-    // As git reads them: a `.git` file's `gitdir: <path>`, and a `commondir` file, each to its end less its newline.
-    let line = |text: String| text.trim_end_matches(['\n', '\r']).to_string();
-    let common_of = |gitdir: PathBuf| match std::fs::read_to_string(gitdir.join("commondir")) {
-        Ok(c) => {
-            let c = PathBuf::from(line(c));
-            if c.is_absolute() { c } else { gitdir.join(c) }
+    // As git reads them: a `.git` file's `gitdir: <path>`, and a `commondir` file, each to its end less its newline,
+    // as the bytes they are (a path need not be text).
+    let common_of = |gitdir: PathBuf| match read_path(&gitdir.join("commondir"), b"") {
+        Some(c) => {
+            if c.is_absolute() {
+                c
+            } else {
+                gitdir.join(c)
+            }
         }
-        Err(_) => gitdir,
+        None => gitdir,
     };
     for d in dir.ancestors() {
         let git = d.join(".git");
@@ -220,10 +224,9 @@ pub fn project_of(dir: &Path) -> Project {
             Some(common_of(git.clone()))
         } else if git.is_file() {
             // A linked worktree's gitdir names the common directory in its `commondir` file.
-            std::fs::read_to_string(&git).ok().and_then(|text| {
-                let named = PathBuf::from(line(text).strip_prefix("gitdir: ")?);
+            read_path(&git, b"gitdir: ").map(|named| {
                 let gitdir = if named.is_absolute() { named } else { d.join(named) };
-                Some(common_of(gitdir))
+                common_of(gitdir)
             })
         } else {
             None
@@ -242,6 +245,24 @@ pub fn project_of(dir: &Path) -> Project {
     Project { id: key(&dir), name: shown(&dir) }
 }
 
+/// The path a git pointer file holds after `prefix`, less its trailing newline, as the bytes it is.
+fn read_path(file: &Path, prefix: &[u8]) -> Option<PathBuf> {
+    let bytes = std::fs::read(file).ok()?;
+    let mut bytes = bytes.strip_prefix(prefix)?;
+    while let Some(rest) = bytes.strip_suffix(b"\n").or_else(|| bytes.strip_suffix(b"\r")) {
+        bytes = rest;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(String::from_utf8(bytes.to_vec()).ok()?))
+    }
+}
+
 /// A path resolved as far as it can be (links followed), else made absolute, the same way wherever it is asked.
 pub fn resolved(path: &Path) -> PathBuf {
     path.canonicalize().or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_path_buf())
@@ -250,12 +271,6 @@ pub fn resolved(path: &Path) -> PathBuf {
 /// The project of the folder this process runs in.
 pub fn this_project() -> Project {
     project_of(&std::env::current_dir().unwrap_or_default())
-}
-
-/// The program a command runs: its first word's file name.
-fn program_of(command: &str) -> String {
-    let first = command.split_whitespace().next().unwrap_or_default();
-    Path::new(first).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| first.to_string())
 }
 
 /// Every live waiter (tickets whose waiter has gone are cleared away). A line that cannot be read is an error, never
@@ -283,8 +298,13 @@ pub(super) fn scan(run: &Path) -> Result<Vec<Waiter>> {
             let _ = file.unlock();
             continue;
         }
-        // A live ticket's note is written whole before it is locked: one that cannot be read is an error.
-        let text = std::fs::read_to_string(&note).with_context(|| format!("read {}", note.display()))?;
+        // A live ticket's note is written whole before it is locked: one gone is a ticket leaving, one that cannot be
+        // read is an error.
+        let text = match std::fs::read_to_string(&note) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("read {}", note.display())),
+        };
         waiters.push(serde_json::from_str::<Waiter>(&text).with_context(|| format!("read {}", note.display()))?);
     }
     Ok(waiters)
@@ -310,7 +330,7 @@ pub(super) fn join(
     let waiter = Waiter {
         seq,
         pid: std::process::id(),
-        program: program_of(label),
+        program: label.to_string(),
         project: this_project(),
         joined_turn: counters.turn,
         since_unix: now,
@@ -557,11 +577,5 @@ mod tests {
         std::fs::create_dir_all(other.join(".git")).unwrap();
         std::fs::create_dir_all(other.join("mods/x")).unwrap();
         assert_eq!(project_of(&other.join("mods/x")).name, shown(&other));
-    }
-
-    #[test]
-    fn a_waiter_shows_only_the_program_it_runs() {
-        assert_eq!(program_of("/usr/bin/java -Xmx3g -cp secret.jar Main"), "java");
-        assert_eq!(program_of("session .lab/r1"), "session");
     }
 }
