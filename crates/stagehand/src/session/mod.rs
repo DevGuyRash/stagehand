@@ -486,14 +486,18 @@ impl Session {
             }
         }
         let terms = accepted_terms()?;
-        let held = match machine::start_heavy(config, &format!("session {}", dir.display()), wait, note)? {
-            Ok(held) => held,
-            Err(not_run) => return Ok(Err(not_run)),
-        };
+        // The session's JVMs take their heaps as they get going: it starts only with room for them above the stop line.
+        let need_gib =
+            (f64::from(spec.server_heap_mb) + f64::from(spec.clients) * f64::from(spec.client_heap_mb)) / 1024.0;
+        let held =
+            match machine::start_heavy_needing(config, &format!("session {}", dir.display()), need_gib, wait, note)? {
+                Ok(held) => held,
+                Err(not_run) => return Ok(Err(not_run)),
+            };
         std::fs::create_dir_all(dir.join("control"))?;
         let dir = dir.canonicalize()?;
         let log = Arc::new(EventLog::create(&dir.join("events.jsonl"))?);
-        let limits = Limits::from_config(config)?;
+        let limits = Limits::admitted(config, &held)?;
         log.emit("lab", "session-start", json!({ "clients": spec.clients, "mods": spec.mods, "seed": spec.seed, "window": [spec.window.0, spec.window.1] }));
         let state: State = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
         let done = Arc::new(AtomicBool::new(false));
@@ -906,6 +910,13 @@ fn watch(
     let ours = |(pid, start): &(u32, Option<u64>)| start.is_some() && guard::start_time(*pid) == *start;
     let mut probe = memory::Probe::new();
     let mut kill_at: Option<Instant> = None;
+    let mut killed = false;
+    let mut memory = machine::MemoryWatch::default();
+    let kill_all = |groups: &Groups| {
+        for p in groups.lock().map(|g| g.clone()).unwrap_or_default().iter().filter(|p| ours(p)) {
+            guard::signal_group(p.0, true);
+        }
+    };
     while !done.load(Ordering::SeqCst) {
         let stopped = state.0.lock().map(|s| s.stopped.is_some()).unwrap_or(true);
         if !stopped {
@@ -913,16 +924,21 @@ fn watch(
             let procs: Vec<(u32, Option<u64>)> = groups.lock().map(|g| g.clone()).unwrap_or_default();
             let pids: Vec<u32> = procs.iter().filter(|p| ours(p)).map(|p| p.0).collect();
             let mut found: Option<(machine::Stop, bool)> = None;
-            let (stop_below, kill_below) = limits.floors();
-            if available < kill_below {
-                found = Some((machine::Stop::Critical { available_gib: available, below_gib: kill_below }, true));
-            } else if available < stop_below {
-                found = Some((machine::Stop::Low { available_gib: available, below_gib: stop_below }, false));
-            } else if let Some(max) = limits.run_max_gib {
-                let used: u64 = pids.iter().map(|p| probe.tree(*p).values().sum::<u64>()).sum();
-                let used = used as f64 / memory::GIB;
-                if used > max {
-                    found = Some((machine::Stop::Cap { used_gib: used, max_gib: max }, false));
+            match memory.judge(&limits, available, false) {
+                machine::Verdict::Kill { below_gib } => {
+                    found = Some((machine::Stop::Critical { available_gib: available, below_gib }, true));
+                }
+                machine::Verdict::Stop { below_gib } => {
+                    found = Some((machine::Stop::Low { available_gib: available, below_gib }, false));
+                }
+                machine::Verdict::Fine => {
+                    if let Some(max) = limits.run_max_gib {
+                        let used: u64 = pids.iter().map(|p| probe.tree(*p).values().sum::<u64>()).sum();
+                        let used = used as f64 / memory::GIB;
+                        if used > max {
+                            found = Some((machine::Stop::Cap { used_gib: used, max_gib: max }, false));
+                        }
+                    }
                 }
             }
             if let Some((stop, at_once)) = found {
@@ -935,6 +951,7 @@ fn watch(
                     for p in &pids {
                         guard::signal_group(*p, true);
                     }
+                    killed = true;
                 } else {
                     // (Never waiting on the console: a server that stopped reading it must not hold up the stop.)
                     if let Ok(mut i) = stdin.try_lock()
@@ -949,11 +966,20 @@ fn watch(
                     kill_at = Some(Instant::now() + limits.grace);
                 }
             }
-        } else if kill_at.is_some_and(|t| Instant::now() >= t) {
-            for p in groups.lock().map(|g| g.clone()).unwrap_or_default().iter().filter(|p| ours(p)) {
-                guard::signal_group(p.0, true);
+        } else if !killed {
+            // Being stopped: killed at once should memory fall below the kill line, else when the grace is out.
+            let available = probe.available_gib();
+            if let machine::Verdict::Kill { below_gib } = memory.judge(&limits, available, true) {
+                let stop = machine::Stop::Critical { available_gib: available, below_gib };
+                log.emit("lab", "guard-stop", json!({ "reason": stop.to_string(), "at_once": true }));
+                kill_all(&groups);
+                killed = true;
+                kill_at = None;
+            } else if kill_at.is_some_and(|t| Instant::now() >= t) {
+                kill_all(&groups);
+                killed = true;
+                kill_at = None;
             }
-            kill_at = None;
         }
         std::thread::sleep(limits.poll);
     }

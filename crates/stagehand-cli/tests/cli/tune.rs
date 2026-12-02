@@ -545,8 +545,9 @@ fn tune_refuses_to_write_when_the_record_changes_during_search() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let started = wait_for(|| lab.path("changed/trial-1/spec.json").is_file().then_some(()), Duration::from_secs(10));
-    // The first worker cannot have passed the memory gate. At this point tune has already captured the record.
+    // The first trial's folder is made before it waits at the memory gate, which it cannot pass at 1 GiB; by then
+    // tune has already captured the record.
+    let started = wait_for(|| lab.path("changed/trial-1").is_dir().then_some(()), Duration::from_secs(10));
     std::fs::write(&baseline, format!("# edited while tune waited\n{record}")).unwrap();
     lab.set_available(20.0);
     let (out, _) = finish(child, Duration::from_secs(30));

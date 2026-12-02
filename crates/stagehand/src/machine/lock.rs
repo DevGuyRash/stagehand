@@ -1,8 +1,12 @@
 //! The machine-wide lock every project's lab shares: heavy slots, plus other tools' lock files.
 //!
 //! Locks are the operating system's own (`flock` on Unix, `LockFileEx` on Windows), so a holder that dies releases
-//! them and no stale lock is ever left. Everything is taken with `try_lock` and given back at once if any part is
-//! busy, so two labs can never hold one part each and wait for the other.
+//! them and no stale lock is ever left. A run is admitted under a short admission lock: it counts the slots held now
+//! (every slot file in the folder, so a run keeps counting in a slot that a closed window of the schedule opened) and
+//! takes one only while fewer are held than the limits of the time allow. Other tools' lock files are taken shared, so
+//! stagehand's own runs share them while a tool that takes its file exclusively waits for them all, and they for it.
+//! Everything is taken with `try_lock` and given back at once if any part is busy, so two labs can never hold one part
+//! each and wait for the other.
 
 use super::config::Locks;
 use anyhow::{Context, Result};
@@ -75,6 +79,9 @@ pub struct Held {
     holder_note: Option<PathBuf>,
     /// Extra lock files that did not exist (and so could not be held).
     pub missing: Vec<PathBuf>,
+    /// The minute of the day the run was admitted at, where the local time could be told: its limits are that
+    /// minute's, the ones it was admitted by.
+    pub at: Option<u32>,
 }
 
 impl Drop for Held {
@@ -97,6 +104,59 @@ fn try_hold(file: &File) -> Result<bool> {
     }
 }
 
+fn try_share(file: &File) -> Result<bool> {
+    match file.try_lock_shared() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+/// The admission lock, held only while a run is admitted (or `status` looks): counting the slots held and taking one
+/// is then one step for every stagehand. (An older stagehand that does not take it can still take a slot between the
+/// two; then the count is one short until it ends.)
+fn admission(dir: &Path) -> Result<File> {
+    let path = dir.join("admission.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.lock().with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
+
+/// The slot numbers to look at: `0..slots`, and every slot file already in the folder (a slot a window of the
+/// schedule opened, or another configuration did, may still be held).
+fn slot_numbers(dir: &Path, slots: u32) -> Vec<u32> {
+    let mut numbers: Vec<u32> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_prefix("heavy-")?.strip_suffix(".lock")?.parse().ok())
+        .collect();
+    numbers.extend(0..slots);
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+}
+
+/// Whether a run holds the slot file `lock` now (tried, and given back at once).
+fn held_now(lock: &Path) -> Result<bool> {
+    match File::open(lock) {
+        Ok(file) => {
+            if try_hold(&file).with_context(|| format!("lock {}", lock.display()))? {
+                let _ = file.unlock();
+                Ok(false)
+            } else {
+                Ok(true)
+            }
+        }
+        Err(_) => Ok(false),
+    }
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -105,10 +165,12 @@ fn read_holder(path: &Path) -> Option<Holder> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-/// Take the extra lock files and one heavy slot, or nothing and what was busy.
+/// Take the extra lock files (shared) and one heavy slot, while fewer than `locks.heavy_slots` are held, or nothing
+/// and what was busy.
 pub fn try_take(locks: &Locks, command: &str) -> Result<std::result::Result<Held, Busy>> {
     let dir = run_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let _admission = admission(&dir)?;
     let mut files = Vec::new();
     let mut missing = Vec::new();
     let mut extra = locks.extra.clone();
@@ -124,12 +186,22 @@ pub fn try_take(locks: &Locks, command: &str) -> Result<std::result::Result<Held
             }
             Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
         };
-        if !try_hold(&file).with_context(|| format!("lock {}", path.display()))? {
+        if !try_share(&file).with_context(|| format!("lock {}", path.display()))? {
             return Ok(Err(Busy::Extra(path)));
         }
         files.push(file);
     }
     let mut holders = Vec::new();
+    for slot in slot_numbers(&dir, locks.heavy_slots) {
+        let (lock, note) = slot_paths(&dir, slot);
+        if held_now(&lock)? {
+            holders.push(read_holder(&note));
+        }
+    }
+    if holders.len() >= locks.heavy_slots as usize {
+        return Ok(Err(Busy::Slots(holders)));
+    }
+    holders.clear();
     for slot in 0..locks.heavy_slots {
         let (lock, note) = slot_paths(&dir, slot);
         let file = OpenOptions::new()
@@ -148,7 +220,7 @@ pub fn try_take(locks: &Locks, command: &str) -> Result<std::result::Result<Held
             std::fs::write(&note, serde_json::to_string(&holder)? + "\n")
                 .with_context(|| format!("write {}", note.display()))?;
             files.push(file);
-            return Ok(Ok(Held { _files: files, holder_note: Some(note), missing }));
+            return Ok(Ok(Held { _files: files, holder_note: Some(note), missing, at: None }));
         }
         holders.push(read_holder(&note));
     }
@@ -157,27 +229,28 @@ pub fn try_take(locks: &Locks, command: &str) -> Result<std::result::Result<Held
 
 /// What each part of the lock is doing now, for `stagehand status`.
 pub struct State {
+    /// Each slot up to `heavy_slots`, and any other one held now: `None` free, `Some(holder note)` held.
     pub slots: Vec<(u32, Option<Option<Holder>>)>,
     pub extra: Vec<(PathBuf, &'static str)>,
 }
 
+impl State {
+    /// How many slots are held now.
+    pub fn held(&self) -> usize {
+        self.slots.iter().filter(|(_, h)| h.is_some()).count()
+    }
+}
+
 pub fn state(locks: &Locks) -> Result<State> {
     let dir = run_dir();
+    let _admission = if dir.is_dir() { Some(admission(&dir)?) } else { None };
     let mut slots = Vec::new();
-    for slot in 0..locks.heavy_slots {
+    for slot in slot_numbers(&dir, locks.heavy_slots) {
         let (lock, note) = slot_paths(&dir, slot);
-        let held = match File::open(&lock) {
-            Ok(file) => {
-                if try_hold(&file)? {
-                    let _ = file.unlock();
-                    None
-                } else {
-                    Some(read_holder(&note))
-                }
-            }
-            Err(_) => None,
-        };
-        slots.push((slot, held));
+        let held = held_now(&lock)?.then(|| read_holder(&note));
+        if held.is_some() || slot < locks.heavy_slots {
+            slots.push((slot, held));
+        }
     }
     let mut extra = Vec::new();
     for path in &locks.extra {
@@ -186,8 +259,11 @@ pub fn state(locks: &Locks) -> Result<State> {
                 if try_hold(&file)? {
                     let _ = file.unlock();
                     "free"
+                } else if try_share(&file)? {
+                    let _ = file.unlock();
+                    "shared by stagehand runs"
                 } else {
-                    "held"
+                    "held by another tool"
                 }
             }
             Err(_) => "missing",

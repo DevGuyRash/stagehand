@@ -9,7 +9,7 @@ pub mod lock;
 pub mod memory;
 
 pub use config::{Config, OnLow};
-pub use guard::{Enforcement, Guarded, Limits, Outcome, Stop};
+pub use guard::{Enforcement, Guarded, Limits, MemoryWatch, Outcome, Stop, Verdict};
 pub use lock::{Busy, Held};
 
 use anyhow::Result;
@@ -44,13 +44,32 @@ impl Wait {
     }
 }
 
+/// The memory a heavy run starts above: the start line, or, for a run that will take `need_gib` itself, that much
+/// above the stop line where that is more.
+fn start_gate(start_above_gib: f64, stop_below_gib: f64, need_gib: f64) -> f64 {
+    start_above_gib.max(stop_below_gib + need_gib)
+}
+
 /// Wait for a heavy slot and enough memory, as `wait` allows. The lock is taken first and memory read after, so a
 /// run that just ended has given its memory back before the next one is judged. The slots and the memory a run needs
-/// are those of the time it tries (a window of the schedule may open or close while it waits). `note` hears why the
-/// run waits whenever that changes, and once a minute while it does not.
+/// are those of the time it tries (a window of the schedule may open or close while it waits), and the run is held to
+/// the limits of the minute it was admitted at ([`Held::at`]; [`Limits::admitted`]). `note` hears why the run waits
+/// whenever that changes, and once a minute while it does not.
 pub fn start_heavy(
     config: &Config,
     command: &str,
+    wait: Wait,
+    note: impl FnMut(&str),
+) -> Result<std::result::Result<Held, NotRun>> {
+    start_heavy_needing(config, command, 0.0, wait, note)
+}
+
+/// [`start_heavy`] for a run that will itself take `need_gib` of memory as it gets going (a session's heaps): it starts
+/// only while that much is available above the stop line as well, so the guard does not stop it as it grows.
+pub fn start_heavy_needing(
+    config: &Config,
+    command: &str,
+    need_gib: f64,
     wait: Wait,
     mut note: impl FnMut(&str),
 ) -> Result<std::result::Result<Held, NotRun>> {
@@ -59,15 +78,26 @@ pub fn start_heavy(
     let mut last = String::new();
     let mut said = Instant::now();
     loop {
-        let now = config.now();
+        let minute = config::minute_now();
+        let now = config.at_minute(minute);
+        let (start, stop) = (now.memory.start_above_gib, now.memory.stop_below_gib);
+        let gate = start_gate(start, stop, need_gib);
         let reason = match lock::try_take(&now.locks, command)? {
-            Ok(held) => {
+            Ok(mut held) => {
                 let available = probe.available_gib();
-                if available > now.memory.start_above_gib {
+                if available > gate {
+                    held.at = minute;
                     return Ok(Ok(held));
                 }
                 drop(held);
-                format!("memory: {available:.1} GiB available, a heavy run starts above {}", now.memory.start_above_gib)
+                if gate > start {
+                    format!(
+                        "memory: {available:.1} GiB available; this run needs {need_gib:.1} GiB above the stop line at \
+                         {stop}, so it starts above {gate:.1}"
+                    )
+                } else {
+                    format!("memory: {available:.1} GiB available, a heavy run starts above {start}")
+                }
             }
             Err(busy) => busy.to_string(),
         };
@@ -88,5 +118,17 @@ pub fn start_heavy(
             said = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_run_that_needs_more_than_the_start_line_leaves_waits_for_room_above_the_stop_line() {
+        // A session of a 3 GiB server and a 4 GiB client (7 GiB): on 16 GiB the lines are 3.9 and 1.9, so it waits
+        // for 8.9; on 64 GiB (16 and 8) the start line already leaves room. A run that says nothing keeps the line.
+        assert!((super::start_gate(3.9, 1.9, 7.0) - 8.9).abs() < 1e-9);
+        assert_eq!(super::start_gate(16.0, 8.0, 7.0), 16.0);
+        assert_eq!(super::start_gate(3.9, 1.9, 0.0), 3.9);
     }
 }

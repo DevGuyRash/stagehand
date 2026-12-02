@@ -14,46 +14,81 @@ const START_SHARE: f64 = 0.25;
 const STOP_SHARE: f64 = 0.125;
 const KILL_SHARE: f64 = 1.0 / 12.0;
 
+/// The most CPUs a list may name and the most heavy slots a file may give: far beyond any desktop, so a typo cannot
+/// make stagehand walk millions of CPUs or lock files.
+pub const MOST_CPUS: usize = 4096;
+pub const MOST_SLOTS: u32 = 64;
+
 /// What the defaults are made from.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Machine {
     /// The machine's memory, in GiB.
     pub memory_gib: f64,
-    /// Its logical CPUs.
-    pub cpus: usize,
+    /// The logical CPUs this process may run on, lowest first: all of the machine's, unless whoever started stagehand
+    /// kept it to fewer (an affinity such as `taskset`'s, a cgroup's cpuset, a Windows job), which its runs then keep to.
+    pub cpus: Vec<usize>,
 }
 
 impl Machine {
-    /// This machine, read once. `$STAGEHAND_MACHINE_GIB` and `$STAGEHAND_MACHINE_CPUS` stand in for it, to rehearse
-    /// the defaults (the lab's own tests set them); nothing else should.
-    pub fn current() -> Machine {
+    /// This machine, read once. `$STAGEHAND_MACHINE_GIB` and `$STAGEHAND_MACHINE_CPUS` (a count: CPUs 0 to N-1) stand
+    /// in for it, to rehearse the defaults (the lab's own tests set them); nothing else should.
+    pub fn current() -> &'static Machine {
         static CURRENT: OnceLock<Machine> = OnceLock::new();
-        *CURRENT.get_or_init(|| {
+        CURRENT.get_or_init(|| {
             let given = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string());
             let memory_gib = given("STAGEHAND_MACHINE_GIB")
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|v| v.is_finite() && *v > 0.0);
-            let cpus = given("STAGEHAND_MACHINE_CPUS").and_then(|v| v.parse::<usize>().ok()).filter(|v| *v > 0);
+            let cpus = given("STAGEHAND_MACHINE_CPUS")
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|v| (1..=MOST_CPUS).contains(v))
+                .map(|n| (0..n).collect());
             Machine {
                 memory_gib: memory_gib.unwrap_or_else(|| {
                     let mut system = sysinfo::System::new();
                     system.refresh_memory();
                     system.total_memory() as f64 / super::memory::GIB
                 }),
-                cpus: cpus.unwrap_or_else(|| {
-                    let system = sysinfo::System::new_with_specifics(
-                        sysinfo::RefreshKind::nothing().with_cpu(sysinfo::CpuRefreshKind::nothing()),
-                    );
-                    system.cpus().len().max(1)
-                }),
+                cpus: cpus.unwrap_or_else(allowed_cpus),
             }
         })
     }
 }
 
-/// A tenth of a GiB, the grain the defaults are given in.
+/// The CPUs this process may run on: its affinity on Linux (which a cgroup's cpuset narrows too) and Windows (within
+/// its processor group), every logical CPU on macOS, which has no affinity.
+fn allowed_cpus() -> Vec<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) } == 0 {
+            let ids: Vec<usize> =
+                (0..libc::CPU_SETSIZE as usize).filter(|&c| unsafe { libc::CPU_ISSET(c, &set) }).collect();
+            if !ids.is_empty() {
+                return ids;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+        let (mut process, mut system) = (0usize, 0usize);
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } != 0 {
+            let ids: Vec<usize> = (0..usize::BITS as usize).filter(|c| (process >> c) & 1 == 1).collect();
+            if !ids.is_empty() {
+                return ids;
+            }
+        }
+    }
+    let system = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_cpu(sysinfo::CpuRefreshKind::nothing()),
+    );
+    (0..system.cpus().len().clamp(1, MOST_CPUS)).collect()
+}
+
+/// A tenth of a GiB, the grain the defaults are given in, and never below one: a guard at 0 could never trip.
 fn tenths(gib: f64) -> f64 {
-    (gib * 10.0).round() / 10.0
+    ((gib * 10.0).round() / 10.0).max(0.1)
 }
 
 /// Every limit the lab keeps to on this machine. A file may set any part of it; what it leaves out keeps its default.
@@ -180,27 +215,39 @@ impl Window {
     }
 }
 
-/// `HH:MM` as minutes of the day.
+/// `HH:MM` (two digits each) as minutes of the day.
 fn minute_of(text: &str) -> Result<u32> {
-    let parsed = text.split_once(':').and_then(|(h, m)| {
-        let (h, m) = (h.trim().parse::<u32>().ok()?, m.trim().parse::<u32>().ok()?);
-        (h < 24 && m < 60 && text.trim().len() <= 5).then_some(h * 60 + m)
-    });
+    let b = text.trim().as_bytes();
+    let digit = |i: usize| u32::from(b[i] - b'0');
+    let parsed = (b.len() == 5 && b[2] == b':' && [0, 1, 3, 4].iter().all(|&i| b[i].is_ascii_digit()))
+        .then(|| (digit(0) * 10 + digit(1), digit(3) * 10 + digit(4)))
+        .filter(|&(h, m)| h < 24 && m < 60)
+        .map(|(h, m)| h * 60 + m);
     parsed.with_context(|| format!("schedule: `{text}` is not a time of day as HH:MM (00:00 to 23:59)"))
 }
 
-/// The minute of the day now, in the machine's local time zone. `$STAGEHAND_CLOCK_FILE`, a file holding a time as
+/// The local time now as the minute of the day and the time zone it was told in, or why it cannot be told (then no
+/// window of the schedule applies: a schedule read in the wrong zone would loosen the limits at the wrong hours). It
+/// is the wall clock of this process's zone (`TZ` on Unix), so on the days the clocks change a window may last an hour
+/// more or less, and one inside the hour skipped is skipped. `$STAGEHAND_CLOCK_FILE`, a file holding a time as
 /// `HH:MM`, stands in for the clock while it holds one, to rehearse the schedule (the lab's own tests set it); nothing
 /// else should.
-pub fn minute_now() -> u32 {
+pub fn local_now() -> std::result::Result<(u32, String), String> {
     if let Some(minute) = std::env::var_os("STAGEHAND_CLOCK_FILE")
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|text| minute_of(text.trim()).ok())
     {
-        return minute;
+        return Ok((minute, "rehearsed".into()));
     }
-    let now = jiff::ZonedDateTime::now();
-    u32::from(now.hour().unsigned_abs()) * 60 + u32::from(now.minute().unsigned_abs())
+    let zone = jiff::tz::TimeZone::try_system().map_err(|e| format!("the local time zone cannot be read: {e}"))?;
+    let name = zone.iana_name().unwrap_or("local").to_string();
+    let now = jiff::Timestamp::now().to_zoned_datetime(zone);
+    Ok((u32::from(now.hour().unsigned_abs()) * 60 + u32::from(now.minute().unsigned_abs()), name))
+}
+
+/// The minute of the day now, where the local time can be told.
+pub fn minute_now() -> Option<u32> {
+    local_now().ok().map(|(minute, _)| minute)
 }
 
 /// The memory guards, in GiB of memory the operating system reports available (Linux's `MemAvailable`).
@@ -232,7 +279,7 @@ impl Default for Memory {
 
 impl Memory {
     /// The default guards for a machine with this much memory.
-    pub fn for_machine(machine: Machine) -> Memory {
+    pub fn for_machine(machine: &Machine) -> Memory {
         Memory {
             start_above_gib: tenths(machine.memory_gib * START_SHARE),
             stop_below_gib: tenths(machine.memory_gib * STOP_SHARE),
@@ -252,9 +299,11 @@ pub enum OnLow {
     Fail,
 }
 
-/// Which logical CPUs the lab's processes are kept to: a list (`"0,1"`, `"2-3"`), a share of the machine's
-/// (`"all"`, `"half"`, `"quarter"`), or a count (`6`, the first six). A share is never fewer than two where the
-/// machine has two, so a game server and its client each have one.
+/// Which logical CPUs the lab's processes are kept to: a list (`"0,1"`, `"2-3"`), a share of the CPUs stagehand may
+/// use (`"all"`, `"half"`, `"quarter"`), or a count (`6`). Shares and counts are taken from the highest-numbered CPUs,
+/// away from CPU 0, where interrupts and the user's own programs tend to run (and, on many hybrid processors, from the
+/// efficient cores). A share is never fewer than two where there are two, so a game server and its client each have
+/// one. A list keeps only the CPUs this process may use, and must name one of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cores {
     List(String),
@@ -263,26 +312,41 @@ pub enum Cores {
 }
 
 impl Cores {
-    /// The CPUs it names on a machine with `cpus` logical CPUs, in order, each once.
-    pub fn resolve(&self, cpus: usize) -> Result<Vec<usize>> {
-        let cpus = cpus.max(1);
+    /// The CPUs it names among `allowed` (the CPUs this process may use, lowest first), lowest first, each once.
+    pub fn resolve(&self, allowed: &[usize]) -> Result<Vec<usize>> {
+        let n = allowed.len();
+        if n == 0 {
+            bail!("no CPU may be used");
+        }
         let count = match self {
             Cores::List(text) => {
-                let cores = parse_cores(text)?;
-                if let Some(&beyond) = cores.iter().find(|&&c| c >= cpus) {
-                    bail!("cpu.cores names CPU {beyond}, but this machine has CPUs 0 to {}", cpus - 1);
+                let named = parse_cores(text)?;
+                let mut cores: Vec<usize> = named.iter().copied().filter(|c| allowed.contains(c)).collect();
+                if cores.is_empty() {
+                    bail!("cpu.cores `{text}` names none of the CPUs this process may use ({})", show_cores(allowed));
                 }
+                cores.sort_unstable();
                 return Ok(cores);
             }
-            Cores::Share(of) => (cpus / of).max(2.min(cpus)),
-            Cores::Count(n) => {
-                if *n == 0 || *n > cpus {
-                    bail!("cpu.cores asks for {n} CPUs; this machine has {cpus}");
+            Cores::Share(0) => bail!("cpu.cores: a share of no CPUs"),
+            Cores::Share(of) => (n / of).max(2.min(n)),
+            Cores::Count(c) => {
+                if *c == 0 || *c > n {
+                    bail!("cpu.cores asks for {c} CPUs; this process may use {n} ({})", show_cores(allowed));
                 }
-                *n
+                *c
             }
         };
-        Ok((0..count).collect())
+        Ok(allowed[n - count..].to_vec())
+    }
+
+    /// What can be checked without the machine: a list's syntax, a share or count of at least one.
+    fn check(&self) -> Result<()> {
+        match self {
+            Cores::List(text) => parse_cores(text).map(|_| ()),
+            Cores::Share(0) | Cores::Count(0) => bail!("cpu.cores names no CPU"),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -333,9 +397,10 @@ impl Serialize for Cores {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Cpu {
-    /// By default a quarter of the machine's logical CPUs (never fewer than two where it has two).
+    /// By default a quarter of the CPUs stagehand may use (never fewer than two where there are two).
     pub cores: Cores,
-    /// Unix niceness (19 is the lowest priority; Windows takes the nearest priority class).
+    /// Unix niceness, 19 being the lowest priority. Windows takes the priority class nearest it: idle from 10, below
+    /// normal from 1, normal at 0, above normal below 0.
     pub nice: i32,
 }
 
@@ -446,20 +511,29 @@ impl Config {
         c
     }
 
-    /// The limits in force now.
+    /// The limits in force now (the machine's own where the local time cannot be told).
     pub fn now(&self) -> Config {
-        self.at(minute_now())
+        self.at_minute(minute_now())
+    }
+
+    /// The limits in force at `minute` of the day, or the machine's own with no minute.
+    pub fn at_minute(&self, minute: Option<u32>) -> Config {
+        match minute {
+            Some(minute) => self.at(minute),
+            None => self.layered(None),
+        }
     }
 
     /// The CPUs these limits name on this machine.
     pub fn cores(&self) -> Result<Vec<usize>> {
-        self.cpu.cores.resolve(Machine::current().cpus)
+        self.cpu.cores.resolve(&Machine::current().cpus)
     }
 
-    /// Check the limits, every window and profile laid over them, and every profile over every window.
+    /// Check the limits that can be in force: the machine's (in force wherever no window is, and whenever the local
+    /// time cannot be told, so even under windows that cover the whole day), every window laid over them, and every
+    /// profile over each of those.
     pub fn validate(&self) -> Result<()> {
         let base = Config { chosen: None, ..self.clone() };
-        base.validate_limits()?;
         let mut covered = vec![None::<usize>; 24 * 60];
         for (i, w) in self.schedule.iter().enumerate() {
             let (from, to) = w.span().with_context(|| format!("schedule window {}", i + 1))?;
@@ -470,6 +544,9 @@ impl Config {
                     bail!("schedule windows {} and {} overlap at {:02}:{:02}", other + 1, i + 1, m / 60, m % 60);
                 }
             }
+        }
+        base.validate_limits()?;
+        for w in &self.schedule {
             base.layered(Some(w)).validate_limits().with_context(|| format!("schedule window {}-{}", w.from, w.to))?;
         }
         for name in self.profiles.keys() {
@@ -512,12 +589,12 @@ impl Config {
         if m.poll_ms < 100 {
             bail!("memory.poll_ms must be at least 100");
         }
-        self.cores()?;
+        self.cpu.cores.check()?;
         if !(-20..=19).contains(&self.cpu.nice) {
             bail!("cpu.nice must be between -20 and 19");
         }
-        if self.locks.heavy_slots == 0 {
-            bail!("locks.heavy_slots must be at least 1");
+        if !(1..=MOST_SLOTS).contains(&self.locks.heavy_slots) {
+            bail!("locks.heavy_slots must be between 1 and {MOST_SLOTS}");
         }
         Ok(())
     }
@@ -555,6 +632,9 @@ pub fn parse_cores(text: &str) -> Result<Vec<usize>> {
         if b < a {
             bail!("cpu.cores: `{part}` runs backwards");
         }
+        if b >= MOST_CPUS {
+            bail!("cpu.cores: `{part}` names CPUs past {}", MOST_CPUS - 1);
+        }
         for c in a..=b {
             if !cores.contains(&c) {
                 cores.push(c);
@@ -589,21 +669,42 @@ mod tests {
         assert!(parse_cores("a").is_err());
     }
 
+    fn machine(memory_gib: f64, cpus: usize) -> Machine {
+        Machine { memory_gib, cpus: (0..cpus).collect() }
+    }
+
     #[test]
     fn the_defaults_come_from_the_machine_not_from_any_one_machine() {
         // 64 GiB: a quarter is 16, an eighth 8, a twelfth 5.3. 8 GiB: 2, 1 and 0.7.
-        let big = Memory::for_machine(Machine { memory_gib: 64.0, cpus: 24 });
+        let big = Memory::for_machine(&machine(64.0, 24));
         assert_eq!((big.start_above_gib, big.stop_below_gib, big.kill_below_gib), (16.0, 8.0, 5.3));
-        let small = Memory::for_machine(Machine { memory_gib: 8.0, cpus: 4 });
+        let small = Memory::for_machine(&machine(8.0, 4));
         assert_eq!((small.start_above_gib, small.stop_below_gib, small.kill_below_gib), (2.0, 1.0, 0.7));
-        // A quarter of 24 CPUs is 6; of 4 it would be 1, and two is the floor; a machine of one has one.
-        assert_eq!(Cores::Share(4).resolve(24).unwrap(), (0..6).collect::<Vec<_>>());
-        assert_eq!(Cores::Share(4).resolve(4).unwrap(), vec![0, 1]);
-        assert_eq!(Cores::Share(4).resolve(1).unwrap(), vec![0]);
-        assert_eq!(Cores::Share(2).resolve(24).unwrap().len(), 12);
-        assert_eq!(Cores::Count(3).resolve(8).unwrap(), vec![0, 1, 2]);
-        assert!(Cores::Count(9).resolve(8).is_err());
-        assert!(Cores::List("0,30".into()).resolve(24).unwrap_err().to_string().contains("CPU 30"));
+        // 0.375 GiB: an eighth (0.047) and a twelfth (0.031) round to 0, where a guard could never trip: a tenth.
+        let tiny = Memory::for_machine(&machine(0.375, 1));
+        assert_eq!((tiny.start_above_gib, tiny.stop_below_gib, tiny.kill_below_gib), (0.1, 0.1, 0.1));
+    }
+
+    #[test]
+    fn cores_are_the_highest_of_those_this_process_may_use() {
+        let all: Vec<usize> = (0..24).collect();
+        // A quarter of 24 CPUs is 6, the highest six; of 4 it would be 1, and two is the floor; one CPU is one.
+        assert_eq!(Cores::Share(4).resolve(&all).unwrap(), (18..24).collect::<Vec<_>>());
+        assert_eq!(Cores::Share(4).resolve(&[0, 1, 2, 3]).unwrap(), vec![2, 3]);
+        assert_eq!(Cores::Share(4).resolve(&[0]).unwrap(), vec![0]);
+        assert_eq!(Cores::Share(2).resolve(&all).unwrap(), (12..24).collect::<Vec<_>>());
+        assert_eq!(Cores::Count(3).resolve(&(0..8).collect::<Vec<_>>()).unwrap(), vec![5, 6, 7]);
+        assert!(Cores::Count(9).resolve(&(0..8).collect::<Vec<_>>()).is_err());
+        assert!(Cores::Share(0).resolve(&all).is_err());
+        // Kept to CPUs 2 and 3 (a taskset, a cpuset): a share is of those, and a list keeps only those it names.
+        assert_eq!(Cores::Share(1).resolve(&[2, 3]).unwrap(), vec![2, 3]);
+        assert_eq!(Cores::List("0-2".into()).resolve(&[2, 3]).unwrap(), vec![2]);
+        assert!(Cores::List("0,1".into()).resolve(&[2, 3]).unwrap_err().to_string().contains("names none"));
+        // Online CPUs 0, 2, 4 and 6 (the others offline): half is the highest two of them, and a list may name 6.
+        assert_eq!(Cores::Share(2).resolve(&[0, 2, 4, 6]).unwrap(), vec![4, 6]);
+        assert_eq!(Cores::List("4,6".into()).resolve(&[0, 2, 4, 6]).unwrap(), vec![4, 6]);
+        // A typo cannot make stagehand walk a billion CPUs.
+        assert!(parse_cores("0-1000000000").unwrap_err().to_string().contains("past 4095"));
     }
 
     #[test]
@@ -660,7 +761,7 @@ mod tests {
             "[[schedule]]\nfrom = \"22:00\"\nto = \"02:00\"\n[[schedule]]\nfrom = \"01:00\"\nto = \"03:00\"\n",
         );
         assert!(both.validate().unwrap_err().to_string().contains("windows 1 and 2 overlap at 01:00"));
-        for bad in ["\"24:00\"", "\"1:60\"", "\"noon\""] {
+        for bad in ["\"24:00\"", "\"01:60\"", "\"noon\"", "\"1:00\"", "\"+1:00\"", "\"4294967295:00\""] {
             let c: Config = toml::from_str(&format!("[[schedule]]\nfrom = {bad}\nto = \"02:00\"\n")).unwrap();
             assert!(format!("{:#}", c.validate().unwrap_err()).contains("HH:MM"), "{bad}");
         }
@@ -677,20 +778,23 @@ mod tests {
             toml::from_str("[memory]\nstart_above_gib = 14\nstop_below_gib = 15\nkill_below_gib = 5\n").unwrap();
         assert!(bad.validate().is_err(), "stop below 15 is above the start at 14");
         assert!(toml::from_str::<Config>("[memory]\nstart_above = 20\n").is_err(), "unknown keys are refused");
+        let slots: Config =
+            toml::from_str("[[schedule]]\nfrom = \"01:00\"\nto = \"02:00\"\nheavy_slots = 4294967295\n").unwrap();
+        assert!(format!("{:#}", slots.validate().unwrap_err()).contains("between 1 and 64"));
     }
 
     #[test]
     fn a_profile_lays_its_own_limits_over_the_window_of_the_time() {
         let c = machine_file(
             "[memory]\nstart_above_gib = 14\nstop_below_gib = 8\nkill_below_gib = 5\ngrace_s = 5\n\
-             [profiles.soak]\nstart_above_gib = 6\nstop_below_gib = 3\nkill_below_gib = 3\ncores = \"1\"\n\
+             [profiles.soak]\nstart_above_gib = 6\nstop_below_gib = 3\nkill_below_gib = 3\ncores = 1\n\
              [[schedule]]\nfrom = \"01:00\"\nto = \"09:00\"\nheavy_slots = 2\nstop_below_gib = 4\nkill_below_gib = 4\nnice = 10\n",
         );
         c.validate().unwrap();
         let soak = c.with_profile("soak").unwrap();
         let day = soak.at(12 * 60);
         assert_eq!((day.memory.start_above_gib, day.memory.stop_below_gib, day.memory.kill_below_gib), (6.0, 3.0, 3.0));
-        assert_eq!((day.memory.grace_s, day.cpu.cores.clone(), day.cpu.nice), (5, Cores::List("1".into()), 19));
+        assert_eq!((day.memory.grace_s, day.cpu.cores.clone(), day.cpu.nice), (5, Cores::Count(1), 19));
         // At night the profile's floors still win, and what it leaves out (the slots, the priority) is the window's.
         let night = soak.at(2 * 60);
         assert_eq!((night.memory.stop_below_gib, night.locks.heavy_slots, night.cpu.nice), (3.0, 2, 10));

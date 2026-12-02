@@ -1046,7 +1046,13 @@ pub(crate) fn run_section(
         }
         roots.push(generated.canonicalize()?);
     }
-    let limits = Limits::from_config(config)?;
+    let wait = o.wait;
+    let held = match machine::start_heavy(config, "stagehand sim", wait, note)? {
+        Ok(held) => held,
+        Err(why) => return not_run(report, why.reason),
+    };
+    // The workers and their memory are sized by the limits the run was admitted by.
+    let limits = Limits::admitted(config, &held)?;
     let workers = lua::workers(o.workers, &limits);
     let spec = worker::WorkerSpec {
         watch_sources: o.overlay.is_some(),
@@ -1061,11 +1067,6 @@ pub(crate) fn run_section(
     let spec_path = dir.join("spec.json");
     std::fs::write(&spec_path, serde_json::to_string_pretty(&spec)? + "\n")?;
 
-    let wait = o.wait;
-    let held = match machine::start_heavy(config, "stagehand sim", wait, note)? {
-        Ok(held) => held,
-        Err(why) => return not_run(report, why.reason),
-    };
     // Timed from here: the wait for a slot and memory is the machine's, not the run's.
     let started = Instant::now();
     let mut command = worker;

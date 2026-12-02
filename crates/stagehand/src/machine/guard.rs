@@ -28,9 +28,20 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The limits in force now under `config` (its schedule's window of the time, then its chosen profile).
+    /// The limits in force now under `config` (its schedule's window of the time, then its chosen profile): for a run
+    /// that takes no heavy slot.
     pub fn from_config(config: &Config) -> Result<Limits> {
-        let now = config.now();
+        Limits::at(config, super::config::minute_now())
+    }
+
+    /// The limits of a heavy run `held` admitted: those of the minute it was admitted at.
+    pub fn admitted(config: &Config, held: &super::Held) -> Result<Limits> {
+        Limits::at(config, held.at)
+    }
+
+    /// The limits in force at `minute` of the day under `config` (the machine's own with no minute).
+    pub fn at(config: &Config, minute: Option<u32>) -> Result<Limits> {
+        let now = config.at_minute(minute);
         let m = &now.memory;
         Ok(Limits {
             start_above_gib: m.start_above_gib,
@@ -55,6 +66,57 @@ impl Limits {
                 (now.memory.stop_below_gib, now.memory.kill_below_gib)
             }
             None => (self.stop_below_gib, self.kill_below_gib),
+        }
+    }
+}
+
+/// What the memory guard makes of one reading.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Verdict {
+    Fine,
+    /// Below the stop line: stop the run gently.
+    Stop {
+        below_gib: f64,
+    },
+    /// Below the kill line: kill the run at once.
+    Kill {
+        below_gib: f64,
+    },
+}
+
+/// The memory guard's judgment over a run's life. The lines are those in force at each reading, with two cares for a
+/// schedule whose window closes under a run: a kill line that has just risen counts from the next reading on, so the
+/// run is first stopped gently rather than killed for memory it already had; and while a run is being stopped gently,
+/// it is killed at once only below the kill line in force when its stop began (or a lower one), never for a line that
+/// rose since.
+#[derive(Debug, Default)]
+pub struct MemoryWatch {
+    last_kill: Option<f64>,
+    stop_kill: Option<f64>,
+}
+
+impl MemoryWatch {
+    /// Judge `available` GiB under `limits`; `stopping`: whether the run is already being stopped gently (for any
+    /// reason). Only `Kill` is said while it is.
+    pub fn judge(&mut self, limits: &Limits, available: f64, stopping: bool) -> Verdict {
+        self.judge_at(limits.floors(), available, stopping)
+    }
+
+    /// [`MemoryWatch::judge`] with the lines in force given, `(stop_below_gib, kill_below_gib)`.
+    pub fn judge_at(&mut self, (stop_below, kill_now): (f64, f64), available: f64, stopping: bool) -> Verdict {
+        let kill = self.last_kill.map_or(kill_now, |last| last.min(kill_now));
+        self.last_kill = Some(kill_now);
+        if stopping {
+            let kill = kill.min(*self.stop_kill.get_or_insert(kill));
+            return if available < kill { Verdict::Kill { below_gib: kill } } else { Verdict::Fine };
+        }
+        if available < kill {
+            Verdict::Kill { below_gib: kill }
+        } else if available < stop_below {
+            self.stop_kill = Some(kill);
+            Verdict::Stop { below_gib: stop_below }
+        } else {
+            Verdict::Fine
         }
     }
 }
@@ -289,7 +351,9 @@ impl Guarded {
         let started = Instant::now();
         let mut next_probe = started;
         let mut stopping: Option<Stop> = None;
+        let mut killed = false;
         let mut kill_at: Option<Instant> = None;
+        let mut memory = MemoryWatch::default();
         loop {
             if let Some(status) = self.child.try_wait()? {
                 os::reap_group(self.child.id());
@@ -299,40 +363,50 @@ impl Guarded {
                 });
             }
             let now = Instant::now();
+            let mut found: Option<(Stop, bool)> = None;
             if stopping.is_none() {
-                let mut found: Option<(Stop, bool)> = None;
                 if interrupted() {
                     found = Some((Stop::Interrupted, false));
                 } else if let Some(d) = deadline
                     && now - started >= d
                 {
                     found = Some((Stop::Deadline { after: d }, false));
-                } else if now >= next_probe {
-                    next_probe = now + self.limits.poll;
-                    let available = self.probe.available_gib();
-                    let (stop_below, kill_below) = self.limits.floors();
-                    if available < kill_below {
-                        found = Some((Stop::Critical { available_gib: available, below_gib: kill_below }, true));
-                    } else if available < stop_below {
-                        found = Some((Stop::Low { available_gib: available, below_gib: stop_below }, false));
-                    } else if let Some(max) = self.limits.run_max_gib {
-                        let used = self.probe.tree(self.child.id()).values().sum::<u64>() as f64 / GIB;
-                        if used > max {
-                            found = Some((Stop::Cap { used_gib: used, max_gib: max }, false));
+                }
+            }
+            if found.is_none() && !killed && now >= next_probe {
+                next_probe = now + self.limits.poll;
+                let available = self.probe.available_gib();
+                match memory.judge(&self.limits, available, stopping.is_some()) {
+                    Verdict::Kill { below_gib } => {
+                        found = Some((Stop::Critical { available_gib: available, below_gib }, true));
+                    }
+                    Verdict::Stop { below_gib } => {
+                        found = Some((Stop::Low { available_gib: available, below_gib }, false));
+                    }
+                    Verdict::Fine if stopping.is_none() => {
+                        if let Some(max) = self.limits.run_max_gib {
+                            let used = self.probe.tree(self.child.id()).values().sum::<u64>() as f64 / GIB;
+                            if used > max {
+                                found = Some((Stop::Cap { used_gib: used, max_gib: max }, false));
+                            }
                         }
                     }
+                    Verdict::Fine => {}
                 }
-                if let Some((stop, at_once)) = found {
-                    if at_once {
-                        self.signal_tree(true);
-                    } else {
-                        self.signal_tree(false);
-                        kill_at = Some(now + self.limits.grace);
-                    }
-                    stopping = Some(stop);
+            }
+            if let Some((stop, at_once)) = found {
+                if at_once {
+                    self.signal_tree(true);
+                    killed = true;
+                    kill_at = None;
+                } else {
+                    self.signal_tree(false);
+                    kill_at = Some(now + self.limits.grace);
                 }
+                stopping = Some(stop);
             } else if kill_at.is_some_and(|t| now >= t) {
                 self.signal_tree(true);
+                killed = true;
                 kill_at = None;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -460,7 +534,9 @@ mod os {
         pub fn new(child: &std::process::Child, memory_max: Option<u64>, limits: &Limits) -> anyhow::Result<Job> {
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::System::JobObjects::*;
-            use windows_sys::Win32::System::Threading::IDLE_PRIORITY_CLASS;
+            use windows_sys::Win32::System::Threading::{
+                ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+            };
             unsafe {
                 let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
                 if handle.is_null() {
@@ -469,7 +545,12 @@ mod os {
                 let job = Job(handle);
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
                 let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
-                info.BasicLimitInformation.PriorityClass = IDLE_PRIORITY_CLASS;
+                info.BasicLimitInformation.PriorityClass = match limits.nice {
+                    10.. => IDLE_PRIORITY_CLASS,
+                    1..=9 => BELOW_NORMAL_PRIORITY_CLASS,
+                    0 => NORMAL_PRIORITY_CLASS,
+                    _ => ABOVE_NORMAL_PRIORITY_CLASS,
+                };
                 let mask: usize = limits.cores.iter().filter(|c| **c < usize::BITS as usize).map(|c| 1usize << c).sum();
                 if mask != 0 {
                     flags |= JOB_OBJECT_LIMIT_AFFINITY;
@@ -524,6 +605,36 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_falling_through_the_kill_line_kills_even_a_run_already_being_stopped() {
+        let mut w = MemoryWatch::default();
+        assert_eq!(w.judge_at((8.0, 5.0), 9.0, false), Verdict::Fine);
+        assert_eq!(w.judge_at((8.0, 5.0), 7.0, false), Verdict::Stop { below_gib: 8.0 });
+        assert_eq!(w.judge_at((8.0, 5.0), 6.0, true), Verdict::Fine, "within the grace, above the kill line");
+        assert_eq!(w.judge_at((8.0, 5.0), 4.0, true), Verdict::Kill { below_gib: 5.0 });
+        let mut w = MemoryWatch::default();
+        assert_eq!(w.judge_at((8.0, 5.0), 4.0, false), Verdict::Kill { below_gib: 5.0 });
+    }
+
+    #[test]
+    fn a_closing_window_stops_a_run_gently_before_its_raised_kill_line_counts() {
+        // The night's lines are 4 and 3, the day's 8 and 5; 4.5 GiB is fine at night, under both day lines.
+        let mut w = MemoryWatch::default();
+        assert_eq!(w.judge_at((4.0, 3.0), 4.5, false), Verdict::Fine);
+        assert_eq!(w.judge_at((8.0, 5.0), 4.5, false), Verdict::Stop { below_gib: 8.0 }, "stopped, not killed");
+        assert_eq!(w.judge_at((8.0, 5.0), 4.5, true), Verdict::Fine, "the stop goes on gently");
+        assert_eq!(w.judge_at((8.0, 5.0), 2.5, true), Verdict::Kill { below_gib: 3.0 }, "under the night's own line");
+        // A stop begun at night under its kill line of 3 is not cut short by the day's 5.
+        let mut w = MemoryWatch::default();
+        assert_eq!(w.judge_at((4.0, 3.0), 3.5, false), Verdict::Stop { below_gib: 4.0 });
+        assert_eq!(w.judge_at((8.0, 5.0), 3.5, true), Verdict::Fine);
+        // Once the day's lines have held for a reading, they count in full.
+        let mut w = MemoryWatch::default();
+        w.judge_at((4.0, 3.0), 9.0, false);
+        w.judge_at((8.0, 5.0), 9.0, false);
+        assert_eq!(w.judge_at((8.0, 5.0), 4.5, false), Verdict::Kill { below_gib: 5.0 });
+    }
+
     #[test]
     fn processor_time_grows_while_a_process_works_and_a_start_time_names_it() {
         let me = std::process::id();

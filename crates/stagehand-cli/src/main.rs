@@ -566,10 +566,9 @@ fn hold(
         Some(name) => config.with_profile(name)?,
         None => config,
     };
-    let limits = Limits::from_config(&config)?;
     guard::catch_interrupts();
     let line = command.join(" ");
-    let _held = if light {
+    let held = if light {
         None
     } else {
         let wait = if no_wait {
@@ -591,6 +590,11 @@ fn hold(
                 return Ok(TEMPFAIL);
             }
         }
+    };
+    // A heavy run is held to the limits it was admitted by, a light one to those of now.
+    let limits = match &held {
+        Some(held) => Limits::admitted(&config, held)?,
+        None => Limits::from_config(&config)?,
     };
     let mut original = Command::new(&command[0]);
     original.args(&command[1..]);
@@ -734,24 +738,33 @@ fn status(profile: Option<&str>) -> Result<i32> {
     }
     let this = machine::config::Machine::current();
     println!(
-        "machine: {:.1} GiB of memory, {} CPUs (the defaults are made from these; the file overrides any of them)",
-        this.memory_gib, this.cpus
+        "machine: {:.1} GiB of memory, {} CPUs this process may use ({}) (the defaults are made from these; the file \
+         overrides any of them)",
+        this.memory_gib,
+        this.cpus.len(),
+        machine::config::show_cores(&this.cpus)
     );
     for w in &machine.schedule {
         println!("schedule {}", w.summary());
     }
-    let minute = machine::config::minute_now();
-    match config.window_at(minute) {
-        Some(w) => println!("now ({:02}:{:02}): in the window {}-{}", minute / 60, minute % 60, w.from, w.to),
-        None if !config.schedule.is_empty() => {
-            println!("now ({:02}:{:02}): in no window, the machine's own limits", minute / 60, minute % 60)
+    let clock = machine::config::local_now();
+    let minute = clock.as_ref().ok().map(|(m, _)| *m);
+    match (&clock, minute.and_then(|m| config.window_at(m))) {
+        (Ok((m, zone)), Some(w)) => {
+            println!("now ({:02}:{:02} {zone}): in the window {}-{}", m / 60, m % 60, w.from, w.to)
         }
-        None => {}
+        (Ok((m, zone)), None) if !config.schedule.is_empty() => {
+            println!("now ({:02}:{:02} {zone}): in no window, the machine's own limits", m / 60, m % 60)
+        }
+        (Err(why), _) if !config.schedule.is_empty() => {
+            println!("now: {why}, so no window applies: the machine's own limits")
+        }
+        _ => {}
     }
     if let Some(name) = profile {
         println!("limits: profile {name}");
     }
-    let now = config.at(minute);
+    let now = config.at_minute(minute);
     let m = &now.memory;
     let available = memory::Probe::new().available_gib();
     println!(
@@ -760,14 +773,6 @@ fn status(profile: Option<&str>) -> Result<i32> {
         m.stop_below_gib,
         m.kill_below_gib,
         m.run_max_gib.map(|v| format!("{v} GiB")).unwrap_or_else(|| "none".into())
-    );
-    println!(
-        "heavy run now: {}",
-        if available > m.start_above_gib {
-            "could start".to_string()
-        } else {
-            format!("would wait ({available:.1} GiB is not above {})", m.start_above_gib)
-        }
     );
     let hard = match (now.enforce, m.run_max_gib) {
         (machine::config::Enforce::Soft, _) => "soft: the watchdog (enforce = soft)".to_string(),
@@ -791,25 +796,35 @@ fn status(profile: Option<&str>) -> Result<i32> {
     );
     println!("lock folder: {}", lock::run_dir().display());
     println!("heavy runs at a time: {}", now.locks.heavy_slots);
-    // A run keeps the slot it started in when its window closes, so every slot any window opens is shown while held.
-    let mut locks = now.locks.clone();
-    locks.heavy_slots = machine.schedule.iter().filter_map(|w| w.heavy_slots).fold(locks.heavy_slots, u32::max);
-    let state = lock::state(&locks)?;
+    let state = lock::state(&now.locks)?;
     for (slot, held) in &state.slots {
-        let beyond = *slot >= now.locks.heavy_slots;
         match held {
-            None if beyond => {}
             None => println!("heavy slot {slot}: free"),
-            Some(Some(h)) => println!(
-                "heavy slot {slot}: held by pid {} ({}) in {}{}",
-                h.pid,
-                h.command,
-                h.cwd,
-                if beyond { " (a slot of a window that has closed)" } else { "" }
+            Some(holder) => println!(
+                "heavy slot {slot}: held{}{}",
+                holder.as_ref().map(|h| format!(" by pid {} ({}) in {}", h.pid, h.command, h.cwd)).unwrap_or_default(),
+                // A run keeps the slot it was admitted to when a window closes, and counts until it ends.
+                if *slot >= now.locks.heavy_slots {
+                    " (beyond the slots of this time; it counts until it ends)"
+                } else {
+                    ""
+                }
             ),
-            Some(None) => println!("heavy slot {slot}: held"),
         }
     }
+    let busy = state.extra.iter().find(|(_, what)| *what == "held by another tool");
+    println!(
+        "heavy run now: {}",
+        if state.held() >= now.locks.heavy_slots as usize {
+            format!("would wait (every heavy slot is held: {} of {})", state.held(), now.locks.heavy_slots)
+        } else if let Some((path, _)) = busy {
+            format!("would wait ({} is held by another tool)", path.display())
+        } else if available > m.start_above_gib {
+            "could start".to_string()
+        } else {
+            format!("would wait ({available:.1} GiB is not above {})", m.start_above_gib)
+        }
+    );
     for (path, what) in &state.extra {
         println!("extra lock {}: {what}", path.display());
     }
