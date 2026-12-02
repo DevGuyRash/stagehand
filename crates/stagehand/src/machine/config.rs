@@ -1,9 +1,60 @@
-//! The user's machine limits: `machine.toml` in the user's own configuration folder, never in a repository.
+//! The user's machine limits: `machine.toml` in the user's own configuration folder, never in a repository. What the
+//! file leaves out comes from the machine itself (its memory and its logical CPUs), so the same defaults suit a
+//! laptop and a workstation alike, on any operating system; times of day may loosen or tighten them (`[[schedule]]`).
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Shares of the machine's memory the default thresholds are: a heavy run starts above a quarter free, everything is
+/// stopped below an eighth and killed below a twelfth.
+const START_SHARE: f64 = 0.25;
+const STOP_SHARE: f64 = 0.125;
+const KILL_SHARE: f64 = 1.0 / 12.0;
+
+/// What the defaults are made from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Machine {
+    /// The machine's memory, in GiB.
+    pub memory_gib: f64,
+    /// Its logical CPUs.
+    pub cpus: usize,
+}
+
+impl Machine {
+    /// This machine, read once. `$STAGEHAND_MACHINE_GIB` and `$STAGEHAND_MACHINE_CPUS` stand in for it, to rehearse
+    /// the defaults (the lab's own tests set them); nothing else should.
+    pub fn current() -> Machine {
+        static CURRENT: OnceLock<Machine> = OnceLock::new();
+        *CURRENT.get_or_init(|| {
+            let given = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string());
+            let memory_gib = given("STAGEHAND_MACHINE_GIB")
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let cpus = given("STAGEHAND_MACHINE_CPUS").and_then(|v| v.parse::<usize>().ok()).filter(|v| *v > 0);
+            Machine {
+                memory_gib: memory_gib.unwrap_or_else(|| {
+                    let mut system = sysinfo::System::new();
+                    system.refresh_memory();
+                    system.total_memory() as f64 / super::memory::GIB
+                }),
+                cpus: cpus.unwrap_or_else(|| {
+                    let system = sysinfo::System::new_with_specifics(
+                        sysinfo::RefreshKind::nothing().with_cpu(sysinfo::CpuRefreshKind::nothing()),
+                    );
+                    system.cpus().len().max(1)
+                }),
+            }
+        })
+    }
+}
+
+/// A tenth of a GiB, the grain the defaults are given in.
+fn tenths(gib: f64) -> f64 {
+    (gib * 10.0).round() / 10.0
+}
 
 /// Every limit the lab keeps to on this machine. A file may set any part of it; what it leaves out keeps its default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -16,6 +67,11 @@ pub struct Config {
     /// Named sets of limits a run may ask for by name (`stagehand hold --profile <name>`), each over the limits above.
     /// They live in the user's own file, so only the user can loosen the machine's limits for a kind of run.
     pub profiles: BTreeMap<String, Profile>,
+    /// Times of day with limits of their own, each laid over the limits above while it lasts.
+    pub schedule: Vec<Window>,
+    /// The profile [`Config::with_profile`] chose: laid over the window of the time, so it wins where both speak.
+    #[serde(skip)]
+    pub chosen: Option<String>,
 }
 
 /// Limits for one kind of run, each over the machine's own; what it leaves out is the machine's.
@@ -27,13 +83,18 @@ pub struct Profile {
     pub kill_below_gib: Option<f64>,
     pub run_max_gib: Option<f64>,
     pub grace_s: Option<u64>,
-    pub cores: Option<String>,
+    pub cores: Option<Cores>,
     pub nice: Option<i32>,
 }
 
 impl Profile {
     /// What it sets, as `status` shows it.
     pub fn summary(&self) -> String {
+        let parts = self.parts();
+        if parts.is_empty() { "the machine's own limits".into() } else { parts.join(", ") }
+    }
+
+    fn parts(&self) -> Vec<String> {
         let mut parts = Vec::new();
         let mut add = |name: &str, v: Option<String>| {
             if let Some(v) = v {
@@ -45,21 +106,113 @@ impl Profile {
         add("kill below", self.kill_below_gib.map(|v| v.to_string()));
         add("cap", self.run_max_gib.map(|v| format!("{v} GiB")));
         add("grace", self.grace_s.map(|v| format!("{v} s")));
-        add("cores", self.cores.clone());
+        add("cores", self.cores.as_ref().map(Cores::to_string));
         add("nice", self.nice.map(|v| v.to_string()));
-        if parts.is_empty() { "the machine's own limits".into() } else { parts.join(", ") }
+        parts
     }
+
+    fn lay_over(&self, c: &mut Config) {
+        let m = &mut c.memory;
+        m.start_above_gib = self.start_above_gib.unwrap_or(m.start_above_gib);
+        m.stop_below_gib = self.stop_below_gib.unwrap_or(m.stop_below_gib);
+        m.kill_below_gib = self.kill_below_gib.unwrap_or(m.kill_below_gib);
+        m.run_max_gib = self.run_max_gib.or(m.run_max_gib);
+        m.grace_s = self.grace_s.unwrap_or(m.grace_s);
+        if let Some(cores) = &self.cores {
+            c.cpu.cores = cores.clone();
+        }
+        c.cpu.nice = self.nice.unwrap_or(c.cpu.nice);
+    }
+}
+
+/// A time of day with limits of its own, from `from` until `to` in the machine's local time (`HH:MM`; a window may
+/// cross midnight). A run takes its slot and CPUs from the window it starts in; the memory guards follow the clock.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Window {
+    pub from: String,
+    pub to: String,
+    pub heavy_slots: Option<u32>,
+    pub start_above_gib: Option<f64>,
+    pub stop_below_gib: Option<f64>,
+    pub kill_below_gib: Option<f64>,
+    pub run_max_gib: Option<f64>,
+    pub grace_s: Option<u64>,
+    pub cores: Option<Cores>,
+    pub nice: Option<i32>,
+}
+
+impl Window {
+    fn limits(&self) -> Profile {
+        Profile {
+            start_above_gib: self.start_above_gib,
+            stop_below_gib: self.stop_below_gib,
+            kill_below_gib: self.kill_below_gib,
+            run_max_gib: self.run_max_gib,
+            grace_s: self.grace_s,
+            cores: self.cores.clone(),
+            nice: self.nice,
+        }
+    }
+
+    /// The minutes of the day it covers, from its start up to (not including) its end.
+    fn span(&self) -> Result<(u32, u32)> {
+        let (from, to) = (minute_of(&self.from)?, minute_of(&self.to)?);
+        if from == to {
+            bail!("the window {}-{} covers no time", self.from, self.to);
+        }
+        Ok((from, to))
+    }
+
+    fn covers(&self, minute: u32) -> bool {
+        match self.span() {
+            Ok((from, to)) if from < to => (from..to).contains(&minute),
+            Ok((from, to)) => minute >= from || minute < to,
+            Err(_) => false,
+        }
+    }
+
+    /// What it sets, as `status` shows it.
+    pub fn summary(&self) -> String {
+        let mut parts = self.heavy_slots.map(|n| vec![format!("heavy slots {n}")]).unwrap_or_default();
+        parts.extend(self.limits().parts());
+        format!("{}-{}: {}", self.from, self.to, if parts.is_empty() { "nothing".into() } else { parts.join(", ") })
+    }
+}
+
+/// `HH:MM` as minutes of the day.
+fn minute_of(text: &str) -> Result<u32> {
+    let parsed = text.split_once(':').and_then(|(h, m)| {
+        let (h, m) = (h.trim().parse::<u32>().ok()?, m.trim().parse::<u32>().ok()?);
+        (h < 24 && m < 60 && text.trim().len() <= 5).then_some(h * 60 + m)
+    });
+    parsed.with_context(|| format!("schedule: `{text}` is not a time of day as HH:MM (00:00 to 23:59)"))
+}
+
+/// The minute of the day now, in the machine's local time zone. `$STAGEHAND_CLOCK_FILE`, a file holding a time as
+/// `HH:MM`, stands in for the clock while it holds one, to rehearse the schedule (the lab's own tests set it); nothing
+/// else should.
+pub fn minute_now() -> u32 {
+    if let Some(minute) = std::env::var_os("STAGEHAND_CLOCK_FILE")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| minute_of(text.trim()).ok())
+    {
+        return minute;
+    }
+    let now = jiff::ZonedDateTime::now();
+    u32::from(now.hour().unsigned_abs()) * 60 + u32::from(now.minute().unsigned_abs())
 }
 
 /// The memory guards, in GiB of memory the operating system reports available (Linux's `MemAvailable`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Memory {
-    /// A heavy run (a game session, a JVM tool) starts only above this.
+    /// A heavy run (a game session, a JVM tool) starts only above this (by default, a quarter of the machine's memory).
     pub start_above_gib: f64,
-    /// Below this, everything the lab started is stopped gently (asked to end, then killed after `grace_s`).
+    /// Below this, everything the lab started is stopped gently (asked to end, then killed after `grace_s`); by
+    /// default an eighth of the machine's memory.
     pub stop_below_gib: f64,
-    /// Below this, everything the lab started is killed at once.
+    /// Below this, everything the lab started is killed at once (by default a twelfth of the machine's memory).
     pub kill_below_gib: f64,
     /// The most one run (its whole process tree) may use; none by default.
     pub run_max_gib: Option<f64>,
@@ -73,10 +226,17 @@ pub struct Memory {
 
 impl Default for Memory {
     fn default() -> Self {
+        Memory::for_machine(Machine::current())
+    }
+}
+
+impl Memory {
+    /// The default guards for a machine with this much memory.
+    pub fn for_machine(machine: Machine) -> Memory {
         Memory {
-            start_above_gib: 14.0,
-            stop_below_gib: 8.0,
-            kill_below_gib: 5.0,
+            start_above_gib: tenths(machine.memory_gib * START_SHARE),
+            stop_below_gib: tenths(machine.memory_gib * STOP_SHARE),
+            kill_below_gib: tenths(machine.memory_gib * KILL_SHARE),
             run_max_gib: None,
             on_low: OnLow::Wait,
             poll_ms: 1000,
@@ -92,19 +252,96 @@ pub enum OnLow {
     Fail,
 }
 
+/// Which logical CPUs the lab's processes are kept to: a list (`"0,1"`, `"2-3"`), a share of the machine's
+/// (`"all"`, `"half"`, `"quarter"`), or a count (`6`, the first six). A share is never fewer than two where the
+/// machine has two, so a game server and its client each have one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cores {
+    List(String),
+    Share(usize),
+    Count(usize),
+}
+
+impl Cores {
+    /// The CPUs it names on a machine with `cpus` logical CPUs, in order, each once.
+    pub fn resolve(&self, cpus: usize) -> Result<Vec<usize>> {
+        let cpus = cpus.max(1);
+        let count = match self {
+            Cores::List(text) => {
+                let cores = parse_cores(text)?;
+                if let Some(&beyond) = cores.iter().find(|&&c| c >= cpus) {
+                    bail!("cpu.cores names CPU {beyond}, but this machine has CPUs 0 to {}", cpus - 1);
+                }
+                return Ok(cores);
+            }
+            Cores::Share(of) => (cpus / of).max(2.min(cpus)),
+            Cores::Count(n) => {
+                if *n == 0 || *n > cpus {
+                    bail!("cpu.cores asks for {n} CPUs; this machine has {cpus}");
+                }
+                *n
+            }
+        };
+        Ok((0..count).collect())
+    }
+}
+
+impl std::fmt::Display for Cores {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Cores::List(text) => f.write_str(text),
+            Cores::Share(1) => f.write_str("all"),
+            Cores::Share(2) => f.write_str("half"),
+            Cores::Share(4) => f.write_str("quarter"),
+            Cores::Share(of) => write!(f, "1/{of}"),
+            Cores::Count(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum CoresText {
+    Count(u64),
+    Text(String),
+}
+
+impl<'de> Deserialize<'de> for Cores {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Ok(match CoresText::deserialize(d)? {
+            CoresText::Count(n) => Cores::Count(usize::try_from(n).map_err(serde::de::Error::custom)?),
+            CoresText::Text(text) => match text.trim() {
+                "all" => Cores::Share(1),
+                "half" => Cores::Share(2),
+                "quarter" => Cores::Share(4),
+                _ => Cores::List(text),
+            },
+        })
+    }
+}
+
+impl Serialize for Cores {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Cores::Count(n) => CoresText::Count(*n as u64).serialize(s),
+            other => CoresText::Text(other.to_string()).serialize(s),
+        }
+    }
+}
+
 /// The CPUs the lab's processes are kept to, and at what priority.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Cpu {
-    /// Logical CPUs, as `0,1`, `2-3` or both forms together.
-    pub cores: String,
-    /// Unix niceness (19 is the lowest priority).
+    /// By default a quarter of the machine's logical CPUs (never fewer than two where it has two).
+    pub cores: Cores,
+    /// Unix niceness (19 is the lowest priority; Windows takes the nearest priority class).
     pub nice: i32,
 }
 
 impl Default for Cpu {
     fn default() -> Self {
-        Cpu { cores: "0,1".into(), nice: 19 }
+        Cpu { cores: Cores::Share(4), nice: 19 }
     }
 }
 
@@ -175,34 +412,75 @@ impl Config {
         Ok(config)
     }
 
-    /// The limits with the profile `name` laid over them.
+    /// The limits with the profile `name` laid over them (and over the window of the time).
     pub fn with_profile(&self, name: &str) -> Result<Config> {
-        let Some(p) = self.profiles.get(name) else {
+        if !self.profiles.contains_key(name) {
             let known: Vec<&str> = self.profiles.keys().map(String::as_str).collect();
             bail!(
                 "no profile `{name}` in the machine's configuration (it has {})",
                 if known.is_empty() { "none".to_string() } else { known.join(", ") }
             );
-        };
-        let mut c = self.clone();
-        let m = &mut c.memory;
-        m.start_above_gib = p.start_above_gib.unwrap_or(m.start_above_gib);
-        m.stop_below_gib = p.stop_below_gib.unwrap_or(m.stop_below_gib);
-        m.kill_below_gib = p.kill_below_gib.unwrap_or(m.kill_below_gib);
-        m.run_max_gib = p.run_max_gib.or(m.run_max_gib);
-        m.grace_s = p.grace_s.unwrap_or(m.grace_s);
-        if let Some(cores) = &p.cores {
-            c.cpu.cores = cores.clone();
         }
-        c.cpu.nice = p.nice.unwrap_or(c.cpu.nice);
-        Ok(c)
+        Ok(Config { chosen: Some(name.to_string()), ..self.clone() })
     }
 
-    /// Check the limits, and every profile laid over them.
+    /// The window of the schedule `minute` of the day falls in, if any.
+    pub fn window_at(&self, minute: u32) -> Option<&Window> {
+        self.schedule.iter().find(|w| w.covers(minute))
+    }
+
+    /// The limits in force at `minute` of the day: the machine's, then the window's, then the chosen profile's.
+    pub fn at(&self, minute: u32) -> Config {
+        self.layered(self.window_at(minute))
+    }
+
+    fn layered(&self, window: Option<&Window>) -> Config {
+        let mut c = self.clone();
+        if let Some(w) = window {
+            w.limits().lay_over(&mut c);
+            c.locks.heavy_slots = w.heavy_slots.unwrap_or(c.locks.heavy_slots);
+        }
+        if let Some(p) = self.chosen.as_ref().and_then(|name| self.profiles.get(name)) {
+            p.lay_over(&mut c);
+        }
+        c
+    }
+
+    /// The limits in force now.
+    pub fn now(&self) -> Config {
+        self.at(minute_now())
+    }
+
+    /// The CPUs these limits name on this machine.
+    pub fn cores(&self) -> Result<Vec<usize>> {
+        self.cpu.cores.resolve(Machine::current().cpus)
+    }
+
+    /// Check the limits, every window and profile laid over them, and every profile over every window.
     pub fn validate(&self) -> Result<()> {
-        self.validate_limits()?;
+        let base = Config { chosen: None, ..self.clone() };
+        base.validate_limits()?;
+        let mut covered = vec![None::<usize>; 24 * 60];
+        for (i, w) in self.schedule.iter().enumerate() {
+            let (from, to) = w.span().with_context(|| format!("schedule window {}", i + 1))?;
+            let minutes: Vec<u32> =
+                if from < to { (from..to).collect() } else { (from..24 * 60).chain(0..to).collect() };
+            for m in minutes {
+                if let Some(other) = covered[m as usize].replace(i) {
+                    bail!("schedule windows {} and {} overlap at {:02}:{:02}", other + 1, i + 1, m / 60, m % 60);
+                }
+            }
+            base.layered(Some(w)).validate_limits().with_context(|| format!("schedule window {}-{}", w.from, w.to))?;
+        }
         for name in self.profiles.keys() {
-            self.with_profile(name)?.validate_limits().with_context(|| format!("profile `{name}`"))?;
+            let profiled = base.with_profile(name)?;
+            profiled.layered(None).validate_limits().with_context(|| format!("profile `{name}`"))?;
+            for w in &self.schedule {
+                profiled
+                    .layered(Some(w))
+                    .validate_limits()
+                    .with_context(|| format!("profile `{name}` in schedule window {}-{}", w.from, w.to))?;
+            }
         }
         Ok(())
     }
@@ -234,7 +512,7 @@ impl Config {
         if m.poll_ms < 100 {
             bail!("memory.poll_ms must be at least 100");
         }
-        parse_cores(&self.cpu.cores)?;
+        self.cores()?;
         if !(-20..=19).contains(&self.cpu.nice) {
             bail!("cpu.nice must be between -20 and 19");
         }
@@ -243,6 +521,23 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// CPUs as a list such as `0-11` or `0,4-5`, the form [`parse_cores`] reads.
+pub fn show_cores(cores: &[usize]) -> String {
+    let mut sorted = cores.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for c in sorted {
+        match runs.last_mut() {
+            Some((_, end)) if *end + 1 == c => *end = c,
+            _ => runs.push((c, c)),
+        }
+    }
+    let parts: Vec<String> =
+        runs.iter().map(|&(a, b)| if a == b { a.to_string() } else { format!("{a}-{b}") }).collect();
+    parts.join(",")
 }
 
 /// The CPUs a list such as `0,1`, `2-3` or `0,4-5` names, in order, each once.
@@ -277,6 +572,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn core_lists_show_as_the_runs_they_hold() {
+        assert_eq!(show_cores(&[0, 1, 2, 3]), "0-3");
+        assert_eq!(show_cores(&[5, 0, 4, 1]), "0-1,4-5");
+        assert_eq!(show_cores(&[3]), "3");
+        assert_eq!(parse_cores(&show_cores(&[0, 2, 3, 4, 7])).unwrap(), vec![0, 2, 3, 4, 7]);
+    }
+
+    #[test]
     fn core_lists_read_as_written() {
         assert_eq!(parse_cores("0,1").unwrap(), vec![0, 1]);
         assert_eq!(parse_cores("2-3").unwrap(), vec![2, 3]);
@@ -287,32 +590,112 @@ mod tests {
     }
 
     #[test]
-    fn a_file_sets_only_what_it_names_and_must_keep_the_thresholds_in_order() {
-        let c: Config = toml::from_str("[memory]\nstart_above_gib = 20\n").unwrap();
-        assert_eq!(c.memory.start_above_gib, 20.0);
-        assert_eq!(c.memory.stop_below_gib, 8.0);
-        assert_eq!(c.cpu.cores, "0,1");
+    fn the_defaults_come_from_the_machine_not_from_any_one_machine() {
+        // 64 GiB: a quarter is 16, an eighth 8, a twelfth 5.3. 8 GiB: 2, 1 and 0.7.
+        let big = Memory::for_machine(Machine { memory_gib: 64.0, cpus: 24 });
+        assert_eq!((big.start_above_gib, big.stop_below_gib, big.kill_below_gib), (16.0, 8.0, 5.3));
+        let small = Memory::for_machine(Machine { memory_gib: 8.0, cpus: 4 });
+        assert_eq!((small.start_above_gib, small.stop_below_gib, small.kill_below_gib), (2.0, 1.0, 0.7));
+        // A quarter of 24 CPUs is 6; of 4 it would be 1, and two is the floor; a machine of one has one.
+        assert_eq!(Cores::Share(4).resolve(24).unwrap(), (0..6).collect::<Vec<_>>());
+        assert_eq!(Cores::Share(4).resolve(4).unwrap(), vec![0, 1]);
+        assert_eq!(Cores::Share(4).resolve(1).unwrap(), vec![0]);
+        assert_eq!(Cores::Share(2).resolve(24).unwrap().len(), 12);
+        assert_eq!(Cores::Count(3).resolve(8).unwrap(), vec![0, 1, 2]);
+        assert!(Cores::Count(9).resolve(8).is_err());
+        assert!(Cores::List("0,30".into()).resolve(24).unwrap_err().to_string().contains("CPU 30"));
+    }
+
+    #[test]
+    fn cores_read_as_a_list_a_share_or_a_count() {
+        let read = |text: &str| toml::from_str::<Cpu>(&format!("cores = {text}")).unwrap().cores;
+        assert_eq!(read("\"0,1\""), Cores::List("0,1".into()));
+        assert_eq!(read("\"half\""), Cores::Share(2));
+        assert_eq!(read("\"all\""), Cores::Share(1));
+        assert_eq!(read("6"), Cores::Count(6));
+        assert_eq!(Cores::Share(2).to_string(), "half");
+    }
+
+    /// A machine file read with fixed thresholds and CPUs unless it sets its own, so the checks below do not
+    /// depend on the machine the tests run on.
+    fn machine_file(text: &str) -> Config {
+        let base = if text.contains("[memory]") {
+            ""
+        } else {
+            "[memory]\nstart_above_gib = 14\nstop_below_gib = 8\nkill_below_gib = 5\n"
+        };
+        let cpu = if text.contains("[cpu]") { "" } else { "[cpu]\ncores = \"0\"\n" };
+        toml::from_str(&format!("{base}{cpu}{text}")).unwrap()
+    }
+
+    #[test]
+    fn a_window_lays_its_limits_over_the_machines_while_it_lasts() {
+        let c = machine_file(
+            "[[schedule]]\nfrom = \"01:00\"\nto = \"09:00\"\nheavy_slots = 2\ncores = \"half\"\nstop_below_gib = 4\nkill_below_gib = 3\n",
+        );
         c.validate().unwrap();
-        let bad: Config = toml::from_str("[memory]\nstop_below_gib = 15\n").unwrap();
+        let night = c.at(3 * 60);
+        assert_eq!((night.locks.heavy_slots, night.cpu.cores.clone()), (2, Cores::Share(2)));
+        assert_eq!(
+            (night.memory.stop_below_gib, night.memory.kill_below_gib, night.memory.start_above_gib),
+            (4.0, 3.0, 14.0)
+        );
+        // 09:00 is the first minute after it, 00:59 the last before it.
+        for minute in [9 * 60, 59] {
+            let day = c.at(minute);
+            assert_eq!((day.locks.heavy_slots, day.memory.stop_below_gib), (1, 8.0), "at minute {minute}");
+        }
+        assert_eq!(c.at(60).locks.heavy_slots, 2);
+        assert_eq!(c.at(9 * 60 - 1).locks.heavy_slots, 2);
+    }
+
+    #[test]
+    fn a_window_may_cross_midnight_and_windows_may_not_overlap() {
+        let c = machine_file("[[schedule]]\nfrom = \"22:30\"\nto = \"02:00\"\nheavy_slots = 3\n");
+        c.validate().unwrap();
+        for (minute, slots) in [(22 * 60 + 29, 1), (22 * 60 + 30, 3), (0, 3), (60 + 59, 3), (2 * 60, 1)] {
+            assert_eq!(c.at(minute).locks.heavy_slots, slots, "at minute {minute}");
+        }
+        let both = machine_file(
+            "[[schedule]]\nfrom = \"22:00\"\nto = \"02:00\"\n[[schedule]]\nfrom = \"01:00\"\nto = \"03:00\"\n",
+        );
+        assert!(both.validate().unwrap_err().to_string().contains("windows 1 and 2 overlap at 01:00"));
+        for bad in ["\"24:00\"", "\"1:60\"", "\"noon\""] {
+            let c: Config = toml::from_str(&format!("[[schedule]]\nfrom = {bad}\nto = \"02:00\"\n")).unwrap();
+            assert!(format!("{:#}", c.validate().unwrap_err()).contains("HH:MM"), "{bad}");
+        }
+        let empty = machine_file("[[schedule]]\nfrom = \"02:00\"\nto = \"02:00\"\n");
+        assert!(format!("{:#}", empty.validate().unwrap_err()).contains("covers no time"));
+    }
+
+    #[test]
+    fn a_window_and_a_profile_must_each_keep_the_thresholds_in_order() {
+        // The night lowers the stop to 4 but leaves the kill at 5: the guards would kill before they stop.
+        let c = machine_file("[[schedule]]\nfrom = \"01:00\"\nto = \"09:00\"\nstop_below_gib = 4\n");
+        assert!(format!("{:#}", c.validate().unwrap_err()).contains("window 01:00-09:00"));
+        let bad: Config =
+            toml::from_str("[memory]\nstart_above_gib = 14\nstop_below_gib = 15\nkill_below_gib = 5\n").unwrap();
         assert!(bad.validate().is_err(), "stop below 15 is above the start at 14");
         assert!(toml::from_str::<Config>("[memory]\nstart_above = 20\n").is_err(), "unknown keys are refused");
     }
 
     #[test]
-    fn a_profile_lays_its_own_limits_over_the_machines() {
-        let c: Config = toml::from_str(
-            "[memory]\ngrace_s = 5\n[profiles.soak]\nstart_above_gib = 6\nstop_below_gib = 3\nkill_below_gib = 3\ncores = \"2-3\"\n",
-        )
-        .unwrap();
+    fn a_profile_lays_its_own_limits_over_the_window_of_the_time() {
+        let c = machine_file(
+            "[memory]\nstart_above_gib = 14\nstop_below_gib = 8\nkill_below_gib = 5\ngrace_s = 5\n\
+             [profiles.soak]\nstart_above_gib = 6\nstop_below_gib = 3\nkill_below_gib = 3\ncores = \"1\"\n\
+             [[schedule]]\nfrom = \"01:00\"\nto = \"09:00\"\nheavy_slots = 2\nstop_below_gib = 4\nkill_below_gib = 4\nnice = 10\n",
+        );
         c.validate().unwrap();
         let soak = c.with_profile("soak").unwrap();
-        assert_eq!(
-            (soak.memory.start_above_gib, soak.memory.stop_below_gib, soak.memory.kill_below_gib),
-            (6.0, 3.0, 3.0)
-        );
-        assert_eq!((soak.memory.grace_s, soak.cpu.cores.as_str(), soak.cpu.nice), (5, "2-3", 19));
+        let day = soak.at(12 * 60);
+        assert_eq!((day.memory.start_above_gib, day.memory.stop_below_gib, day.memory.kill_below_gib), (6.0, 3.0, 3.0));
+        assert_eq!((day.memory.grace_s, day.cpu.cores.clone(), day.cpu.nice), (5, Cores::List("1".into()), 19));
+        // At night the profile's floors still win, and what it leaves out (the slots, the priority) is the window's.
+        let night = soak.at(2 * 60);
+        assert_eq!((night.memory.stop_below_gib, night.locks.heavy_slots, night.cpu.nice), (3.0, 2, 10));
         assert!(c.with_profile("other").unwrap_err().to_string().contains("it has soak"));
-        let bad: Config = toml::from_str("[profiles.bad]\nstop_below_gib = 20\n").unwrap();
+        let bad: Config = toml::from_str("[memory]\nstart_above_gib = 14\nstop_below_gib = 8\nkill_below_gib = 5\n[profiles.bad]\nstop_below_gib = 20\n").unwrap();
         assert!(format!("{:#}", bad.validate().unwrap_err()).contains("profile `bad`"));
     }
 }

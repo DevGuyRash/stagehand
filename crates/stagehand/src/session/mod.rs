@@ -913,14 +913,11 @@ fn watch(
             let procs: Vec<(u32, Option<u64>)> = groups.lock().map(|g| g.clone()).unwrap_or_default();
             let pids: Vec<u32> = procs.iter().filter(|p| ours(p)).map(|p| p.0).collect();
             let mut found: Option<(machine::Stop, bool)> = None;
-            if available < limits.kill_below_gib {
-                found = Some((
-                    machine::Stop::Critical { available_gib: available, below_gib: limits.kill_below_gib },
-                    true,
-                ));
-            } else if available < limits.stop_below_gib {
-                found =
-                    Some((machine::Stop::Low { available_gib: available, below_gib: limits.stop_below_gib }, false));
+            let (stop_below, kill_below) = limits.floors();
+            if available < kill_below {
+                found = Some((machine::Stop::Critical { available_gib: available, below_gib: kill_below }, true));
+            } else if available < stop_below {
+                found = Some((machine::Stop::Low { available_gib: available, below_gib: stop_below }, false));
             } else if let Some(max) = limits.run_max_gib {
                 let used: u64 = pids.iter().map(|p| probe.tree(*p).values().sum::<u64>()).sum();
                 let used = used as f64 / memory::GIB;

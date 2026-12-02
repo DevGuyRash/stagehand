@@ -2,7 +2,7 @@
 //! platform lets it, and a watchdog that stops the whole tree when memory runs low, the run outgrows its cap, its
 //! deadline passes or the lab is interrupted.
 
-use super::config::{Config, Enforce, parse_cores};
+use super::config::{Config, Enforce};
 use super::memory::{GIB, Probe};
 use anyhow::{Context, Result};
 use std::process::{Child, Command, ExitStatus};
@@ -10,7 +10,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// The limits a run is held to, read from the user's configuration.
+/// The limits a run is held to, read from the user's configuration at the time it starts. Its CPUs, priority, cap and
+/// grace stay those of its start; the memory floors it is stopped at follow the schedule while it runs.
 #[derive(Debug, Clone)]
 pub struct Limits {
     pub start_above_gib: f64,
@@ -22,11 +23,15 @@ pub struct Limits {
     pub cores: Vec<usize>,
     pub nice: i32,
     pub enforce: Enforce,
+    /// The configuration these came from, when it has a schedule: the floors are read from it anew as the day goes.
+    source: Option<Box<Config>>,
 }
 
 impl Limits {
+    /// The limits in force now under `config` (its schedule's window of the time, then its chosen profile).
     pub fn from_config(config: &Config) -> Result<Limits> {
-        let m = &config.memory;
+        let now = config.now();
+        let m = &now.memory;
         Ok(Limits {
             start_above_gib: m.start_above_gib,
             stop_below_gib: m.stop_below_gib,
@@ -34,10 +39,23 @@ impl Limits {
             run_max_gib: m.run_max_gib,
             poll: Duration::from_millis(m.poll_ms),
             grace: Duration::from_secs(m.grace_s),
-            cores: parse_cores(&config.cpu.cores)?,
-            nice: config.cpu.nice,
-            enforce: config.enforce,
+            cores: now.cores()?,
+            nice: now.cpu.nice,
+            enforce: now.enforce,
+            source: (!config.schedule.is_empty()).then(|| Box::new(config.clone())),
         })
+    }
+
+    /// The memory floors in force now, `(stop_below_gib, kill_below_gib)`: those of the window of the time where the
+    /// configuration has a schedule, the ones read at the start otherwise.
+    pub fn floors(&self) -> (f64, f64) {
+        match &self.source {
+            Some(config) => {
+                let now = config.now();
+                (now.memory.stop_below_gib, now.memory.kill_below_gib)
+            }
+            None => (self.stop_below_gib, self.kill_below_gib),
+        }
     }
 }
 
@@ -292,16 +310,11 @@ impl Guarded {
                 } else if now >= next_probe {
                     next_probe = now + self.limits.poll;
                     let available = self.probe.available_gib();
-                    if available < self.limits.kill_below_gib {
-                        found = Some((
-                            Stop::Critical { available_gib: available, below_gib: self.limits.kill_below_gib },
-                            true,
-                        ));
-                    } else if available < self.limits.stop_below_gib {
-                        found = Some((
-                            Stop::Low { available_gib: available, below_gib: self.limits.stop_below_gib },
-                            false,
-                        ));
+                    let (stop_below, kill_below) = self.limits.floors();
+                    if available < kill_below {
+                        found = Some((Stop::Critical { available_gib: available, below_gib: kill_below }, true));
+                    } else if available < stop_below {
+                        found = Some((Stop::Low { available_gib: available, below_gib: stop_below }, false));
                     } else if let Some(max) = self.limits.run_max_gib {
                         let used = self.probe.tree(self.child.id()).values().sum::<u64>() as f64 / GIB;
                         if used > max {

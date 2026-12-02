@@ -1,6 +1,9 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 //! `stagehand` as a user or another project's script runs it. Memory levels are rehearsed through
-//! `STAGEHAND_AVAILABLE_FILE`, so these tests never depend on, or press on, the machine's real memory.
+//! `STAGEHAND_AVAILABLE_FILE` and the time of day through `STAGEHAND_CLOCK_FILE`, so these tests never depend on, or
+//! press on, the machine's real memory or clock. The machine itself stands in as one of 64 GiB and 8 CPUs, so the
+//! defaults made from it are known: heavy runs start above 16 GiB, are stopped below 8 and killed below 5.3 (a quarter,
+//! an eighth and a twelfth of 64, to a tenth), on a quarter of the CPUs (0 and 1).
 
 use std::path::{Path, PathBuf};
 
@@ -33,6 +36,12 @@ impl Lab {
         self.dir.path().join(name)
     }
 
+    fn set_clock(&self, time: &str) {
+        let tmp = self.path("clock.tmp");
+        std::fs::write(&tmp, time).unwrap();
+        std::fs::rename(tmp, self.path("clock")).unwrap();
+    }
+
     fn set_available(&self, gib: f64) {
         let tmp = self.path("available.tmp");
         std::fs::write(&tmp, gib.to_string()).unwrap();
@@ -44,6 +53,9 @@ impl Lab {
         c.env("STAGEHAND_MACHINE", self.path("machine.toml"))
             .env("STAGEHAND_RUN_DIR", self.path("run"))
             .env("STAGEHAND_AVAILABLE_FILE", self.path("available"))
+            .env("STAGEHAND_CLOCK_FILE", self.path("clock"))
+            .env("STAGEHAND_MACHINE_GIB", "64")
+            .env("STAGEHAND_MACHINE_CPUS", "8")
             .current_dir(self.dir.path());
         c
     }
@@ -117,7 +129,7 @@ fn a_held_command_runs_on_the_lab_cores_at_low_priority_and_its_status_passes_th
     ]);
     assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
     let stdout = text(&out.stdout);
-    // The defaults: CPUs 0 and 1, niceness 19.
+    // The defaults: a quarter of the eight CPUs (0 and 1), niceness 19.
     assert!(stdout.contains("Cpus_allowed_list:\t0-1"), "{stdout}");
     assert_eq!(stdout.lines().nth(1), Some("19"), "{stdout}");
     assert!(text(&out.stderr).contains("heavy run under soft: the watchdog"), "{}", text(&out.stderr));
@@ -130,7 +142,7 @@ fn a_heavy_run_with_too_little_memory_does_not_run() {
     let out = lab.run(&["hold", "--no-wait", "--", "touch", "ran"]);
     assert_eq!(out.status.code(), Some(75));
     assert!(
-        text(&out.stderr).contains("NOT RUN (memory: 10.0 GiB available, a heavy run starts above 14)"),
+        text(&out.stderr).contains("NOT RUN (memory: 10.0 GiB available, a heavy run starts above 16)"),
         "{}",
         text(&out.stderr)
     );
@@ -194,7 +206,7 @@ fn critical_memory_kills_at_once() {
     let (out, took) = finish(child, Duration::from_secs(30));
     assert_eq!(out.status.code(), Some(75));
     assert!(
-        text(&out.stderr).contains("STOPPED (memory: 4.0 GiB available, below 5: killed at once)"),
+        text(&out.stderr).contains("STOPPED (memory: 4.0 GiB available, below 5.3: killed at once)"),
         "{}",
         text(&out.stderr)
     );
@@ -337,8 +349,11 @@ fn status_says_why_a_heavy_run_would_wait() {
     let stdout = text(&out.stdout);
     for line in [
         format!("config: {}", lab.path("machine.toml").display()),
-        "memory: 10.0 GiB available; heavy runs start above 14, everything is stopped below 8 and killed below 5; per-run cap none".into(),
-        "heavy run now: would wait (10.0 GiB is not above 14)".into(),
+        "machine: 64.0 GiB of memory, 8 CPUs".into(),
+        "memory: 10.0 GiB available; heavy runs start above 16, everything is stopped below 8 and killed below 5.3; per-run cap none".into(),
+        "heavy run now: would wait (10.0 GiB is not above 16)".into(),
+        "cpu: cores quarter (0-1), nice 19".into(),
+        "heavy runs at a time: 1".into(),
         "heavy slot 0: free".into(),
     ] {
         assert!(stdout.contains(&line), "missing `{line}` in\n{stdout}");
@@ -346,11 +361,113 @@ fn status_says_why_a_heavy_run_would_wait() {
 }
 
 #[test]
+fn the_defaults_are_made_from_the_machine_and_the_file_overrides_them() {
+    // A small machine: a quarter, an eighth and a twelfth of 8 GiB are 2, 1 and 0.7; a quarter of 2 CPUs is under the
+    // floor of two, so both.
+    let lab = Lab::new("", 3.0);
+    let out =
+        lab.cmd().env("STAGEHAND_MACHINE_GIB", "8").env("STAGEHAND_MACHINE_CPUS", "2").arg("status").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    for line in [
+        "machine: 8.0 GiB of memory, 2 CPUs",
+        "heavy runs start above 2, everything is stopped below 1 and killed below 0.7",
+        "heavy run now: could start",
+        "cpu: cores quarter (0-1), nice 19",
+    ] {
+        assert!(stdout.contains(line), "missing `{line}` in\n{stdout}");
+    }
+
+    // Any of it may be set: CPUs as a share or a count of the machine's, or as a list.
+    for (cores, shown) in [("\"half\"", "half (0-3)"), ("3", "3 (0-2)"), ("\"2,5-6\"", "2,5-6 (2,5-6)")] {
+        std::fs::write(lab.path("machine.toml"), format!("[memory]\nstart_above_gib = 20\n[cpu]\ncores = {cores}\n"))
+            .unwrap();
+        let stdout = text(&lab.run(&["status"]).stdout);
+        assert!(stdout.contains(&format!("cpu: cores {shown}, nice 19")), "{cores}: {stdout}");
+        assert!(
+            stdout.contains("heavy runs start above 20, everything is stopped below 8 and killed below 5.3"),
+            "{stdout}"
+        );
+    }
+    // CPUs the machine does not have are refused, whichever way they are named.
+    for cores in ["\"6-9\"", "9", "0"] {
+        std::fs::write(lab.path("machine.toml"), format!("[cpu]\ncores = {cores}\n")).unwrap();
+        let out = lab.run(&["status"]);
+        assert_eq!(out.status.code(), Some(1), "{cores}: {}", text(&out.stdout));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_of_the_schedule_holds_its_limits_while_it_lasts() {
+    let lab = Lab::new(
+        &format!(
+            "{QUICK}[[schedule]]\nfrom = \"01:00\"\nto = \"09:00\"\nheavy_slots = 2\ncores = \"half\"\nstop_below_gib = 4\nkill_below_gib = 3\n"
+        ),
+        20.0,
+    );
+    lab.set_clock("02:00");
+    let stdout = text(&lab.run(&["status"]).stdout);
+    for line in [
+        "schedule 01:00-09:00: heavy slots 2, stop below 4, kill below 3, cores half",
+        "now (02:00): in the window 01:00-09:00",
+        "heavy runs start above 16, everything is stopped below 4 and killed below 3",
+        "cpu: cores half (0-3), nice 19",
+        "heavy runs at a time: 2",
+    ] {
+        assert!(stdout.contains(line), "missing `{line}` in\n{stdout}");
+    }
+
+    // In the window two heavy runs go at once, on half the CPUs.
+    let first = lab.spawn(&["hold", "--", "sh", "-c", "echo $$ > fg; while :; do sleep 0.1; done"]);
+    let fg = lab.pid("fg");
+    let out = lab.run(&["hold", "--no-wait", "--", "grep", "Cpus_allowed_list", "/proc/self/status"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("Cpus_allowed_list:\t0-3"), "{}", text(&out.stdout));
+
+    // Out of it, one: the first run keeps its slot, and the next waits for it.
+    lab.set_clock("10:00");
+    let out = lab.run(&["hold", "--no-wait", "--", "true"]);
+    assert_eq!(out.status.code(), Some(75));
+    assert!(text(&out.stderr).contains("NOT RUN (every heavy slot is held: pid"), "{}", text(&out.stderr));
+    let stdout = text(&lab.run(&["status"]).stdout);
+    assert!(stdout.contains("now (10:00): in no window, the machine's own limits"), "{stdout}");
+    assert!(stdout.contains("heavy runs at a time: 1"), "{stdout}");
+
+    // A running run's memory floors follow the clock: 6 GiB is above the window's 4 but under the day's 8.
+    lab.set_clock("02:00");
+    lab.set_available(6.0);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!gone(fg), "6 GiB is above the window's floor of 4");
+    lab.set_clock("10:00");
+    let (out, _) = finish(first, Duration::from_secs(30));
+    assert_eq!(out.status.code(), Some(75));
+    assert!(text(&out.stderr).contains("STOPPED (memory: 6.0 GiB available, below 8)"), "{}", text(&out.stderr));
+    assert!(all_gone(&[fg]));
+}
+
+#[test]
 fn a_bad_configuration_is_refused_with_its_reason() {
-    let lab = Lab::new("[memory]\nstop_below_gib = 15\n", 20.0);
+    // Above the machine's 16, where heavy runs start.
+    let lab = Lab::new("[memory]\nstop_below_gib = 17\n", 20.0);
     let out = lab.run(&["hold", "--", "true"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).contains("kill_below_gib <= stop_below_gib <= start_above_gib"), "{}", text(&out.stderr));
+
+    // A window that would cross the thresholds, and windows that overlap, are refused the same way.
+    std::fs::write(lab.path("machine.toml"), "[[schedule]]\nfrom = \"01:00\"\nto = \"09:00\"\nkill_below_gib = 9\n")
+        .unwrap();
+    let out = lab.run(&["status"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("schedule window 01:00-09:00"), "{}", text(&out.stderr));
+    std::fs::write(
+        lab.path("machine.toml"),
+        "[[schedule]]\nfrom = \"22:00\"\nto = \"02:00\"\n[[schedule]]\nfrom = \"01:00\"\nto = \"09:00\"\n",
+    )
+    .unwrap();
+    let out = lab.run(&["status"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("schedule windows 1 and 2 overlap at 01:00"), "{}", text(&out.stderr));
 }
 
 fn fake_game(root: &Path) -> PathBuf {
@@ -417,7 +534,7 @@ fn a_profile_in_the_users_file_carries_its_own_lines() {
         5.0,
     );
     let out = lab.run(&["hold", "--no-wait", "--", "true"]);
-    assert_eq!(out.status.code(), Some(75), "5 GiB is under the machine's 14");
+    assert_eq!(out.status.code(), Some(75), "5 GiB is under the machine's 16");
     let out = lab.run(&["status", "--profile", "soak"]);
     let stdout = text(&out.stdout);
     assert!(stdout.contains("limits: profile soak"), "{stdout}");

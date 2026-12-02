@@ -45,8 +45,9 @@ impl Wait {
 }
 
 /// Wait for a heavy slot and enough memory, as `wait` allows. The lock is taken first and memory read after, so a
-/// run that just ended has given its memory back before the next one is judged. `note` hears why the run waits
-/// whenever that changes, and once a minute while it does not.
+/// run that just ended has given its memory back before the next one is judged. The slots and the memory a run needs
+/// are those of the time it tries (a window of the schedule may open or close while it waits). `note` hears why the
+/// run waits whenever that changes, and once a minute while it does not.
 pub fn start_heavy(
     config: &Config,
     command: &str,
@@ -58,17 +59,15 @@ pub fn start_heavy(
     let mut last = String::new();
     let mut said = Instant::now();
     loop {
-        let reason = match lock::try_take(&config.locks, command)? {
+        let now = config.now();
+        let reason = match lock::try_take(&now.locks, command)? {
             Ok(held) => {
                 let available = probe.available_gib();
-                if available > config.memory.start_above_gib {
+                if available > now.memory.start_above_gib {
                     return Ok(Ok(held));
                 }
                 drop(held);
-                format!(
-                    "memory: {available:.1} GiB available, a heavy run starts above {}",
-                    config.memory.start_above_gib
-                )
+                format!("memory: {available:.1} GiB available, a heavy run starts above {}", now.memory.start_above_gib)
             }
             Err(busy) => busy.to_string(),
         };

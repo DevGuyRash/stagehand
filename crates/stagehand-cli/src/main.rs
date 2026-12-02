@@ -600,8 +600,8 @@ fn hold(
         "stagehand: {} run under {}; cores {}, nice {}",
         if light { "light" } else { "heavy" },
         enforcement,
-        config.cpu.cores,
-        config.cpu.nice
+        machine::config::show_cores(&limits.cores),
+        limits.nice
     );
     let outcome = guard::Guarded::spawn(prepared, enforcement, &limits)?.watch(deadline.map(Duration::from_secs))?;
     Ok(match outcome {
@@ -732,10 +732,27 @@ fn status(profile: Option<&str>) -> Result<i32> {
         (None, Some(path)) => println!("config: defaults (no file at {})", path.display()),
         (None, None) => println!("config: defaults"),
     }
+    let this = machine::config::Machine::current();
+    println!(
+        "machine: {:.1} GiB of memory, {} CPUs (the defaults are made from these; the file overrides any of them)",
+        this.memory_gib, this.cpus
+    );
+    for w in &machine.schedule {
+        println!("schedule {}", w.summary());
+    }
+    let minute = machine::config::minute_now();
+    match config.window_at(minute) {
+        Some(w) => println!("now ({:02}:{:02}): in the window {}-{}", minute / 60, minute % 60, w.from, w.to),
+        None if !config.schedule.is_empty() => {
+            println!("now ({:02}:{:02}): in no window, the machine's own limits", minute / 60, minute % 60)
+        }
+        None => {}
+    }
     if let Some(name) = profile {
         println!("limits: profile {name}");
     }
-    let m = &config.memory;
+    let now = config.at(minute);
+    let m = &now.memory;
     let available = memory::Probe::new().available_gib();
     println!(
         "memory: {available:.1} GiB available; heavy runs start above {}, everything is stopped below {} and killed below {}; per-run cap {}",
@@ -752,7 +769,7 @@ fn status(profile: Option<&str>) -> Result<i32> {
             format!("would wait ({available:.1} GiB is not above {})", m.start_above_gib)
         }
     );
-    let hard = match (config.enforce, m.run_max_gib) {
+    let hard = match (now.enforce, m.run_max_gib) {
         (machine::config::Enforce::Soft, _) => "soft: the watchdog (enforce = soft)".to_string(),
         (_, max) if cfg!(windows) => {
             machine::Enforcement::JobObject { memory_max: max.map(guard::scope_memory_max) }.to_string()
@@ -764,13 +781,32 @@ fn status(profile: Option<&str>) -> Result<i32> {
         _ => "soft: the watchdog (no capped scope on this platform)".to_string(),
     };
     println!("enforcement: {hard}");
-    println!("cpu: cores {}, nice {}", config.cpu.cores, config.cpu.nice);
+    let pinning =
+        if cfg!(target_os = "macos") { "; macOS cannot pin a process to CPUs, so only nice holds" } else { "" };
+    println!(
+        "cpu: cores {} ({}), nice {}{pinning}",
+        now.cpu.cores,
+        machine::config::show_cores(&now.cores()?),
+        now.cpu.nice
+    );
     println!("lock folder: {}", lock::run_dir().display());
-    let state = lock::state(&config.locks)?;
+    println!("heavy runs at a time: {}", now.locks.heavy_slots);
+    // A run keeps the slot it started in when its window closes, so every slot any window opens is shown while held.
+    let mut locks = now.locks.clone();
+    locks.heavy_slots = machine.schedule.iter().filter_map(|w| w.heavy_slots).fold(locks.heavy_slots, u32::max);
+    let state = lock::state(&locks)?;
     for (slot, held) in &state.slots {
+        let beyond = *slot >= now.locks.heavy_slots;
         match held {
+            None if beyond => {}
             None => println!("heavy slot {slot}: free"),
-            Some(Some(h)) => println!("heavy slot {slot}: held by pid {} ({}) in {}", h.pid, h.command, h.cwd),
+            Some(Some(h)) => println!(
+                "heavy slot {slot}: held by pid {} ({}) in {}{}",
+                h.pid,
+                h.command,
+                h.cwd,
+                if beyond { " (a slot of a window that has closed)" } else { "" }
+            ),
             Some(None) => println!("heavy slot {slot}: held"),
         }
     }

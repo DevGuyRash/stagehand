@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 anyhow = "1.0.105"
 full_moon = { version = "2.2.0", default-features = false }
+jiff = "1.0.2"
 kahlua = { git = "https://github.com/DevGuyRash/kahlua-rs", rev = "ed9b978a0a1664c90c5f30fed1c72aee47c3253c" }
 kahlua-compiler = { git = "https://github.com/DevGuyRash/kahlua-rs", rev = "ed9b978a0a1664c90c5f30fed1c72aee47c3253c" }
 kahlua-pz = { git = "https://github.com/DevGuyRash/kahlua-rs", rev = "ed9b978a0a1664c90c5f30fed1c72aee47c3253c" }
