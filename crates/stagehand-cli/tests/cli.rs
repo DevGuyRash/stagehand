@@ -428,7 +428,7 @@ fn status_says_why_a_heavy_run_would_wait() {
         format!("config: {}", lab.path("machine.toml").display()),
         "machine: 64.0 GiB of memory, 8 CPUs this process may use (0-7)".into(),
         "memory: 10.0 GiB available; heavy runs start above 16, everything is stopped below 8 and killed below 5.3; per-run cap none".into(),
-        "): would wait (10.0 GiB is not above 16)".into(),
+        "): would wait (memory: 10.0 GiB available, a heavy run starts above 16)".into(),
         "cpu: cores quarter (6-7), nice 19".into(),
         "heavy runs at a time: 1".into(),
         "heavy slot 0: free".into(),
@@ -538,7 +538,7 @@ fn a_window_of_the_schedule_holds_its_limits_while_it_lasts() {
         "heavy runs at a time: 1",
         "heavy slot 0: free",
         "(beyond the slots of this time; it counts until it ends)",
-        "): would wait (every heavy slot is held: 1 of 1)",
+        "): would wait (every heavy slot is held (1 of 1): pid",
     ] {
         assert!(stdout.contains(line), "missing `{line}` in\n{stdout}");
     }
@@ -750,20 +750,43 @@ fn a_waiter_that_could_not_start_now_lets_the_next_one_go() {
 #[cfg(unix)]
 #[test]
 fn a_stopped_waiter_keeps_its_place_but_holds_no_one_up() {
+    /// A stopped process, continued and ended however the test ends.
+    struct Stopped(u32);
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            let _ = Command::new("kill").args(["-CONT", &self.0.to_string()]).status();
+        }
+    }
     let lab = Lab::quick(20.0);
     let (a, b) = (lab.project("a"), lab.project("b"));
     let held = lab.hold_slot();
     let a1 = lab.queue(&a, "a1");
     let b1 = lab.queue(&b, "b1");
-    // Stopped (as Ctrl-Z stops it), a1 tries no more: after a few seconds b1 goes past it.
-    Command::new("kill").args(["-STOP", &a1.id().to_string()]).status().unwrap();
+    // Stopped (as Ctrl-Z stops it) between tries, never while it holds the admission lock (it holds that for
+    // milliseconds of each half second), a1 tries no more: after a few seconds b1 goes past it.
+    let gate = lab.path("run/admission.lock");
+    let mut stopped = None;
+    for _ in 0..40 {
+        Command::new("kill").args(["-STOP", &a1.id().to_string()]).status().unwrap();
+        let guard = Stopped(a1.id());
+        std::thread::sleep(Duration::from_millis(50));
+        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&gate).unwrap();
+        if file.try_lock().is_ok() {
+            drop(file);
+            stopped = Some(guard);
+            break;
+        }
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    let stopped = stopped.expect("a1 stopped outside admission");
     Lab::release(held);
     let (out, took) = finish(b1, Duration::from_secs(40));
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(took < Duration::from_secs(30), "{took:?}");
     assert!(lab.in_line(a1.id()).ends_with("(not trying: stopped or hung?)"));
     // Continued, it takes its turn.
-    Command::new("kill").args(["-CONT", &a1.id().to_string()]).status().unwrap();
+    drop(stopped);
     let (out, _) = finish(a1, Duration::from_secs(30));
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(lab.order(), "b1\na1\n");
@@ -872,7 +895,7 @@ fn a_profile_in_the_users_file_carries_its_own_lines() {
     assert!(stdout.contains("limits: profile soak"), "{stdout}");
     assert!(stdout.contains("heavy runs start above 6, everything is stopped below 3 and killed below 3"), "{stdout}");
     assert!(stdout.contains("profile soak: start above 6, stop below 3, kill below 3"), "{stdout}");
-    assert!(stdout.contains("would wait (5.0 GiB is not above 6)"), "{stdout}");
+    assert!(stdout.contains("would wait (memory: 5.0 GiB available, a heavy run starts above 6)"), "{stdout}");
 
     // Above the profile's 6, the run starts; under its 3, it is killed at once (its stop and kill lines are one).
     lab.set_available(7.0);

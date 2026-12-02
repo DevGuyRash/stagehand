@@ -52,17 +52,21 @@ pub struct Waiter {
     /// The turn count when it joined.
     pub joined_turn: u64,
     pub since_unix: u64,
-    /// When it last tried, and the memory it needs available to start (its gate then).
+    /// The profile it is held to and the memory it says it needs: with the limits of the moment, its gate.
+    pub profile: Option<String>,
+    pub need_gib: f64,
+    /// When it last tried, its gate then, and what held it back.
     pub tried_unix: u64,
     pub wants_gib: f64,
     pub blocked: Blocked,
 }
 
 impl Waiter {
-    /// Whether it could take a free slot now: it tries still, its project is not paused, and the memory it needs is
-    /// available.
-    pub fn could_start(&self, available_gib: f64, now_unix: u64) -> bool {
-        self.fresh(now_unix) && self.blocked != Blocked::Paused && available_gib > self.wants_gib
+    /// Whether it could take a free slot now, its gate being `gate_gib`: it tries still and that much memory is
+    /// available. (Its gate and whether its project is paused are the moment's to say, never its note's: a note
+    /// written under other limits, or while paused, is stale.)
+    pub fn could_start(&self, gate_gib: f64, available_gib: f64, now_unix: u64) -> bool {
+        self.fresh(now_unix) && available_gib > gate_gib
     }
 
     /// Whether it tries still (stopped or hung waiters do not).
@@ -120,9 +124,11 @@ impl Counters {
         write_atomically(&dir.join("counters.json"), &serde_json::to_string(self)?)
     }
 
-    /// Count a turn for `project`.
-    pub fn serve(&mut self, project: &str) {
+    /// Count a turn for `project`. Only projects still waiting keep their last turn: one that joins anew is placed by
+    /// the turn count it joins at, which is later than any it had.
+    pub fn serve(&mut self, project: &str, waiting: &[Waiter]) {
         self.turn += 1;
+        self.served.retain(|p, _| waiting.iter().any(|w| &w.project.id == p));
         self.served.insert(project.to_string(), self.turn);
     }
 }
@@ -135,14 +141,18 @@ pub struct Line {
 }
 
 impl Line {
-    /// The waiters ahead of ticket `seq` that could take a free slot now.
-    pub fn in_the_way(&self, seq: u64, available_gib: f64, now_unix: u64) -> Vec<&Waiter> {
-        self.waiting.iter().take_while(|w| w.seq != seq).filter(|w| w.could_start(available_gib, now_unix)).collect()
-    }
-
-    /// The first waiter in turn that still tries: whose project a slot would next go to.
-    pub fn next_fresh(&self, now_unix: u64) -> Option<&Waiter> {
-        self.waiting.iter().find(|w| w.fresh(now_unix))
+    /// The waiters that could take a free slot now (each with its gate from `gate`), and `me` if given, in the order
+    /// a free slot would go to them: turns rotate among these only, while every waiting run keeps its project's age.
+    pub fn eligible(
+        &self,
+        served: &BTreeMap<String, u64>,
+        gate: impl Fn(&Waiter) -> f64,
+        available_gib: f64,
+        now_unix: u64,
+        me: Option<u64>,
+    ) -> Vec<Waiter> {
+        let keep = |w: &Waiter| Some(w.seq) == me || w.could_start(gate(w), available_gib, now_unix);
+        in_turn_among(self.waiting.clone(), served, keep)
     }
 }
 
@@ -165,6 +175,18 @@ pub(super) fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// A path as a key: as written where it is text, else its bytes (two paths differing only in bytes that are not text
+/// must never share a key).
+fn key(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) => text.strip_prefix(r"\\?\").unwrap_or(text).to_string(),
+        None => {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            format!("bytes:{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        }
+    }
+}
+
 /// Write `text` to `path` whole or not at all (a reader never sees half a note).
 fn write_atomically(path: &Path, text: &str) -> Result<()> {
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
@@ -182,40 +204,47 @@ fn shown(path: &Path) -> String {
 /// worktree of a repository shares one; a submodule, or a repository with its `.git` kept elsewhere, has its own),
 /// else `dir` itself.
 pub fn project_of(dir: &Path) -> Project {
-    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let dir = resolved(dir);
+    // As git reads them: a `.git` file's `gitdir: <path>`, and a `commondir` file, each to its end less its newline.
+    let line = |text: String| text.trim_end_matches(['\n', '\r']).to_string();
+    let common_of = |gitdir: PathBuf| match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(c) => {
+            let c = PathBuf::from(line(c));
+            if c.is_absolute() { c } else { gitdir.join(c) }
+        }
+        Err(_) => gitdir,
+    };
     for d in dir.ancestors() {
         let git = d.join(".git");
         let common = if git.is_dir() {
-            Some(git.clone())
+            Some(common_of(git.clone()))
         } else if git.is_file() {
-            // `gitdir: <path>`; a linked worktree's gitdir names the common directory in its `commondir` file.
+            // A linked worktree's gitdir names the common directory in its `commondir` file.
             std::fs::read_to_string(&git).ok().and_then(|text| {
-                let named = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+                let named = PathBuf::from(line(text).strip_prefix("gitdir: ")?);
                 let gitdir = if named.is_absolute() { named } else { d.join(named) };
-                let common = match std::fs::read_to_string(gitdir.join("commondir")) {
-                    Ok(c) => {
-                        let c = PathBuf::from(c.trim());
-                        if c.is_absolute() { c } else { gitdir.join(c) }
-                    }
-                    Err(_) => gitdir,
-                };
-                Some(common)
+                Some(common_of(gitdir))
             })
         } else {
             None
         };
         if let Some(common) = common {
-            let common = common.canonicalize().unwrap_or(common);
+            let common = resolved(&common);
             // A repository's own `.git` is named by the folder it sits in; any other common directory by `d`.
             let name = if common.file_name().is_some_and(|n| n == ".git") {
                 common.parent().map(shown).unwrap_or_else(|| shown(d))
             } else {
                 shown(d)
             };
-            return Project { id: shown(&common), name };
+            return Project { id: key(&common), name };
         }
     }
-    Project { id: shown(&dir), name: shown(&dir) }
+    Project { id: key(&dir), name: shown(&dir) }
+}
+
+/// A path resolved as far as it can be (links followed), else made absolute, the same way wherever it is asked.
+pub fn resolved(path: &Path) -> PathBuf {
+    path.canonicalize().or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The project of the folder this process runs in.
@@ -229,12 +258,18 @@ fn program_of(command: &str) -> String {
     Path::new(first).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| first.to_string())
 }
 
-/// Every live waiter (tickets whose waiter has gone are cleared away).
+/// Every live waiter (tickets whose waiter has gone are cleared away). A line that cannot be read is an error, never
+/// taken for empty.
 pub(super) fn scan(run: &Path) -> Result<Vec<Waiter>> {
     let dir = queue_dir(run);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
+    };
     let mut waiters = Vec::new();
-    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let path = entry.path();
+    for entry in entries {
+        let path = entry.with_context(|| format!("read {}", dir.display()))?.path();
         if path.extension().is_none_or(|x| x != "lock") {
             continue;
         }
@@ -248,15 +283,22 @@ pub(super) fn scan(run: &Path) -> Result<Vec<Waiter>> {
             let _ = file.unlock();
             continue;
         }
-        if let Some(w) = std::fs::read_to_string(&note).ok().and_then(|t| serde_json::from_str::<Waiter>(&t).ok()) {
-            waiters.push(w);
-        }
+        // A live ticket's note is written whole before it is locked: one that cannot be read is an error.
+        let text = std::fs::read_to_string(&note).with_context(|| format!("read {}", note.display()))?;
+        waiters.push(serde_json::from_str::<Waiter>(&text).with_context(|| format!("read {}", note.display()))?);
     }
     Ok(waiters)
 }
 
-/// Take a place at the end of the line.
-pub(super) fn join(run: &Path, counters: &mut Counters, live: &[Waiter], command: &str) -> Result<Ticket> {
+/// Take a place at the end of the line, for a run labelled `label`, held to `profile` and needing `need_gib`.
+pub(super) fn join(
+    run: &Path,
+    counters: &mut Counters,
+    live: &[Waiter],
+    label: &str,
+    profile: Option<String>,
+    need_gib: f64,
+) -> Result<Ticket> {
     let dir = queue_dir(run);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     // Never a number a live ticket has, whatever happened to the counters.
@@ -264,6 +306,22 @@ pub(super) fn join(run: &Path, counters: &mut Counters, live: &[Waiter], command
     counters.next_seq = seq + 1;
     counters.write(run)?;
     let (lock_path, note_path) = (dir.join(format!("{seq:012}.lock")), dir.join(format!("{seq:012}.json")));
+    let now = now_unix();
+    let waiter = Waiter {
+        seq,
+        pid: std::process::id(),
+        program: program_of(label),
+        project: this_project(),
+        joined_turn: counters.turn,
+        since_unix: now,
+        profile,
+        need_gib,
+        tried_unix: now,
+        wants_gib: 0.0,
+        blocked: Blocked::Line,
+    };
+    // The note first, whole, then the lock: a ticket seen locked always has its note.
+    write_atomically(&note_path, &serde_json::to_string(&waiter)?)?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -271,19 +329,6 @@ pub(super) fn join(run: &Path, counters: &mut Counters, live: &[Waiter], command
         .open(&lock_path)
         .with_context(|| format!("open {}", lock_path.display()))?;
     anyhow::ensure!(super::lock::try_hold(&lock)?, "{} is held by another process", lock_path.display());
-    let now = now_unix();
-    let waiter = Waiter {
-        seq,
-        pid: std::process::id(),
-        program: program_of(command),
-        project: this_project(),
-        joined_turn: counters.turn,
-        since_unix: now,
-        tried_unix: now,
-        wants_gib: 0.0,
-        blocked: Blocked::Line,
-    };
-    write_atomically(&note_path, &serde_json::to_string(&waiter)?)?;
     Ok(Ticket { waiter, lock_path, note_path, _lock: lock })
 }
 
@@ -300,20 +345,26 @@ pub(super) fn line_of(live: Vec<Waiter>, counters: &Counters, paused: &[Paused])
 /// oldest waiting run joined (so a project that began waiting long ago goes before one that began just now, and one just
 /// served goes behind the others); a project takes one turn at a time, and its own runs go in the order they came.
 pub fn in_turn(waiters: Vec<Waiter>, served: &BTreeMap<String, u64>) -> Vec<Waiter> {
+    in_turn_among(waiters, served, |_| true)
+}
+
+/// [`in_turn`] over the waiters `keep` keeps, each project placed by the age of all its waiting runs.
+fn in_turn_among(waiters: Vec<Waiter>, served: &BTreeMap<String, u64>, keep: impl Fn(&Waiter) -> bool) -> Vec<Waiter> {
+    let mut place: BTreeMap<String, u64> = BTreeMap::new();
+    for w in &waiters {
+        let joined = place.entry(w.project.id.clone()).or_insert(u64::MAX);
+        *joined = (*joined).min(w.joined_turn);
+    }
+    for (p, at) in place.iter_mut() {
+        *at = served.get(p).copied().unwrap_or(0).max(*at);
+    }
     let mut by_project: BTreeMap<String, Vec<Waiter>> = BTreeMap::new();
-    for w in waiters {
+    for w in waiters.into_iter().filter(|w| keep(w)) {
         by_project.entry(w.project.id.clone()).or_default().push(w);
     }
     for runs in by_project.values_mut() {
         runs.sort_by_key(|w| std::cmp::Reverse(w.seq));
     }
-    let mut place: BTreeMap<String, u64> = by_project
-        .iter()
-        .map(|(p, runs)| {
-            let joined = runs.iter().map(|w| w.joined_turn).min().unwrap_or(0);
-            (p.clone(), served.get(p).copied().unwrap_or(0).max(joined))
-        })
-        .collect();
     let mut turn = served.values().copied().chain(place.values().copied()).max().unwrap_or(0);
     let mut order = Vec::new();
     while let Some(project) = by_project
@@ -358,15 +409,22 @@ pub(super) fn resume_held(run: &Path, project: &Project) -> Result<bool> {
     }
 }
 
-/// The projects paused now.
+/// The projects paused now. A list that cannot be read is an error, never taken for none.
 pub(super) fn paused(run: &Path) -> Result<Vec<Paused>> {
-    let mut all: Vec<Paused> = std::fs::read_dir(paused_dir(run))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok())
-        .collect();
+    let dir = paused_dir(run);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
+    };
+    let mut all = Vec::new();
+    for entry in entries {
+        let path = entry.with_context(|| format!("read {}", dir.display()))?.path();
+        if path.extension().is_some_and(|x| x == "json") {
+            let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+            all.push(serde_json::from_str::<Paused>(&text).with_context(|| format!("read {}", path.display()))?);
+        }
+    }
     all.sort_by(|a: &Paused, b: &Paused| a.project.name.cmp(&b.project.name));
     Ok(all)
 }
@@ -383,6 +441,8 @@ mod tests {
             project: Project { id: project.into(), name: project.into() },
             joined_turn,
             since_unix: 0,
+            profile: None,
+            need_gib: 0.0,
             tried_unix: 100,
             wants_gib: 10.0,
             blocked: Blocked::Slots,
@@ -425,17 +485,49 @@ mod tests {
     }
 
     #[test]
-    fn only_waiters_that_could_start_stand_in_the_way() {
-        // A needs 21 GiB with 20 available; B has stopped trying (suspended); C could start: only C is in D's way.
-        let mut a = waiter(1, "A", 0);
-        a.wants_gib = 21.0;
-        let mut b = waiter(2, "B", 0);
-        b.tried_unix = 50;
-        let c = waiter(3, "C", 0);
-        let d = waiter(4, "D", 0);
-        let line = Line { waiting: vec![a, b, c, d], passed_over: vec![] };
-        assert_eq!(line.in_the_way(4, 20.0, 100).iter().map(|w| w.seq).collect::<Vec<_>>(), vec![3]);
-        assert_eq!(line.next_fresh(100).map(|w| w.seq), Some(1), "A still tries: a slot freed goes its way first");
+    fn only_waiters_that_could_start_stand_in_the_way_and_they_alone_take_turns() {
+        // With 20 GiB available: A1 needs 38 (its gate), B1 has stopped trying (suspended), A2 and C1 could start; D1
+        // is the run asking. A is the oldest project, then B, C, D.
+        let gate = |w: &Waiter| if w.seq == 1 { 38.0 } else { 16.0 };
+        let mut b1 = waiter(2, "B", 1);
+        b1.tried_unix = 50;
+        let line = Line {
+            waiting: vec![waiter(1, "A", 0), waiter(3, "A", 0), b1, waiter(4, "C", 2), waiter(5, "D", 3)],
+            passed_over: vec![],
+        };
+        // A1 cannot start, but A's place is its age: A2 goes first, so A1 does not spend A's turn; then C, then D.
+        let order: Vec<u64> = line.eligible(&BTreeMap::new(), gate, 20.0, 100, Some(5)).iter().map(|w| w.seq).collect();
+        assert_eq!(order, vec![3, 4, 5]);
+        // A note written while its project was paused, or under other limits, is not what decides: the gate given is.
+        let mut e = waiter(6, "E", 0);
+        e.blocked = Blocked::Paused;
+        e.wants_gib = 99.0;
+        let line = Line { waiting: vec![e, waiter(7, "F", 0)], passed_over: vec![] };
+        assert_eq!(line.eligible(&BTreeMap::new(), |_| 16.0, 20.0, 100, Some(7)).first().map(|w| w.seq), Some(6));
+    }
+
+    #[test]
+    fn history_is_kept_for_projects_still_waiting() {
+        let mut counters = Counters::default();
+        counters.serve("A", &[waiter(1, "B", 0)]);
+        counters.serve("B", &[waiter(2, "C", 0)]);
+        assert_eq!(counters.turn, 2);
+        assert_eq!(counters.served, BTreeMap::from([("B".to_string(), 2)]), "A has no run waiting: forgotten");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn paths_that_differ_only_in_bytes_that_are_not_text_are_two_projects() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            root.path().join(std::ffi::OsStr::from_bytes(b"repo\x80")),
+            root.path().join(std::ffi::OsStr::from_bytes(b"repo\x81")),
+        );
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+        }
+        assert_ne!(project_of(&a).id, project_of(&b).id);
     }
 
     #[test]

@@ -96,13 +96,19 @@ pub fn start_heavy_needing(
     }
     // A place in line, taken at the first try and kept until the run is let in or gives up.
     let mut ticket: Option<queue::Ticket> = None;
+    let until = match wait {
+        Wait::Up(max) => Some(started + max),
+        _ => None,
+    };
     loop {
-        // Each try waits for the admission lock no longer than the run may still wait.
-        let left = match wait {
-            Wait::Up(max) => max.saturating_sub(started.elapsed()).clamp(Duration::from_millis(100), ADMISSION_TRY),
+        // Each try waits for the admission lock no longer than the run may still wait (a run that may not wait, a
+        // moment).
+        let within = match (wait, until) {
+            (Wait::No, _) => Duration::from_millis(500),
+            (_, Some(t)) => t.saturating_duration_since(Instant::now()).clamp(Duration::from_millis(50), ADMISSION_TRY),
             _ => ADMISSION_TRY,
         };
-        let reason = match lock::try_admit(config, command, need_gib, left, &mut ticket, &mut probe)? {
+        let reason = match lock::try_admit(config, command, need_gib, within, until, &mut ticket, &mut probe)? {
             Ok(held) => return Ok(Ok(held)),
             Err(busy) => busy.to_string(),
         };
@@ -122,7 +128,8 @@ pub fn start_heavy_needing(
             last = reason;
             said = Instant::now();
         }
-        std::thread::sleep(Duration::from_millis(500));
+        let pause = Duration::from_millis(500);
+        std::thread::sleep(until.map_or(pause, |t| t.saturating_duration_since(Instant::now()).min(pause)));
     }
 }
 

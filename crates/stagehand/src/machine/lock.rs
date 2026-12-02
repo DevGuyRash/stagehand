@@ -54,8 +54,10 @@ pub struct Holder {
 pub enum Busy {
     /// Every heavy slot is held (by these, as far as their notes say).
     Slots { held: Vec<Option<Holder>>, of: u32 },
-    /// Another stagehand holds the admission lock, and has for longer than a moment.
-    Admission,
+    /// Another stagehand (`holder`, as its note says) holds the admission lock, and has for longer than a moment.
+    Admission { holder: Option<u32> },
+    /// The run's wait ran out before it was let in.
+    Late,
     /// Runs ahead of it in turn could start (the first of them named).
     Line { ahead: usize, next: Box<Waiter> },
     /// Its project is paused.
@@ -77,7 +79,14 @@ impl std::fmt::Display for Busy {
                     .collect();
                 write!(f, "every heavy slot is held ({} of {of}): {}", held.len(), who.join("; "))
             }
-            Busy::Admission => f.write_str("another stagehand holds the admission lock (one stopped mid-admission?)"),
+            Busy::Admission { holder } => match holder {
+                Some(pid) => write!(
+                    f,
+                    "pid {pid} holds the admission lock (stopped mid-admission? `kill -CONT {pid}` or end it)"
+                ),
+                None => f.write_str("another stagehand holds the admission lock (one stopped mid-admission?)"),
+            },
+            Busy::Late => f.write_str("its wait ran out"),
             Busy::Line { ahead, next } => write!(
                 f,
                 "{ahead} {} ahead in line could start first, next pid {} ({}) of {}",
@@ -133,9 +142,10 @@ pub(super) fn try_hold(file: &File) -> Result<bool> {
 const ADMISSION_TRY: Duration = Duration::from_secs(2);
 const ADMISSION_LOOK: Duration = Duration::from_secs(5);
 
-/// The admission lock, held only for one step: a run's try, a look, a pause. It is tried for up to `within`, and given
-/// up on at once when the lab is interrupted, so a stagehand stopped while holding it (Ctrl-Z) holds no one up for
-/// long: `None` then. (A stagehand stopped while holding it holds every other up until it is continued or killed.)
+/// The admission lock, held only for one step (a run's try, a look, a pause: milliseconds), with the holder's pid in a
+/// note beside it. It is tried for up to `within`, and given up on at once when the lab is interrupted: `None` then.
+/// A stagehand stopped while it holds it (Ctrl-Z) holds every other up until it is continued or ended, which the
+/// others then say, naming it.
 fn admission(dir: &Path, within: Duration) -> Result<Option<File>> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let path = dir.join("admission.lock");
@@ -148,6 +158,7 @@ fn admission(dir: &Path, within: Duration) -> Result<Option<File>> {
     let until = Instant::now() + within;
     loop {
         if try_hold(&file).with_context(|| format!("lock {}", path.display()))? {
+            let _ = std::fs::write(dir.join("admission.holder"), format!("{}\n", std::process::id()));
             return Ok(Some(file));
         }
         if super::guard::interrupted() || Instant::now() >= until {
@@ -157,23 +168,30 @@ fn admission(dir: &Path, within: Duration) -> Result<Option<File>> {
     }
 }
 
+/// Who holds the admission lock, as its note says.
+fn admission_holder(dir: &Path) -> Option<u32> {
+    std::fs::read_to_string(dir.join("admission.holder")).ok()?.trim().parse().ok()
+}
+
 fn admission_or_error(dir: &Path) -> Result<File> {
-    admission(dir, ADMISSION_LOOK)?.ok_or_else(|| anyhow::anyhow!("{}", Busy::Admission))
+    admission(dir, ADMISSION_LOOK)?
+        .ok_or_else(|| anyhow::anyhow!("{}", Busy::Admission { holder: admission_holder(dir) }))
 }
 
 /// The slot numbers to look at: `0..slots`, and every slot file already in the folder (a slot a window of the
 /// schedule opened, or another configuration did, may still be held).
-fn slot_numbers(dir: &Path, slots: u32) -> Vec<u32> {
-    let mut numbers: Vec<u32> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.strip_prefix("heavy-")?.strip_suffix(".lock")?.parse().ok())
-        .collect();
+fn slot_numbers(dir: &Path, slots: u32) -> Result<Vec<u32>> {
+    let mut numbers = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let name = entry.with_context(|| format!("read {}", dir.display()))?.file_name();
+        if let Some(n) = name.to_str().and_then(|n| n.strip_prefix("heavy-")?.strip_suffix(".lock")?.parse().ok()) {
+            numbers.push(n);
+        }
+    }
     numbers.extend(0..slots);
     numbers.sort_unstable();
     numbers.dedup();
-    numbers
+    Ok(numbers)
 }
 
 /// Whether a run holds the slot file `lock` now (tried, and given back at once). Only a file that is not there is
@@ -202,7 +220,7 @@ type Slots = Vec<(u32, Option<Option<Holder>>)>;
 
 fn slots_now(dir: &Path, slots: u32) -> Result<Slots> {
     let mut all = Vec::new();
-    for slot in slot_numbers(dir, slots) {
+    for slot in slot_numbers(dir, slots)? {
         let (lock, note) = slot_paths(dir, slot);
         let held = held_now(&lock)?.then(|| read_holder(&note));
         if held.is_some() || slot < slots {
@@ -218,55 +236,124 @@ pub(super) fn start_gate(start_above_gib: f64, stop_below_gib: f64, need_gib: f6
     start_above_gib.max(stop_below_gib + need_gib)
 }
 
+/// The memory `w` needs available to start under `config` at `minute`: its gate, with its own profile and need.
+fn gate_of(config: &Config, minute: Option<u32>, w: &Waiter) -> f64 {
+    let limits = Config { chosen: w.profile.clone(), ..config.clone() }.at_minute(minute);
+    start_gate(limits.memory.start_above_gib, limits.memory.stop_below_gib, w.need_gib)
+}
+
+/// What the lock holds at one moment, under the admission lock: what admission decides from, and `status` shows.
+struct Moment {
+    at: Option<u32>,
+    now: Config,
+    counters: Counters,
+    paused: Vec<Paused>,
+    line: Line,
+    slots: Slots,
+    available: f64,
+    now_unix: u64,
+}
+
+impl Moment {
+    fn read(dir: &Path, config: &Config, live: Vec<Waiter>, probe: &mut Probe) -> Result<Moment> {
+        let at = super::config::minute_now();
+        let now = config.at_minute(at);
+        let counters = Counters::read(dir);
+        let paused = queue::paused(dir)?;
+        let line = queue::line_of(live, &counters, &paused);
+        let slots = slots_now(dir, now.locks.heavy_slots)?;
+        Ok(Moment {
+            at,
+            now,
+            counters,
+            paused,
+            line,
+            slots,
+            available: probe.available_gib(),
+            now_unix: queue::now_unix(),
+        })
+    }
+
+    fn held(&self) -> Vec<Option<Holder>> {
+        self.slots.iter().filter_map(|(_, h)| h.clone()).collect()
+    }
+
+    /// Whether `me` (in the line, or a run of its project about to join) would be let in now, under `config`; `None`
+    /// if so, else what holds it back.
+    fn decide(&self, config: &Config, me: &Waiter) -> Option<(Blocked, Busy)> {
+        let slots = self.now.locks.heavy_slots;
+        let held = self.held();
+        let free = (slots as usize).saturating_sub(held.len());
+        let gate = gate_of(config, self.at, me);
+        if let Some(p) = self.paused.iter().find(|p| p.project.id == me.project.id) {
+            return Some((Blocked::Paused, Busy::Paused(p.project.name.clone())));
+        }
+        if free == 0 {
+            return Some((Blocked::Slots, Busy::Slots { held, of: slots }));
+        }
+        let mut line = self.line.clone();
+        if !line.waiting.iter().any(|w| w.seq == me.seq) {
+            line.waiting.push(me.clone());
+        }
+        let order = line.eligible(
+            &self.counters.served,
+            |w| gate_of(config, self.at, w),
+            self.available,
+            self.now_unix,
+            Some(me.seq),
+        );
+        let ahead: Vec<&Waiter> = order.iter().take_while(|w| w.seq != me.seq).collect();
+        if ahead.len() >= free {
+            return Some((Blocked::Line, Busy::Line { ahead: ahead.len(), next: Box::new(ahead[0].clone()) }));
+        }
+        if self.available <= gate {
+            let (start, stop) = (self.now.memory.start_above_gib, self.now.memory.stop_below_gib);
+            return Some((
+                Blocked::Memory,
+                Busy::Memory { available: self.available, gate, start, stop, need: me.need_gib },
+            ));
+        }
+        None
+    }
+}
+
 /// One try at letting a heavy run in, in one step under the admission lock (tried for up to `within`). With no
 /// `ticket`, the run takes its place in line first; a ticket that has gone from the line (its files removed) is
-/// replaced. On success the run holds a slot, its turn is counted and it leaves the line; else the ticket says what held
-/// it back, so the waiters behind it can tell whether it stands in their way.
+/// replaced. A run whose wait runs out at `until` is never let in after it. On success the run holds a slot, its turn is
+/// counted and it leaves the line; else the ticket says what held it back.
+#[allow(clippy::too_many_arguments)]
 pub fn try_admit(
     config: &Config,
-    command: &str,
+    label: &str,
     need_gib: f64,
     within: Duration,
+    until: Option<Instant>,
     ticket: &mut Option<Ticket>,
     probe: &mut Probe,
 ) -> Result<std::result::Result<Held, Busy>> {
     let dir = run_dir();
-    let Some(_admission) = admission(&dir, within)? else { return Ok(Err(Busy::Admission)) };
+    let Some(_admission) = admission(&dir, within)? else {
+        return Ok(Err(Busy::Admission { holder: admission_holder(&dir) }));
+    };
     let mut counters = Counters::read(&dir);
-    let live = queue::scan(&dir)?;
+    let mut live = queue::scan(&dir)?;
     if ticket.as_ref().is_none_or(|t| !live.iter().any(|w| w.seq == t.waiter.seq)) {
         *ticket = None;
-        *ticket = Some(queue::join(&dir, &mut counters, &live, command)?);
+        let joined = queue::join(&dir, &mut counters, &live, label, config.chosen.clone(), need_gib)?;
+        live.push(joined.waiter.clone());
+        *ticket = Some(joined);
     }
     let me = ticket.as_mut().expect("a ticket just taken");
-    let mut live = live;
-    live.retain(|w| w.seq != me.waiter.seq);
-    live.push(me.waiter.clone());
-    let paused = queue::paused(&dir)?;
-    let line = queue::line_of(live, &counters, &paused);
-    let at = super::config::minute_now();
-    let now = config.at_minute(at);
-    let (start, stop, slots) = (now.memory.start_above_gib, now.memory.stop_below_gib, now.locks.heavy_slots);
-    let gate = start_gate(start, stop, need_gib);
-    let available = probe.available_gib();
-    let held: Vec<Option<Holder>> = slots_now(&dir, slots)?.into_iter().filter_map(|(_, h)| h).collect();
-    let free = (slots as usize).saturating_sub(held.len());
-    let in_the_way = line.in_the_way(me.waiter.seq, available, queue::now_unix());
-    let busy = if paused.iter().any(|p| p.project.id == me.waiter.project.id) {
-        Some((Blocked::Paused, Busy::Paused(me.waiter.project.name.clone())))
-    } else if free == 0 {
-        Some((Blocked::Slots, Busy::Slots { held, of: slots }))
-    } else if in_the_way.len() >= free {
-        Some((Blocked::Line, Busy::Line { ahead: in_the_way.len(), next: Box::new(in_the_way[0].clone()) }))
-    } else if available <= gate {
-        Some((Blocked::Memory, Busy::Memory { available, gate, start, stop, need: need_gib }))
-    } else {
-        None
-    };
-    if let Some((blocked, busy)) = busy {
+    let moment = Moment::read(&dir, config, live, probe)?;
+    let gate = gate_of(config, moment.at, &me.waiter);
+    if let Some((blocked, busy)) = moment.decide(config, &me.waiter) {
         me.tried(gate, blocked)?;
         return Ok(Err(busy));
     }
+    if until.is_some_and(|t| Instant::now() >= t) {
+        return Ok(Err(Busy::Late));
+    }
+    let slots = moment.now.locks.heavy_slots;
     for slot in 0..slots {
         let (lock, note) = slot_paths(&dir, slot);
         let file = OpenOptions::new()
@@ -284,68 +371,94 @@ pub fn try_admit(
             };
             std::fs::write(&note, serde_json::to_string(&holder)? + "\n")
                 .with_context(|| format!("write {}", note.display()))?;
-            counters.serve(&me.waiter.project.id);
+            let mine = me.waiter.seq;
+            let waiting: Vec<Waiter> = moment.line.waiting.iter().filter(|w| w.seq != mine).cloned().collect();
+            counters.serve(&me.waiter.project.id, &waiting);
             counters.write(&dir)?;
             *ticket = None;
-            return Ok(Ok(Held { _slot: file, holder_note: note, at }));
+            return Ok(Ok(Held { _slot: file, holder_note: note, at: moment.at }));
         }
     }
     // Counted free, yet none could be taken: a slot held by something that never counted.
     me.tried(gate, Blocked::Slots)?;
-    Ok(Err(Busy::Slots { held: slots_now(&dir, slots)?.into_iter().filter_map(|(_, h)| h).collect(), of: slots }))
+    Ok(Err(Busy::Slots { held: moment.held(), of: slots }))
+}
+
+/// One waiter as `status` shows it: its gate now, and whether it could start now.
+pub struct Shown {
+    pub waiter: Waiter,
+    pub gate_gib: f64,
+    pub could_start: bool,
 }
 
 /// What the lock is doing, as one look under the admission lock: for `status`.
 pub struct Look {
     pub at: Option<u32>,
-    pub heavy_slots: u32,
+    /// The limits in force at that moment.
+    pub now: Config,
     pub slots: Vec<(u32, Option<Option<Holder>>)>,
-    pub line: Line,
+    /// The line in turn, and the paused projects' runs apart.
+    pub waiting: Vec<Shown>,
+    pub passed_over: Vec<Waiter>,
     pub paused: Vec<Paused>,
     pub available_gib: f64,
     pub now_unix: u64,
+    /// Whether a heavy run of the looking folder's project would be let in now, and if not why: the very decision
+    /// admission would make.
+    pub verdict: String,
 }
 
 impl Look {
     pub fn held(&self) -> usize {
         self.slots.iter().filter(|(_, h)| h.is_some()).count()
     }
-
-    /// Whether a heavy run of `project` started now would be let in, and if not why, under limits whose start line is
-    /// `start_above_gib`.
-    pub fn verdict(&self, project: &Project, start_above_gib: f64) -> String {
-        let free = (self.heavy_slots as usize).saturating_sub(self.held());
-        let ahead = self.line.waiting.iter().filter(|w| w.could_start(self.available_gib, self.now_unix)).count();
-        if let Some(p) = self.paused.iter().find(|p| p.project.id == project.id) {
-            format!("would wait ({} is paused)", p.project.name)
-        } else if free == 0 {
-            format!("would wait (every heavy slot is held: {} of {})", self.held(), self.heavy_slots)
-        } else if ahead >= free {
-            format!("would wait ({ahead} in line could start first)")
-        } else if self.available_gib <= start_above_gib {
-            format!("would wait ({:.1} GiB is not above {start_above_gib})", self.available_gib)
-        } else {
-            "could start".into()
-        }
-    }
 }
 
 pub fn look(config: &Config) -> Result<Look> {
     let dir = run_dir();
     let _admission = admission_or_error(&dir)?;
-    let at = super::config::minute_now();
-    let now = config.at_minute(at);
-    let counters = Counters::read(&dir);
-    let paused = queue::paused(&dir)?;
-    let line = queue::line_of(queue::scan(&dir)?, &counters, &paused);
+    let moment = Moment::read(&dir, config, queue::scan(&dir)?, &mut Probe::new())?;
+    // A run of this folder's project, as it would join now.
+    let newcomer = Waiter {
+        seq: u64::MAX,
+        pid: std::process::id(),
+        program: String::new(),
+        project: queue::this_project(),
+        joined_turn: moment.counters.turn,
+        since_unix: moment.now_unix,
+        profile: config.chosen.clone(),
+        need_gib: 0.0,
+        tried_unix: moment.now_unix,
+        wants_gib: 0.0,
+        blocked: Blocked::Line,
+    };
+    let verdict = match moment.decide(config, &newcomer) {
+        None => "could start".to_string(),
+        Some((_, busy)) => format!("would wait ({busy})"),
+    };
+    let waiting = moment
+        .line
+        .waiting
+        .iter()
+        .map(|w| {
+            let gate_gib = gate_of(config, moment.at, w);
+            Shown {
+                waiter: w.clone(),
+                gate_gib,
+                could_start: w.could_start(gate_gib, moment.available, moment.now_unix),
+            }
+        })
+        .collect();
     Ok(Look {
-        at,
-        heavy_slots: now.locks.heavy_slots,
-        slots: slots_now(&dir, now.locks.heavy_slots)?,
-        line,
-        paused,
-        available_gib: Probe::new().available_gib(),
-        now_unix: queue::now_unix(),
+        at: moment.at,
+        now: moment.now.clone(),
+        slots: moment.slots.clone(),
+        waiting,
+        passed_over: moment.line.passed_over.clone(),
+        paused: moment.paused.clone(),
+        available_gib: moment.available,
+        now_unix: moment.now_unix,
+        verdict,
     })
 }
 
@@ -364,19 +477,128 @@ pub fn resume(project: &Project) -> Result<bool> {
     queue::resume_held(&dir, project)
 }
 
-/// For a session of `project` with nothing to do: the waiter its slot would go to, if every slot is held (under
-/// `config` now) and the first waiter in turn that still tries is of another project. `None` too while the admission
-/// lock is busy: an idle session is never stopped on a guess.
-pub fn wanted_by_another(config: &Config, project: &Project) -> Result<Option<Waiter>> {
-    let dir = run_dir();
+/// A slot a session has said it is giving up: held (locked) by that session until it ends, so it is counted as free
+/// already, and two idle sessions never both give theirs up for one waiter.
+pub struct Releasing {
+    path: PathBuf,
+    _lock: File,
+}
+
+impl Drop for Releasing {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// How many slots sessions are giving up now.
+fn releasing_now(dir: &Path) -> Result<usize> {
+    let mut n = 0;
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let path = entry.with_context(|| format!("read {}", dir.display()))?.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("releasing-") && n.ends_with(".lock"))
+        {
+            let Ok(file) = File::open(&path) else { continue };
+            if try_hold(&file)? {
+                let _ = std::fs::remove_file(&path);
+                let _ = file.unlock();
+            } else {
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// For a session of `project` with nothing to do, freeing `freed_gib` of memory when it ends: the waiter its slot
+/// would go to, and the note that it is being given up, if giving it up makes a slot free (every slot is held, and none
+/// is being given up already) and the first waiter in turn that could start then is another project's. `None` too
+/// while the admission lock is busy: an idle session is never stopped on a guess.
+pub fn wanted_by_another(config: &Config, project: &Project, freed_gib: f64) -> Result<Option<(Waiter, Releasing)>> {
+    wanted_by_another_in(&run_dir(), config, project, freed_gib)
+}
+
+fn wanted_by_another_in(
+    dir: &Path,
+    config: &Config,
+    project: &Project,
+    freed_gib: f64,
+) -> Result<Option<(Waiter, Releasing)>> {
+    let dir = dir.to_path_buf();
     let Some(_admission) = admission(&dir, ADMISSION_TRY)? else { return Ok(None) };
-    let now = config.now();
-    let slots = slots_now(&dir, now.locks.heavy_slots)?;
-    let held = slots.iter().filter(|(_, h)| h.is_some()).count();
-    if held < now.locks.heavy_slots as usize {
+    let mut moment = Moment::read(&dir, config, queue::scan(&dir)?, &mut Probe::new())?;
+    let held = moment.held().len();
+    let giving = releasing_now(&dir)?;
+    if held.saturating_sub(giving) != moment.now.locks.heavy_slots as usize {
         return Ok(None);
     }
-    let counters = Counters::read(&dir);
-    let line = queue::line_of(queue::scan(&dir)?, &counters, &queue::paused(&dir)?);
-    Ok(line.next_fresh(queue::now_unix()).filter(|w| w.project.id != project.id).cloned())
+    moment.available += freed_gib;
+    let order = moment.line.eligible(
+        &moment.counters.served,
+        |w| gate_of(config, moment.at, w),
+        moment.available,
+        moment.now_unix,
+        None,
+    );
+    let Some(next) = order.into_iter().next().filter(|w| w.project.id != project.id) else { return Ok(None) };
+    let path = dir.join(format!("releasing-{}.lock", std::process::id()));
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    anyhow::ensure!(try_hold(&lock)?, "{} is held by another process", path.display());
+    Ok(Some((next, Releasing { path, _lock: lock })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Limits any run can start under, whatever the machine's memory.
+    fn open_config(slots: u32) -> Config {
+        let mut c = Config::default();
+        c.memory.start_above_gib = 0.1;
+        c.memory.stop_below_gib = 0.1;
+        c.memory.kill_below_gib = 0.1;
+        c.locks.heavy_slots = slots;
+        c
+    }
+
+    fn hold_slot(dir: &Path, slot: u32) -> File {
+        let file = OpenOptions::new().create(true).truncate(false).write(true).open(slot_paths(dir, slot).0).unwrap();
+        assert!(try_hold(&file).unwrap());
+        file
+    }
+
+    #[test]
+    fn an_idle_session_gives_up_its_slot_only_when_that_frees_one_for_another_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let session = Project { id: "idle-session".into(), name: "idle-session".into() };
+        let config = open_config(1);
+        let _held = hold_slot(dir, 0);
+        // Nobody waiting: nothing to give up for.
+        assert!(wanted_by_another_in(dir, &config, &session, 0.0).unwrap().is_none());
+        // A run of another project (this test's own) waits: the slot is given up, and said to be.
+        let mut counters = Counters::default();
+        let _ticket = queue::join(dir, &mut counters, &[], "probe", None, 0.0).unwrap();
+        let (next, releasing) = wanted_by_another_in(dir, &config, &session, 0.0).unwrap().expect("given up");
+        assert_eq!(next.program, "probe");
+        // A second idle session does not give its slot up for the same waiter while the first is giving its up.
+        let _second = hold_slot(dir, 1);
+        let two = open_config(2);
+        assert!(wanted_by_another_in(dir, &two, &session, 0.0).unwrap().is_none());
+        drop(releasing);
+        assert!(wanted_by_another_in(dir, &two, &session, 0.0).unwrap().is_some());
+        // A slot already free: nothing to give up.
+        drop(_second);
+        assert!(wanted_by_another_in(dir, &two, &session, 0.0).unwrap().is_none());
+        // The next run in turn is the session's own project's: its slot stays.
+        let own = queue::this_project();
+        assert!(wanted_by_another_in(dir, &config, &own, 0.0).unwrap().is_none());
+    }
 }

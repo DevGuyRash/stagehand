@@ -3,7 +3,7 @@
 mod replay;
 mod tune;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use stagehand::machine::{self, Config, Limits, Outcome, Wait, guard, lock, memory};
 use std::path::PathBuf;
@@ -611,7 +611,6 @@ fn hold(
         None => config,
     };
     guard::catch_interrupts();
-    let line = command.join(" ");
     let held = if light {
         None
     } else {
@@ -623,7 +622,12 @@ fn hold(
             Wait::from_config(&config)
         };
         let need = needs_gib.unwrap_or(0.0);
-        match machine::start_heavy_needing(&config, &line, need, wait, |note| eprintln!("stagehand: {note}"))? {
+        // Others see a waiting or holding run by its program alone.
+        let label = std::path::Path::new(&command[0])
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| command[0].clone());
+        match machine::start_heavy_needing(&config, &label, need, wait, |note| eprintln!("stagehand: {note}"))? {
             Ok(held) => Some(held),
             Err(not_run) => {
                 eprintln!("stagehand: NOT RUN ({not_run})");
@@ -768,7 +772,10 @@ fn unit(a: &UnitArgs) -> Result<i32> {
 /// The project a folder belongs to (by default the current folder's).
 fn project_named(folder: Option<PathBuf>) -> Result<machine::queue::Project> {
     let folder = match folder {
-        Some(f) => f.canonicalize().with_context(|| format!("no folder {}", f.display()))?,
+        Some(f) => {
+            anyhow::ensure!(f.is_dir(), "no folder {}", f.display());
+            f
+        }
         None => std::env::current_dir()?,
     };
     Ok(machine::queue::project_of(&folder))
@@ -857,7 +864,7 @@ fn status(profile: Option<&str>) -> Result<i32> {
                     .map(|h| format!(" by pid {} ({}) of {}", h.pid, h.program, h.project))
                     .unwrap_or_default(),
                 // A run keeps the slot it was let into when a window closes, and counts until it ends.
-                if *slot >= look.heavy_slots {
+                if *slot >= look.now.locks.heavy_slots {
                     " (beyond the slots of this time; it counts until it ends)"
                 } else {
                     ""
@@ -865,36 +872,33 @@ fn status(profile: Option<&str>) -> Result<i32> {
             ),
         }
     }
-    let project = machine::queue::this_project();
-    println!("heavy run now (from {}): {}", project.name, look.verdict(&project, m.start_above_gib));
+    println!("heavy run now (from {}): {}", machine::queue::this_project().name, look.verdict);
     let waited = |since: u64| {
         let s = look.now_unix.saturating_sub(since);
         if s >= 120 { format!("{} min", s / 60) } else { format!("{s} s") }
     };
-    let state = |w: &machine::queue::Waiter| {
-        if !w.fresh(look.now_unix) {
-            " (not trying: stopped or hung?)".to_string()
-        } else if !w.could_start(look.available_gib, look.now_unix) {
-            format!(" (needs {:.1} GiB)", w.wants_gib)
-        } else {
-            String::new()
-        }
-    };
-    if look.line.waiting.is_empty() && look.line.passed_over.is_empty() {
+    if look.waiting.is_empty() && look.passed_over.is_empty() {
         println!("line: no heavy run waiting");
     }
-    for (i, w) in look.line.waiting.iter().enumerate() {
+    for (i, shown) in look.waiting.iter().enumerate() {
+        let w = &shown.waiter;
+        let state = if !w.fresh(look.now_unix) {
+            " (not trying: stopped or hung?)".to_string()
+        } else if !shown.could_start {
+            format!(" (needs {:.1} GiB)", shown.gate_gib)
+        } else {
+            String::new()
+        };
         println!(
-            "line {}: pid {} ({}) of {}, waiting {}{}",
+            "line {}: pid {} ({}) of {}, waiting {}{state}",
             i + 1,
             w.pid,
             w.program,
             w.project.name,
-            waited(w.since_unix),
-            state(w)
+            waited(w.since_unix)
         );
     }
-    for w in &look.line.passed_over {
+    for w in &look.passed_over {
         println!(
             "line (paused): pid {} ({}) of {}, waiting {}",
             w.pid,

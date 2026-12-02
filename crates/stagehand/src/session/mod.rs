@@ -437,6 +437,9 @@ pub struct Session {
     /// The machine's limits, to tell whether every slot is held when the session idles.
     machine: machine::Config,
     _held: Held,
+    /// Said once the session gives its slot up for idling: dropped after the slot, so the slot never looks held and
+    /// unclaimed at once.
+    releasing: Option<machine::lock::Releasing>,
 }
 
 /// How `serve` ended.
@@ -584,6 +587,7 @@ impl Session {
             idle: (config.locks.idle_s > 0).then(|| Duration::from_secs(config.locks.idle_s)),
             machine: config.clone(),
             _held: held,
+            releasing: None,
         };
         session.record(port)?;
         session.wait_progressing("server", Side::Server).context("the server did not start")?;
@@ -880,16 +884,19 @@ impl Session {
                 && let Some(watch) = idle.as_mut()
                 && watch.due(Instant::now())
             {
-                match machine::lock::wanted_by_another(&self.machine, &project) {
-                    Ok(Some(next)) => {
+                match machine::lock::wanted_by_another(&self.machine, &project, self.memory_gib()) {
+                    Ok(Some((next, releasing))) => {
                         let why = idle_stop(watch.idle, &next);
-                        self.log.emit("lab", "idle-stop", json!({ "reason": why, "idle_s": watch.idle.as_secs() }));
-                        // A request that came meanwhile is answered rather than left to time out.
-                        for path in pending(&control)? {
-                            write_answer(&path, false, &format!("the session ended: {why}"));
-                            let _ = std::fs::remove_file(&path);
+                        // Closed first, then looked at once more: a request that came before the close is served (and
+                        // the session stays), one sent after it is refused at once by its sender (`request`).
+                        let closed = control.join("closed");
+                        let _ = std::fs::write(&closed, &why);
+                        if pending(&control)?.is_empty() {
+                            self.log.emit("lab", "idle-stop", json!({ "reason": why, "idle_s": watch.idle.as_secs() }));
+                            self.releasing = Some(releasing);
+                            return ended(why, true);
                         }
-                        return ended(why, true);
+                        let _ = std::fs::remove_file(&closed);
                     }
                     Ok(None) => {}
                     // Never stopped on a guess: the line could not be read this time.
@@ -934,6 +941,16 @@ impl Session {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+impl Session {
+    /// The memory the session's processes use now, in GiB: what ending it would give back.
+    fn memory_gib(&self) -> f64 {
+        let mut probe = memory::Probe::new();
+        let procs: Vec<(u32, Option<u64>)> = self.groups.lock().map(|g| g.clone()).unwrap_or_default();
+        let bytes: u64 = procs.iter().map(|(p, _)| probe.tree(*p).values().sum::<u64>()).sum();
+        bytes as f64 / memory::GIB
     }
 }
 
@@ -1119,10 +1136,18 @@ pub fn request(dir: &Path, target: &str, line: &str, timeout: Duration) -> Resul
     if !control.is_dir() {
         bail!("no session in {}", dir.display());
     }
+    // A session that has closed (it gave up its slot for idling) says why; a request it can no longer take is refused
+    // at once rather than left to time out.
+    let closed = control.join("closed");
+    let ended = || std::fs::read_to_string(&closed).ok().map(|why| format!("the session has ended: {}", why.trim()));
+    if let Some(why) = ended() {
+        bail!("{why}");
+    }
     let name = format!("{:020}-{}", events::now_ms(), std::process::id());
     let tmp = control.join(format!("{name}.reqtmp"));
     std::fs::write(&tmp, format!("{target} {line}"))?;
-    std::fs::rename(&tmp, control.join(format!("{name}.req")))?;
+    let request = control.join(format!("{name}.req"));
+    std::fs::rename(&tmp, &request)?;
     let answer = control.join(format!("{name}.res"));
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -1130,6 +1155,12 @@ pub fn request(dir: &Path, target: &str, line: &str, timeout: Duration) -> Resul
             let _ = std::fs::remove_file(&answer);
             let v: Value = serde_json::from_str(&text)?;
             return Ok((v["ok"].as_bool().unwrap_or(false), v["result"].as_str().unwrap_or("").to_string()));
+        }
+        // Closed while it waited unclaimed: taken back and refused (claimed, it is answered).
+        if let Some(why) = ended()
+            && std::fs::remove_file(&request).is_ok()
+        {
+            bail!("{why}");
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1177,6 +1208,35 @@ pub fn stop_recorded(dir: &Path) -> Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_to_a_closed_session_is_refused_at_once_not_left_to_time_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("control");
+        std::fs::create_dir_all(&control).unwrap();
+        // Closed before it is sent: refused without being sent.
+        std::fs::write(control.join("closed"), "idle: no request for 30 min").unwrap();
+        let err = request(dir.path(), "server", "ping", Duration::from_secs(30)).unwrap_err();
+        assert!(err.to_string().contains("the session has ended: idle: no request for 30 min"), "{err}");
+        // Closed while it waits unclaimed: taken back and refused within moments, not after its 30 s.
+        std::fs::remove_file(control.join("closed")).unwrap();
+        let closing = control.clone();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::write(closing.join("closed"), "idle: x").unwrap();
+        });
+        let started = Instant::now();
+        let err = request(dir.path(), "server", "ping", Duration::from_secs(30)).unwrap_err();
+        closer.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(err.to_string().contains("the session has ended: idle: x"), "{err}");
+        let left: Vec<_> = std::fs::read_dir(&control)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "req"))
+            .collect();
+        assert!(left.is_empty(), "the refused request was taken back");
+    }
 
     #[test]
     fn an_idle_session_looks_once_quiet_for_its_time_since_its_last_request_was_done() {
