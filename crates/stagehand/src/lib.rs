@@ -32,6 +32,7 @@ pub mod scenario;
 pub mod session;
 pub mod sim;
 pub mod std_gen;
+pub mod tune;
 pub mod unit;
 pub mod verify;
 

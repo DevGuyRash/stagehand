@@ -151,6 +151,9 @@ pub struct Options {
     pub seed: Option<u32>,
     /// Settings handed to `play` as its third argument, KEY=VALUE.
     pub set: Vec<(String, String)>,
+    /// A folder `require` searches before the project's roots, so a module there stands in for the project's own
+    /// (tune plays each candidate's constants this way, through the mod's own code).
+    pub overlay: Option<PathBuf>,
     pub record: bool,
     /// Another run's `sim.json` (or its evidence folder) to check every round against.
     pub compare: Option<PathBuf>,
@@ -951,6 +954,8 @@ pub struct Finished {
     pub recorded: Option<(PathBuf, Vec<String>)>,
     /// Whether the guard stopped it because the lab was interrupted.
     pub interrupted: bool,
+    /// The worker finished normally and supplied complete, repeatable rounds without Lua errors.
+    pub scorable: bool,
 }
 
 /// Play a simulation as `o` asks: `worker` is the command that starts the child (`stagehand sim-worker`), which
@@ -969,7 +974,7 @@ pub fn run(o: &Options, config: &Config, worker: Command, note: impl FnMut(&str)
     let mut report = Report::new();
     let finish = |report: Report, summary: Vec<String>, interrupted: bool| -> Result<Finished> {
         report.write(&dir)?;
-        Ok(Finished { dir: dir.clone(), report, summary, recorded: None, interrupted })
+        Ok(Finished { dir: dir.clone(), report, summary, recorded: None, interrupted, scorable: false })
     };
     let not_run = |mut report: Report, why: String| -> Result<Finished> {
         report.checks.push(check("simulation", Status::NotRun, why, 0.0, &log));
@@ -983,7 +988,10 @@ pub fn run(o: &Options, config: &Config, worker: Command, note: impl FnMut(&str)
             Err(e) => return not_run(report, format!("the pz environment needs the game's install: {e:#}")),
         },
     };
-    let roots = lua::project_dirs(&o.root, &section.roots, "[sim] roots")?;
+    let mut roots = lua::project_dirs(&o.root, &section.roots, "[sim] roots")?;
+    if let Some(overlay) = &o.overlay {
+        roots.insert(0, overlay.canonicalize().with_context(|| format!("open {}", overlay.display()))?);
+    }
     let limits = Limits::from_config(config)?;
     let workers = lua::workers(o.workers, &limits);
     let spec = worker::WorkerSpec {
@@ -1117,6 +1125,10 @@ pub fn run(o: &Options, config: &Config, worker: Command, note: impl FnMut(&str)
     }
     write_whole(&dir.join("sim.json"), &(serde_json::to_string_pretty(&run_record)? + "\n"))?;
     let mut finished = finish(report, judged.summary, false)?;
+    finished.scorable = matches!(outcome, machine::Outcome::Exited(status) if status.success())
+        && judged.complete
+        && run_record.scenarios.iter().all(|s| s.played == plan.rounds)
+        && run_record.rounds.iter().all(|r| r.outcome != Outcome::Error);
     finished.recorded = recorded;
     Ok(finished)
 }

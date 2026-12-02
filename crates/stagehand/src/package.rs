@@ -18,6 +18,9 @@ pub struct Project {
     /// The mod's hermetic simulation, if it has one.
     #[serde(default)]
     pub sim: Option<crate::sim::SimSection>,
+    /// The decision constants the mod lets `stagehand tune` search, if any.
+    #[serde(default)]
+    pub tune: Option<crate::tune::TuneSection>,
     /// The mod's unit tests, if it has them.
     #[serde(default)]
     pub unit: Option<crate::unit::UnitSection>,

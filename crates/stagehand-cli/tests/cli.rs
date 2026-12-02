@@ -698,6 +698,9 @@ end
 return World
 "#;
 
+#[path = "cli/tune.rs"]
+mod tune;
+
 fn sim_project(lab: &Lab, module: &str, environment: &str) -> PathBuf {
     let root = lab.path("proj");
     std::fs::create_dir_all(root.join("sim")).unwrap();
