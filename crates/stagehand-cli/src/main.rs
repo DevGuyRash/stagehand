@@ -87,6 +87,22 @@ enum Cmd {
         /// The mod's Lua (default: the mod folder stagehand.toml names).
         paths: Vec<PathBuf>,
     },
+    /// Generate the measured Lua module from the configured session evidence folders.
+    Calibrate {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Verify the shipped module against its source runs without writing.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Judge each configured run against the others, or one fresh run against all of them, kind by kind.
+    Conform {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// A separate evidence folder relative to the project root. Default: leave each configured run out in turn.
+        #[arg(long)]
+        holdout: Option<PathBuf>,
+    },
     /// Read the game facts `[facts]` in stagehand.toml names from the installed game (no JVM): write the values into
     /// the generated Lua module. File values and method literals require a fingerprints path in [facts]. When watched code is not
     /// as recorded (changed, or new), name it and write nothing; --accept-engine takes the new fingerprints. Exits 0
@@ -456,6 +472,34 @@ fn run(cli: Cli) -> Result<i32> {
                 out.display()
             );
             Ok(0)
+        }
+        Cmd::Calibrate { root, check } => {
+            let calibration = stagehand::calibrate::Calibration::read(&root)?;
+            for line in calibration.generate(&root, check)? {
+                eprintln!("stagehand: {line}");
+            }
+            println!("{} {}", if check { "verified" } else { "generated" }, calibration.module.display());
+            Ok(0)
+        }
+        Cmd::Conform { root, holdout } => {
+            let calibration = stagehand::calibrate::Calibration::read(&root)?;
+            use stagehand::calibrate::Verdict;
+            let rows = calibration.conform(&root, holdout.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+            let count = |v: Verdict| rows.iter().filter(|row| row.verdict == v).count();
+            let decided = count(Verdict::Consistent) + count(Verdict::Outside);
+            eprintln!(
+                "stagehand: conform: {} consistent, {} outside, {} undecided, {} without a prediction, {} not observed",
+                count(Verdict::Consistent),
+                count(Verdict::Outside),
+                count(Verdict::Undecided),
+                count(Verdict::NoPrediction),
+                count(Verdict::NoObservation)
+            );
+            if decided == 0 {
+                eprintln!("stagehand: conform: no row could be decided (no readings, or too few to tell)");
+            }
+            Ok(i32::from(decided == 0 || rows.iter().any(|row| row.fails())))
         }
         Cmd::Facts { root, game, check, accept } => {
             use stagehand::facts::{Ended, Options};

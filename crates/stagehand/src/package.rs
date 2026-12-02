@@ -21,6 +21,8 @@ pub struct Project {
     /// The mod's unit tests, if it has them.
     #[serde(default)]
     pub unit: Option<crate::unit::UnitSection>,
+    /// Measurements from recorded sessions.
+    pub calibrate: Option<crate::calibrate::Calibration>,
     /// The game facts the mod reads and the engine code it watches, if any.
     #[serde(default)]
     pub facts: Option<crate::facts::FactsSection>,
@@ -112,7 +114,7 @@ fn files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

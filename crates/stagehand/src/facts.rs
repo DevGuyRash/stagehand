@@ -22,6 +22,7 @@
 //! layout of its class's constant pool or the numbers javac names lambdas by, so a rebuild of the same code keeps it.
 
 use crate::game_api::{ClassFile, Constant, JavaText, Loader, Member, code, instructions};
+use crate::lua::{lua_number, lua_string};
 use anyhow::{Context, Result, bail};
 use files::Media;
 use serde::Deserialize;
@@ -107,39 +108,6 @@ fn split(name: &str) -> Result<(String, &str)> {
 
 fn class_of(loader: &mut Loader, class: &str, name: &str) -> Result<std::rc::Rc<ClassFile>> {
     loader.read(class)?.with_context(|| format!("{name}: the game has no class {}", class.replace('/', ".")))
-}
-
-/// A double as Lua 5.1 reads back the same number. A negative zero is computed, since Lua's compiler folds a
-/// constant -0 into an equal 0 elsewhere in the module; NaN and the infinities likewise.
-fn lua_number(v: f64) -> String {
-    if v.is_nan() {
-        "0 / 0".into()
-    } else if v.is_infinite() {
-        if v > 0.0 { "math.huge".into() } else { "-math.huge".into() }
-    } else if v == 0.0 && v.is_sign_negative() {
-        "-1 / math.huge".into()
-    } else {
-        format!("{v}")
-    }
-}
-
-/// A string as a Lua 5.1 literal, every byte of it ASCII so the game's Kahlua and Lua 5.1 read it alike: a control
-/// character or non-ASCII UTF-8 byte as a three-digit `\ddd`, so no digit after it can join it.
-fn lua_string(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.bytes().map(char::from) {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ' '..='~' => out.push(c),
-            c => out.push_str(&format!("\\{:03}", c as u32)),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// The game's NumberToLuaConverter widens Float through Number.doubleValue. BoxedStaticValues

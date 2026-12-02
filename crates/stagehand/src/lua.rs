@@ -266,6 +266,39 @@ pub fn run_child<T: Send + 'static>(
     Ok((outcome, made))
 }
 
+/// A double as Lua 5.1 reads back the same number. A negative zero is computed, since Lua's compiler folds a
+/// constant -0 into an equal 0 elsewhere in the module; NaN and the infinities likewise.
+pub(crate) fn lua_number(v: f64) -> String {
+    if v.is_nan() {
+        "0 / 0".into()
+    } else if v.is_infinite() {
+        if v > 0.0 { "math.huge".into() } else { "-math.huge".into() }
+    } else if v == 0.0 && v.is_sign_negative() {
+        "-1 / math.huge".into()
+    } else {
+        format!("{v}")
+    }
+}
+
+/// A string as a Lua 5.1 literal, every byte of it ASCII so the game's Kahlua and Lua 5.1 read it alike: a control
+/// character or non-ASCII UTF-8 byte as a three-digit `\ddd`, so no digit after it can join it.
+pub(crate) fn lua_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.bytes().map(char::from) {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ' '..='~' => out.push(c),
+            c => out.push_str(&format!("\\{:03}", c as u32)),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

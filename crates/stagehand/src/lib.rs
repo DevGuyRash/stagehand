@@ -20,6 +20,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
+pub mod calibrate;
 pub mod check;
 pub mod facts;
 pub mod game;

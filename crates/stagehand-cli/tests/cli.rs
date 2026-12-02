@@ -1828,3 +1828,6 @@ fn file_only_facts_require_the_reader_code_to_be_accepted() {
         std::fs::remove_file(fingerprints).unwrap();
     }
 }
+
+#[path = "cli/calibration.rs"]
+mod calibration;
