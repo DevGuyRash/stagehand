@@ -50,6 +50,25 @@ fn start_gate(start_above_gib: f64, stop_below_gib: f64, need_gib: f64) -> f64 {
     start_above_gib.max(stop_below_gib + need_gib)
 }
 
+/// Why a run that needs `need_gib` can never start on this machine: at no time of day (in no window, nor under the
+/// machine's own limits) does its need fit above the stop line within the machine's memory.
+fn never_fits(config: &Config, need_gib: f64) -> Option<String> {
+    if need_gib <= 0.0 {
+        return None;
+    }
+    let total = config::Machine::current().memory_gib;
+    let lowest = std::iter::once(config.at_minute(None))
+        .chain(config.schedule.iter().filter_map(|w| config.window_minute(w).map(|m| config.at(m))))
+        .map(|c| c.memory.stop_below_gib)
+        .fold(f64::INFINITY, f64::min);
+    (lowest + need_gib >= total).then(|| {
+        format!(
+            "this run needs {need_gib:.1} GiB above the stop line at {lowest}, more than this machine's {total:.1} GiB \
+             of memory: give it smaller heaps or lower the stop line"
+        )
+    })
+}
+
 /// Wait for a heavy slot and enough memory, as `wait` allows. The lock is taken first and memory read after, so a
 /// run that just ended has given its memory back before the next one is judged. The slots and the memory a run needs
 /// are those of the time it tries (a window of the schedule may open or close while it waits), and the run is held to
@@ -77,16 +96,17 @@ pub fn start_heavy_needing(
     let mut probe = memory::Probe::new();
     let mut last = String::new();
     let mut said = Instant::now();
+    if let Some(why) = never_fits(config, need_gib) {
+        return Ok(Err(NotRun { reason: why }));
+    }
     loop {
-        let minute = config::minute_now();
-        let now = config.at_minute(minute);
-        let (start, stop) = (now.memory.start_above_gib, now.memory.stop_below_gib);
-        let gate = start_gate(start, stop, need_gib);
-        let reason = match lock::try_take(&now.locks, command)? {
-            Ok(mut held) => {
+        let reason = match lock::try_take(config, command)? {
+            Ok(held) => {
+                let now = config.at_minute(held.at);
+                let (start, stop) = (now.memory.start_above_gib, now.memory.stop_below_gib);
+                let gate = start_gate(start, stop, need_gib);
                 let available = probe.available_gib();
                 if available > gate {
-                    held.at = minute;
                     return Ok(Ok(held));
                 }
                 drop(held);

@@ -417,9 +417,13 @@ fn the_defaults_are_made_from_the_machine_and_the_file_overrides_them() {
 
     // Any of it may be set: CPUs as a share or a count (the highest of those there are), or as a list, of which only
     // the CPUs there are count.
-    for (cores, shown) in
-        [("\"half\"", "half (4-7)"), ("3", "3 (5-7)"), ("\"2,5-6\"", "2,5-6 (2,5-6)"), ("\"6-9\"", "6-9 (6-7)")]
-    {
+    for (cores, shown) in [
+        ("\"half\"", "half (4-7)"),
+        ("3", "3 (5-7)"),
+        ("9", "9 (0-7)"),
+        ("\"2,5-6\"", "2,5-6 (2,5-6)"),
+        ("\"6-9\"", "6-9 (6-7)"),
+    ] {
         std::fs::write(lab.path("machine.toml"), format!("[memory]\nstart_above_gib = 20\n[cpu]\ncores = {cores}\n"))
             .unwrap();
         let stdout = lab.status_on(8);
@@ -429,8 +433,8 @@ fn the_defaults_are_made_from_the_machine_and_the_file_overrides_them() {
             "{stdout}"
         );
     }
-    // None of the CPUs there are, more of them than there are, or none at all: refused.
-    for cores in ["\"8-9\"", "9", "0"] {
+    // None of the CPUs there are, or none at all: refused when the file is read.
+    for cores in ["\"8-9\"", "0"] {
         std::fs::write(lab.path("machine.toml"), format!("[cpu]\ncores = {cores}\n")).unwrap();
         let out = lab.cmd().env("STAGEHAND_MACHINE_CPUS", "8").arg("status").output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{cores}: {}", text(&out.stdout));
@@ -440,25 +444,29 @@ fn the_defaults_are_made_from_the_machine_and_the_file_overrides_them() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_window_of_the_schedule_holds_its_limits_while_it_lasts() {
-    // By day one heavy run on CPU 0; from 01:00 to 09:00 two, on CPUs 0 and 1, stopped only below 4 GiB.
+    // By day one heavy run on the first CPU this test may use; from 01:00 to 09:00 two, on its first two, stopped only
+    // below 4 GiB.
+    let own = own_cpus();
+    let day_cpu = own[0].to_string();
+    let night_cores = own.iter().take(2).map(usize::to_string).collect::<Vec<_>>().join(",");
     let lab = Lab::new(
         &format!(
-            "{QUICK}[cpu]\ncores = \"0\"\n[[schedule]]\nfrom = \"01:00\"\nto = \"09:00\"\nheavy_slots = 2\ncores = \"0-1\"\nstop_below_gib = 4\nkill_below_gib = 3\n"
+            "{QUICK}[cpu]\ncores = \"{day_cpu}\"\n[[schedule]]\nfrom = \"01:00\"\nto = \"09:00\"\nheavy_slots = 2\ncores = \"{night_cores}\"\nstop_below_gib = 4\nkill_below_gib = 3\n"
         ),
         20.0,
     );
     lab.set_clock("02:00");
     let stdout = lab.status_on(8);
     for line in [
-        "schedule 01:00-09:00: heavy slots 2, stop below 4, kill below 3, cores 0-1",
+        &format!("schedule 01:00-09:00: heavy slots 2, stop below 4, kill below 3, cores {night_cores}"),
         "now (02:00 rehearsed): in the window 01:00-09:00",
         "heavy runs start above 16, everything is stopped below 4 and killed below 3",
-        "cpu: cores 0-1 (0-1), nice 19",
+        &format!("cpu: cores {night_cores} ("),
         "heavy runs at a time: 2",
     ] {
         assert!(stdout.contains(line), "missing `{line}` in\n{stdout}");
     }
-    let night_cores = if own_cpus().contains(&1) { "0-1" } else { "0" };
+    let night_shown = highest_share(&own[..own.len().min(2)], 1);
 
     // Queued by day behind a run, a run is let in when the window opens, and holds to the window's CPUs.
     lab.set_clock("00:59");
@@ -470,7 +478,7 @@ fn a_window_of_the_schedule_holds_its_limits_while_it_lasts() {
     lab.set_clock("02:00");
     let (out, _) = finish(queued, Duration::from_secs(30));
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    assert!(text(&out.stdout).contains(&format!("Cpus_allowed_list:\t{night_cores}")), "{}", text(&out.stdout));
+    assert!(text(&out.stdout).contains(&format!("Cpus_allowed_list:\t{night_shown}")), "{}", text(&out.stdout));
 
     // A second night run, in the window's second slot.
     let night = lab.spawn(&["hold", "--", "sh", "-c", "echo $$ > night; while :; do sleep 0.1; done"]);
@@ -539,11 +547,18 @@ fn stagehands_runs_share_another_tools_lock_while_that_tool_is_kept_out() {
 #[test]
 fn a_run_being_stopped_is_killed_at_once_when_memory_falls_through_the_kill_line() {
     let lab = Lab::new("[memory]\npoll_ms = 100\ngrace_s = 30\n", 20.0);
-    let child = lab.spawn(&["hold", "--", "sh", "-c", "trap '' TERM; echo $$ > fg; while :; do sleep 0.1; done"]);
+    let child = lab.spawn(&[
+        "hold",
+        "--",
+        "sh",
+        "-c",
+        "trap 'echo asked > asked' TERM; echo $$ > fg; while :; do sleep 0.1; done",
+    ]);
     let fg = lab.pid("fg");
     lab.set_available(7.0);
-    std::thread::sleep(Duration::from_millis(800));
-    assert!(!gone(fg), "asked to end, it ignores the request");
+    // Asked to end (below the stop line of 8), it ignores the request.
+    wait_for(|| lab.path("asked").is_file().then_some(()), Duration::from_secs(10)).expect("asked to end");
+    assert!(!gone(fg));
     lab.set_available(4.0);
     let (out, took) = finish(child, Duration::from_secs(25));
     assert_eq!(out.status.code(), Some(75));
@@ -554,6 +569,40 @@ fn a_run_being_stopped_is_killed_at_once_when_memory_falls_through_the_kill_line
         text(&out.stderr)
     );
     assert!(all_gone(&[fg]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stagehand_stuck_mid_admission_holds_no_one_up_for_long() {
+    let lab = Lab::quick(20.0);
+    let gate = std::fs::File::create(lab.path("run").join("admission.lock")).unwrap();
+    gate.lock().unwrap();
+    let (out, took) = finish(lab.spawn(&["hold", "--no-wait", "--", "true"]), Duration::from_secs(30));
+    assert_eq!(out.status.code(), Some(75));
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert!(text(&out.stderr).contains("holds the admission lock"), "{}", text(&out.stderr));
+    drop(gate);
+    assert_eq!(lab.run(&["hold", "--no-wait", "--", "true"]).status.code(), Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_that_says_what_it_needs_waits_for_room_above_the_stop_line() {
+    // 64 GiB: heavy runs start above 16 and stop below 8. A run that needs 9 GiB starts above 17; one that needs 70
+    // could never start, and says so at once rather than waiting for ever.
+    let lab = Lab::quick(16.5);
+    let out = lab.run(&["hold", "--no-wait", "--needs-gib", "9", "--", "true"]);
+    assert_eq!(out.status.code(), Some(75));
+    assert!(
+        text(&out.stderr).contains("this run needs 9.0 GiB above the stop line at 8, so it starts above 17.0"),
+        "{}",
+        text(&out.stderr)
+    );
+    lab.set_available(17.5);
+    assert_eq!(lab.run(&["hold", "--no-wait", "--needs-gib", "9", "--", "true"]).status.code(), Some(0));
+    let out = lab.run(&["hold", "--needs-gib", "70", "--", "true"]);
+    assert_eq!(out.status.code(), Some(75));
+    assert!(text(&out.stderr).contains("more than this machine's 64.0 GiB of memory"), "{}", text(&out.stderr));
 }
 
 #[cfg(unix)]

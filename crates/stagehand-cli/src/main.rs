@@ -43,6 +43,10 @@ enum Cmd {
         /// Stop the run if it is still going after this many seconds.
         #[arg(long)]
         deadline: Option<u64>,
+        /// GiB the run takes itself as it gets going (a game pair's heaps, say): it starts only with that much above
+        /// the stop line too, so the guard does not stop it as it grows.
+        #[arg(long, conflicts_with = "light")]
+        needs_gib: Option<f64>,
         /// The command and its arguments.
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -375,8 +379,8 @@ fn main() {
 
 fn run(cli: Cli) -> Result<i32> {
     match cli.command {
-        Cmd::Hold { profile, light, no_wait, wait_max, deadline, command } => {
-            hold(profile.as_deref(), light, no_wait, wait_max, deadline, &command)
+        Cmd::Hold { profile, light, no_wait, wait_max, deadline, needs_gib, command } => {
+            hold(profile.as_deref(), light, no_wait, wait_max, deadline, needs_gib, &command)
         }
         Cmd::Status { profile } => status(profile.as_deref()),
         Cmd::Session { session } => {
@@ -559,8 +563,12 @@ fn hold(
     no_wait: bool,
     wait_max: Option<u64>,
     deadline: Option<u64>,
+    needs_gib: Option<f64>,
     command: &[String],
 ) -> Result<i32> {
+    if let Some(need) = needs_gib {
+        anyhow::ensure!(need.is_finite() && need >= 0.0, "--needs-gib is a number of GiB, 0 or more");
+    }
     let (config, _) = Config::load()?;
     let config = match profile {
         Some(name) => config.with_profile(name)?,
@@ -578,7 +586,8 @@ fn hold(
         } else {
             Wait::from_config(&config)
         };
-        match machine::start_heavy(&config, &line, wait, |note| eprintln!("stagehand: {note}"))? {
+        let need = needs_gib.unwrap_or(0.0);
+        match machine::start_heavy_needing(&config, &line, need, wait, |note| eprintln!("stagehand: {note}"))? {
             Ok(held) => {
                 for path in &held.missing {
                     eprintln!("stagehand: note: extra lock {} does not exist; not held", path.display());

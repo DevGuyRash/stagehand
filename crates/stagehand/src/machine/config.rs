@@ -303,7 +303,7 @@ pub enum OnLow {
 /// use (`"all"`, `"half"`, `"quarter"`), or a count (`6`). Shares and counts are taken from the highest-numbered CPUs,
 /// away from CPU 0, where interrupts and the user's own programs tend to run (and, on many hybrid processors, from the
 /// efficient cores). A share is never fewer than two where there are two, so a game server and its client each have
-/// one. A list keeps only the CPUs this process may use, and must name one of them.
+/// one. A count or a list keeps only the CPUs this process may use, and a list must name one of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cores {
     List(String),
@@ -330,12 +330,9 @@ impl Cores {
             }
             Cores::Share(0) => bail!("cpu.cores: a share of no CPUs"),
             Cores::Share(of) => (n / of).max(2.min(n)),
-            Cores::Count(c) => {
-                if *c == 0 || *c > n {
-                    bail!("cpu.cores asks for {c} CPUs; this process may use {n} ({})", show_cores(allowed));
-                }
-                *c
-            }
+            Cores::Count(0) => bail!("cpu.cores asks for no CPUs"),
+            // More than there are is all of them, as a list naming CPUs that are not there keeps the ones that are.
+            Cores::Count(c) => (*c).min(n),
         };
         Ok(allowed[n - count..].to_vec())
     }
@@ -489,6 +486,11 @@ impl Config {
         Ok(Config { chosen: Some(name.to_string()), ..self.clone() })
     }
 
+    /// The first minute of the day `window` covers.
+    pub fn window_minute(&self, window: &Window) -> Option<u32> {
+        window.span().ok().map(|(from, _)| from)
+    }
+
     /// The window of the schedule `minute` of the day falls in, if any.
     pub fn window_at(&self, minute: u32) -> Option<&Window> {
         self.schedule.iter().find(|w| w.covers(minute))
@@ -590,6 +592,8 @@ impl Config {
             bail!("memory.poll_ms must be at least 100");
         }
         self.cpu.cores.check()?;
+        // Resolved here, so a window's CPUs that cannot be had here say so when the file is read, not after a wait.
+        self.cores()?;
         if !(-20..=19).contains(&self.cpu.nice) {
             bail!("cpu.nice must be between -20 and 19");
         }
@@ -694,7 +698,8 @@ mod tests {
         assert_eq!(Cores::Share(4).resolve(&[0]).unwrap(), vec![0]);
         assert_eq!(Cores::Share(2).resolve(&all).unwrap(), (12..24).collect::<Vec<_>>());
         assert_eq!(Cores::Count(3).resolve(&(0..8).collect::<Vec<_>>()).unwrap(), vec![5, 6, 7]);
-        assert!(Cores::Count(9).resolve(&(0..8).collect::<Vec<_>>()).is_err());
+        assert_eq!(Cores::Count(9).resolve(&(0..8).collect::<Vec<_>>()).unwrap(), (0..8).collect::<Vec<_>>());
+        assert!(Cores::Count(0).resolve(&(0..8).collect::<Vec<_>>()).is_err());
         assert!(Cores::Share(0).resolve(&all).is_err());
         // Kept to CPUs 2 and 3 (a taskset, a cpuset): a share is of those, and a list keeps only those it names.
         assert_eq!(Cores::Share(1).resolve(&[2, 3]).unwrap(), vec![2, 3]);

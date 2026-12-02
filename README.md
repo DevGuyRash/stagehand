@@ -354,7 +354,8 @@ grace_s = 20
 [cpu]
 cores = "quarter"           # CPUs every run is kept to: a share ("all", "half", "quarter") or a count (3, a number,
                             # not text: "3" is CPU number 3) of the highest-numbered, a share never fewer than two;
-                            # or a list ("0,1", "2-5"), of which only the CPUs stagehand may use count
+                            # or a list ("0,1", "2-5"). Only the CPUs stagehand may use count: a count past them is
+                            # all of them, and a list must name one of them
 nice = 19                   # Unix niceness; Windows: idle from 10, below normal from 1, normal at 0, above below 0
 
 [locks]
@@ -384,11 +385,12 @@ extra = []                  # other tools' lock files to honour too, taken share
 
 The limits a run is held to are laid in order: the machine's (the file's, or the defaults), then the window of the time, then the profile the run asked for, so where a window and a profile both set a key the profile wins.
 
-- **Starting.** A heavy run waits for a slot and memory by the limits of the moment it tries, so a run queued in the evening starts in the night window when two slots open. It starts only while fewer runs hold slots than those limits allow, counting every run still going, so a night run that outlives its window keeps the day to one run at a time until it ends. A game session also waits for room for its JVMs' heaps above the stop line, so the guard does not stop it as it grows.
+- **Starting.** A heavy run waits for a slot and memory by the limits of the moment it is let in (read under a short admission lock, so a window opening or closing meanwhile is seen), so a run queued in the evening starts in the night window when two slots open. It starts only while fewer runs hold slots than those limits allow, counting every run still going, so a night run that outlives its window keeps the day to one run at a time until it ends. A game session also waits for room for its JVMs' heaps above the stop line, so the guard does not stop it as it grows (which may ask for more than `start_above_gib`); `hold --needs-gib <GiB>` asks the same for any run, a game pair a lab starts itself, say. A run that could never fit, at any time of day, says so at once instead of waiting. A stagehand stopped while being admitted (Ctrl-Z) holds the others up for two seconds at most each try.
 - **Running.** A run keeps the CPUs, priority, cap and grace of the minute it was let in. The memory lines it is stopped at follow the clock: a night run still going in the morning is held to the day's lines, and asked to end, gently, if memory is already below them; only memory falling below the kill line in force when that stop began kills it before its grace is out.
 - **Waiting.** A slot is held only while its run runs: waiting takes nothing. Waiting runs are not served in order: whichever tries first after a slot frees takes it.
-- **The clock.** Windows follow the wall clock of the time zone stagehand runs in (`TZ` on Unix). On the days the clocks change, a window may last an hour more or less, and one inside the skipped hour is skipped. On Windows the zone is read without the "adjust for daylight saving time automatically" setting. Where the time zone cannot be read, no window applies (the machine's own limits do), and `status` says why.
-- **Checking.** Every combination is checked when the file is read: the machine's own limits (in force whenever the time zone cannot be read), each window and each profile, alone or together, must keep `kill_below_gib <= stop_below_gib <= start_above_gib`. A window that lowers one line may need to lower the next too, as the night above does for the kill line.
+- **The clock.** Windows follow the wall clock of the time zone each stagehand runs in (`TZ` on Unix), so labs that share a machine should share a zone. On the days the clocks change, a window may last an hour more or less: one inside the skipped hour is skipped, and one inside the repeated hour may open twice. On Windows the zone is read without the "adjust for daylight saving time automatically" setting. Where the time zone cannot be read, no window applies (the machine's own limits do), and `status` says why.
+- **Checking.** Every combination is checked when the file is read: the machine's own limits (in force whenever the time zone cannot be read), each window and each profile, alone or together, must keep `kill_below_gib <= stop_below_gib <= start_above_gib`, and must name CPUs stagehand may use. A window that lowers one line may need to lower the next too, as the night above does for the kill line.
+- **Windows.** A gentle stop ends a run's job at once there: Windows has no request to end a console program's whole tree, so the grace applies only on Linux and macOS.
 
 How firmly each platform holds the limits:
 

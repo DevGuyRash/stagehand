@@ -92,10 +92,17 @@ pub enum Verdict {
 #[derive(Debug, Default)]
 pub struct MemoryWatch {
     last_kill: Option<f64>,
+    effective: Option<f64>,
     stop_kill: Option<f64>,
 }
 
 impl MemoryWatch {
+    /// A watch for a run held to `limits`: its kill line is the one it was admitted under until a reading says
+    /// otherwise, so a window that closes before the first reading is a raised line like any other.
+    pub fn new(limits: &Limits) -> MemoryWatch {
+        MemoryWatch { last_kill: Some(limits.kill_below_gib), effective: Some(limits.kill_below_gib), stop_kill: None }
+    }
+
     /// Judge `available` GiB under `limits`; `stopping`: whether the run is already being stopped gently (for any
     /// reason). Only `Kill` is said while it is.
     pub fn judge(&mut self, limits: &Limits, available: f64, stopping: bool) -> Verdict {
@@ -106,8 +113,10 @@ impl MemoryWatch {
     pub fn judge_at(&mut self, (stop_below, kill_now): (f64, f64), available: f64, stopping: bool) -> Verdict {
         let kill = self.last_kill.map_or(kill_now, |last| last.min(kill_now));
         self.last_kill = Some(kill_now);
+        let before = self.effective.replace(kill);
         if stopping {
-            let kill = kill.min(*self.stop_kill.get_or_insert(kill));
+            // A stop begun for another reason (a cap, a deadline) began under the line of the reading before.
+            let kill = kill.min(*self.stop_kill.get_or_insert(before.unwrap_or(kill)));
             return if available < kill { Verdict::Kill { below_gib: kill } } else { Verdict::Fine };
         }
         if available < kill {
@@ -353,7 +362,7 @@ impl Guarded {
         let mut stopping: Option<Stop> = None;
         let mut killed = false;
         let mut kill_at: Option<Instant> = None;
-        let mut memory = MemoryWatch::default();
+        let mut memory = MemoryWatch::new(&self.limits);
         loop {
             if let Some(status) = self.child.try_wait()? {
                 os::reap_group(self.child.id());
@@ -457,7 +466,7 @@ mod os {
                     }
                     let mut set: libc::cpu_set_t = std::mem::zeroed();
                     libc::CPU_ZERO(&mut set);
-                    for &c in &cores {
+                    for &c in cores.iter().filter(|&&c| c < libc::CPU_SETSIZE as usize) {
                         libc::CPU_SET(c, &mut set);
                     }
                     if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
@@ -604,7 +613,6 @@ mod os {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn memory_falling_through_the_kill_line_kills_even_a_run_already_being_stopped() {
         let mut w = MemoryWatch::default();
@@ -624,6 +632,16 @@ mod tests {
         assert_eq!(w.judge_at((8.0, 5.0), 4.5, false), Verdict::Stop { below_gib: 8.0 }, "stopped, not killed");
         assert_eq!(w.judge_at((8.0, 5.0), 4.5, true), Verdict::Fine, "the stop goes on gently");
         assert_eq!(w.judge_at((8.0, 5.0), 2.5, true), Verdict::Kill { below_gib: 3.0 }, "under the night's own line");
+        // Admitted under the night's kill line of 3, a run first read after 09:00 is stopped, not killed.
+        let night = Limits { kill_below_gib: 3.0, ..Limits::at(&crate::machine::Config::default(), None).unwrap() };
+        let mut w = MemoryWatch::new(&night);
+        assert_eq!(w.judge_at((8.0, 5.0), 4.5, false), Verdict::Stop { below_gib: 8.0 });
+        // A stop begun for a cap on the reading the window closed keeps that reading's line of 3.
+        let mut w = MemoryWatch::default();
+        w.judge_at((4.0, 3.0), 9.0, false);
+        assert_eq!(w.judge_at((8.0, 5.0), 9.0, false), Verdict::Fine, "(a cap stops it here)");
+        assert_eq!(w.judge_at((8.0, 5.0), 4.5, true), Verdict::Fine);
+        assert_eq!(w.judge_at((8.0, 5.0), 2.5, true), Verdict::Kill { below_gib: 3.0 });
         // A stop begun at night under its kill line of 3 is not cut short by the day's 5.
         let mut w = MemoryWatch::default();
         assert_eq!(w.judge_at((4.0, 3.0), 3.5, false), Verdict::Stop { below_gib: 4.0 });
@@ -635,6 +653,7 @@ mod tests {
         assert_eq!(w.judge_at((8.0, 5.0), 4.5, false), Verdict::Kill { below_gib: 5.0 });
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn processor_time_grows_while_a_process_works_and_a_start_time_names_it() {
         let me = std::process::id();

@@ -911,7 +911,7 @@ fn watch(
     let mut probe = memory::Probe::new();
     let mut kill_at: Option<Instant> = None;
     let mut killed = false;
-    let mut memory = machine::MemoryWatch::default();
+    let mut memory = machine::MemoryWatch::new(&limits);
     let kill_all = |groups: &Groups| {
         for p in groups.lock().map(|g| g.clone()).unwrap_or_default().iter().filter(|p| ours(p)) {
             guard::signal_group(p.0, true);
