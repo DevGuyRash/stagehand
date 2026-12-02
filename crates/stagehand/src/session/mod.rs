@@ -7,6 +7,8 @@
 //! process owns a session: other stagehand processes reach it through request files in `<evidence>/control`.
 
 pub mod events;
+mod roster;
+pub use roster::{Client, Roster};
 
 use crate::game::{self, Game};
 use crate::machine::{self, Config, Held, Limits, NotRun, Wait, guard, memory};
@@ -15,7 +17,7 @@ use events::{EventLog, Said, fields};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,13 +54,27 @@ const LOW_GRAPHICS: &str = "bloodDecals=0\nmaxTextureSize=1\nmaxVehicleTextureSi
     perfSkybox=2\nperfPuddles=3\nbPerfReflections=false\nfogQuality=1\npuddles=2\nwater=2\nuiRenderFPS=10\n\
     doVideoEffects=false\ndoWindSpriteEffects=false\ndoDoorSpriteEffects=false\nsimpleWeaponTextures=true\nhighResPlacedItems=false\n";
 
+/// The session's configuration was refused by the game (a roster's name or role the server will not take): the
+/// configuration's fault, not the machine's, so a start is not tried again.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// What a session is made of.
 #[derive(Debug, Clone)]
 pub struct Spec {
     /// Mods under test (each a folder with `42/mod.info`), loaded on the server and every client after the fixture.
     pub mods: Vec<PathBuf>,
-    /// Headless clients: the first joins as the server's admin, the others as ordinary players.
+    /// Number of headless clients. With an empty roster the first joins as admin.
     pub clients: u32,
+    pub roster: Roster,
     /// Server settings laid over the lab's (`Map`, `PVP`, `SafetySystem`, ...).
     pub server_ini: Vec<(String, String)>,
     /// The world's sandbox settings, as the game's `SandboxVars` file; a quiet world by default.
@@ -80,6 +96,7 @@ impl Default for Spec {
         Spec {
             mods: Vec::new(),
             clients: 1,
+            roster: Roster::default(),
             server_ini: Vec::new(),
             sandbox: QUIET_SANDBOX.into(),
             seed: "stagehand".into(),
@@ -372,7 +389,6 @@ fn read_line(source: &str, line: &str, log: &EventLog, state: &State) {
 /// Start Xvfb on a free display (`-displayfd`, kept to the lab's CPUs): the child and its display's name.
 #[cfg(target_os = "linux")]
 fn start_display(log: &Path, window: (u32, u32), limits: &Limits) -> Result<(Child, String)> {
-    use std::io::{BufRead, BufReader};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     let mut fds = [0; 2];
@@ -483,6 +499,7 @@ impl Session {
         wait: Wait,
         note: impl FnMut(&str),
     ) -> Result<std::result::Result<Session, NotRun>> {
+        spec.roster.validate(spec.clients)?;
         if dir.exists() {
             bail!("evidence folder already exists: {}", dir.display());
         }
@@ -526,7 +543,12 @@ impl Session {
         while udp == port {
             udp = free_port()?;
         }
-        let admin = format!("labadmin{}", &token()?[..6]);
+        let admin = loop {
+            let name = format!("labadmin{}", &token()?[..6]);
+            if !spec.roster.clients.iter().any(|c| c.username.as_ref().is_some_and(|u| u.eq_ignore_ascii_case(&name))) {
+                break name;
+            }
+        };
         let password = token()?;
         std::fs::create_dir_all(server_cache.join("Server"))?;
         std::fs::create_dir_all(server_cache.join("Lua"))?;
@@ -545,10 +567,12 @@ impl Session {
         .args(["-port", &port.to_string(), "-udpport", &udp.to_string()])
         .args(["-adminusername", &admin, "-adminpassword", &password]);
         let (mut command, enforcement) = guard::prepare(&java, &limits);
-        command
-            .stdin(Stdio::piped())
-            .stdout(File::create(dir.join("server.log"))?)
-            .stderr(Stdio::from(File::options().append(true).open(dir.join("server.log"))?));
+        // Both streams append, so each line lands at the end however the two interleave, and a reader that starts
+        // at the end (`console_confirm`) sees every line written after it.
+        let server_log = dir.join("server.log");
+        File::create(&server_log)?;
+        let appending = || File::options().append(true).open(&server_log);
+        command.stdin(Stdio::piped()).stdout(appending()?).stderr(Stdio::from(appending()?));
         let mut server = command.spawn().context("start the dedicated server")?;
         *stdin.lock().expect("fresh lock") = server.stdin.take();
         groups.lock().expect("fresh lock").push((server.id(), guard::start_time(server.id())));
@@ -590,6 +614,17 @@ impl Session {
         };
         session.record(port)?;
         session.wait_progressing("server", Side::Server).context("the server did not start")?;
+        // A roster's accounts are made, and their roles given, before any client starts: a name or role the
+        // server refuses is the configuration's fault, said once, before a client has loaded.
+        let mut accounts = Vec::new();
+        if !spec.roster.clients.is_empty() {
+            session.wait_answering().context("the server did not start answering")?;
+            for (n, client) in spec.roster.clients.iter().enumerate() {
+                let (user, pass) = (client.username(n), token()?);
+                session.prepare_account(&user, &pass, &client.role)?;
+                accounts.push((user, pass));
+            }
+        }
 
         // The clients, each on a display of its own.
         for n in 0..spec.clients {
@@ -609,8 +644,13 @@ impl Session {
             let cache = dir.join(format!("{source}-cache"));
             let ids = install_mods(&cache.join("mods"), spec)?;
             std::fs::create_dir_all(cache.join("Lua"))?;
-            let (user, pass) =
-                if n == 0 { (admin.clone(), password.clone()) } else { (format!("labplayer{n}"), token()?) };
+            let (user, pass) = if let Some(account) = accounts.get(n as usize) {
+                account.clone()
+            } else if n == 0 {
+                (admin.clone(), password.clone())
+            } else {
+                (format!("labplayer{n}"), token()?)
+            };
             std::fs::write(cache.join("Lua/stagehand-connect.txt"), format!("127.0.0.1\n{port}\n{user}\n{pass}\n"))?;
             std::fs::write(
                 cache.join("options.ini"),
@@ -816,13 +856,90 @@ impl Session {
         }
     }
 
+    /// Wait until the server answers a command, for as long as it is still at work: the rule `wait_progressing`
+    /// holds a start to (still for five minutes, or an hour in all, and it is given up).
+    fn wait_answering(&mut self) -> Result<()> {
+        const STILL: Duration = Duration::from_secs(300);
+        const AT_MOST: Duration = Duration::from_secs(3600);
+        let pid = self.server.id();
+        let started = Instant::now();
+        let (mut ticks, mut moved) = (guard::cpu_ticks(pid), Instant::now());
+        loop {
+            match self.send(Side::Server, "ping", Duration::from_secs(5)) {
+                Ok(_) => return Ok(()),
+                Err(e) if !e.to_string().contains("did not answer") => return Err(e),
+                Err(_) => {}
+            }
+            let now = guard::cpu_ticks(pid);
+            if now != ticks {
+                (ticks, moved) = (now, Instant::now());
+            }
+            if moved.elapsed() > STILL {
+                bail!("the server did nothing for {} s and answered nothing", STILL.as_secs());
+            }
+            if started.elapsed() > AT_MOST {
+                bail!("the server answered nothing in {} s", AT_MOST.as_secs());
+            }
+        }
+    }
+
+    fn prepare_account(&mut self, user: &str, password: &str, role: &str) -> Result<()> {
+        let timeout = Duration::from_secs(60);
+        let check = self.send(Side::Server, &format!("check-account {role} {user}"), timeout)?;
+        if !check.ok {
+            return Err(
+                Refused(format!("the server refused account {user:?} with role {role:?}: {}", check.result)).into()
+            );
+        }
+        // Grant the role only after the server has stored the password. Its role command alone creates an unclaimed account.
+        self.console_confirm(
+            &format!("adduser \"{user}\" {password}"),
+            &format!("User {user} created with password"),
+            timeout,
+        )?;
+        self.console_confirm(
+            &format!("setaccesslevel \"{user}\" {role}"),
+            &format!("User {user} is now {role}"),
+            timeout,
+        )
+    }
+
+    fn console_confirm(&mut self, command: &str, expected: &str, timeout: Duration) -> Result<()> {
+        let mut stdout = File::open(self.dir.join("server.log"))?;
+        stdout.seek(SeekFrom::End(0))?;
+        let mut stdout = BufReader::new(stdout);
+        self.write_console(command)?;
+        let mut pending = Vec::new();
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.check_alive()?;
+            while stdout.read_until(b'\n', &mut pending)? > 0 {
+                if pending.ends_with(b"\n") {
+                    if String::from_utf8_lossy(&pending).trim_end().ends_with(expected) {
+                        return Ok(());
+                    }
+                    pending.clear();
+                }
+            }
+            if Instant::now() >= deadline {
+                bail!("server did not report {expected:?} within {} s", timeout.as_secs());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Write a line to the dedicated server's own console (its admin commands: `setTimeSpeed 100`, `save`, ...).
     pub fn console(&self, line: &str) -> Result<()> {
+        self.write_console(line)?;
+        self.log.emit("lab", "console", json!({ "line": line }));
+        Ok(())
+    }
+
+    fn write_console(&self, line: &str) -> Result<()> {
         let mut stdin = self.stdin.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
         let stdin = stdin.as_mut().context("the server's console is closed")?;
         stdin.write_all(format!("{line}\n").as_bytes())?;
         stdin.flush()?;
-        self.log.emit("lab", "console", json!({ "line": line }));
         Ok(())
     }
 

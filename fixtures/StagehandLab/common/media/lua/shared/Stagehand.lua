@@ -82,8 +82,10 @@ function S.fps()
     return ok and v or "?"
 end
 
--- Polled from OnTick, so commands still run while a client's survivor is dead.
-Events.OnTick.Add(function()
+-- Polled every frame, so commands still run while a client's survivor is dead, and also while the world is paused
+-- (an empty server can pause, and a roster's accounts are made before any client joins). The throttle keeps a frame
+-- that fires both events from polling twice.
+local function poll()
     local now = getTimestampMs()
     if now < S.nextPoll then return end
     S.nextPoll = now + 100
@@ -91,7 +93,9 @@ Events.OnTick.Add(function()
     if lines then
         for _, line in ipairs(lines) do S.execute(line) end
     end
-end)
+end
+Events.OnTick.Add(poll)
+if Events.OnTickEvenPaused then Events.OnTickEvenPaused.Add(poll) end
 
 -- Verbs on both sides --------------------------------------------------------------------------
 

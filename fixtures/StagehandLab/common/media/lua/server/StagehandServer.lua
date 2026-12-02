@@ -25,6 +25,20 @@ local function need(p)
     return p
 end
 
+S.register("check-account", function(_, rest)
+    local role, username = rest:match("^(%S+) (.+)$")
+    if not username or not isValidUserName(username) then error("invalid username") end
+    if not getServerOptions():getBoolean("AllowNonAsciiUsername") and username:find("[^%z\1-\127]") then
+        error("non-ASCII usernames are disabled on this server")
+    end
+    local roles = getRoles()
+    for i = 0, roles:size() - 1 do
+        local r = roles:get(i)
+        if r:getName() == role and r:hasCapability(Capability.LoginOnServer) then return "ok" end
+    end
+    error("no login role named " .. role)
+end, "check a login role and account name against this server")
+
 S.register("players", function()
     local players = getOnlinePlayers()
     local out = {}

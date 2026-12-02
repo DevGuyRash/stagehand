@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
     pub name: String,
+    pub session: Option<crate::session::Roster>,
     #[serde(default)]
     pub summary: String,
     /// Play every step even after one fails (each is judged on its own): for a smoke test whose steps do not build on

@@ -9,6 +9,17 @@ S.player = player
 
 -- Joining and making a character -------------------------------------------------------------
 
+-- ChatManager.init caches the raw username after OnGameTimeLoaded and again during network setup.
+local function setAccount(p)
+    local account = getClientUsername()
+    if p and account and account ~= "" then p:setUsername(account) end
+end
+
+Events.OnGameTimeLoaded.Add(function() setAccount(getPlayer()) end)
+Events.OnCreatePlayer.Add(function(index, p)
+    if index == 0 then setAccount(p) end
+end)
+
 local connecting = false
 Events.OnMainMenuEnter.Add(function()
     if connecting then return end

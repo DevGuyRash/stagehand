@@ -336,9 +336,15 @@ struct SessionArgs {
     /// A mod under test (a folder with 42/mod.info); repeat for more.
     #[arg(long = "mod")]
     mods: Vec<PathBuf>,
-    /// How many headless clients (the first is the server's admin).
-    #[arg(long, default_value_t = 1)]
-    clients: u32,
+    /// Number of clients (default: the roster length, or one legacy admin).
+    #[arg(long)]
+    clients: Option<u32>,
+    /// Read the default roster from [session] in this project's stagehand.toml.
+    #[arg(long)]
+    root: Option<PathBuf>,
+    /// One client in index order, ROLE:USERNAME (or ROLE for labplayerN). Repeat for the full roster.
+    #[arg(long = "client", value_name = "ROLE[:USERNAME]", value_parser = parse_client)]
+    roster: Vec<stagehand::session::Client>,
     /// Hold the session to this profile of the machine's configuration.
     #[arg(long)]
     profile: Option<String>,
@@ -415,7 +421,8 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Session { session } => {
-            let mut s = match start_session(&session)? {
+            let spec = session_spec(&session, &[])?;
+            let mut s = match start_session(&session, &spec)? {
                 Ok(s) => s,
                 Err(code) => return Ok(code),
             };
@@ -922,16 +929,49 @@ fn status(profile: Option<&str>) -> Result<i32> {
     Ok(0)
 }
 
-fn session_spec(a: &SessionArgs) -> Result<stagehand::session::Spec> {
+fn parse_client(s: &str) -> Result<stagehand::session::Client> {
+    let (role, username) = match s.split_once(':') {
+        Some((role, name)) => (role, Some(name.to_owned())),
+        None => (s, None),
+    };
+    Ok(stagehand::session::Client { role: role.to_owned(), username })
+}
+
+fn session_spec(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<stagehand::session::Spec> {
     let (w, h) = a.window.split_once('x').ok_or_else(|| anyhow::anyhow!("--window is WIDTHxHEIGHT"))?;
     let mut server_ini = Vec::new();
     for kv in &a.server_ini {
         let (k, v) = kv.split_once('=').ok_or_else(|| anyhow::anyhow!("--server-ini is KEY=VALUE"))?;
         server_ini.push((k.to_string(), v.to_string()));
     }
+    let project = a.root.as_deref().map(stagehand::package::Project::read).transpose()?;
+    // The command line's roster wins outright. Otherwise a scenario with no roster (no [session], or no clients in
+    // it) plays under the session's, and the scenarios that name one must name the same accounts (compared with
+    // defaults filled in); without any, the project's.
+    let roster = if !a.roster.is_empty() {
+        stagehand::session::Roster { clients: a.roster.clone() }
+    } else {
+        let accounts = |r: &stagehand::session::Roster| {
+            r.clients.iter().enumerate().map(|(n, c)| (c.username(n), c.role.clone())).collect::<Vec<_>>()
+        };
+        let mut requested = scenarios.iter().filter_map(|s| s.session.as_ref()).filter(|r| !r.clients.is_empty());
+        let scenario = requested.next();
+        if let Some(first) = scenario
+            && requested.any(|other| accounts(other) != accounts(first))
+        {
+            anyhow::bail!("scenarios played in one session must request the same roster");
+        }
+        match scenario {
+            Some(roster) => roster.clone(),
+            None => project.map(|p| p.session).unwrap_or_default(),
+        }
+    };
+    let clients = a.clients.unwrap_or(u32::try_from(roster.clients.len())?.max(1));
+    roster.validate(clients)?;
     let mut spec = stagehand::session::Spec {
         mods: a.mods.clone(),
-        clients: a.clients,
+        clients,
+        roster,
         server_ini,
         seed: a.seed.clone(),
         window: (w.parse()?, h.parse()?),
@@ -948,7 +988,10 @@ fn session_spec(a: &SessionArgs) -> Result<stagehand::session::Spec> {
 }
 
 /// Start the session the arguments describe, or the exit code of why it did not start (75: NOT RUN).
-fn start_session(a: &SessionArgs) -> Result<std::result::Result<stagehand::session::Session, i32>> {
+fn start_session(
+    a: &SessionArgs,
+    spec: &stagehand::session::Spec,
+) -> Result<std::result::Result<stagehand::session::Session, i32>> {
     let (config, _) = Config::load()?;
     let config = match &a.profile {
         Some(name) => config.with_profile(name)?,
@@ -956,7 +999,6 @@ fn start_session(a: &SessionArgs) -> Result<std::result::Result<stagehand::sessi
     };
     guard::catch_interrupts();
     let game = stagehand::game::find(a.game.as_deref())?;
-    let spec = session_spec(a)?;
     let wait = if a.no_wait {
         Wait::No
     } else if let Some(s) = a.wait_max {
@@ -964,7 +1006,7 @@ fn start_session(a: &SessionArgs) -> Result<std::result::Result<stagehand::sessi
     } else {
         Wait::from_config(&config)
     };
-    match stagehand::session::Session::start(&game, &a.evidence, &spec, &config, wait, |note| {
+    match stagehand::session::Session::start(&game, &a.evidence, spec, &config, wait, |note| {
         eprintln!("stagehand: {note}")
     })? {
         Ok(session) => Ok(Ok(session)),
@@ -983,10 +1025,26 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<
     let started = std::time::Instant::now();
     let attempts = a.attempts.max(1);
     let mut attempt = 1;
+    let spec = session_spec(a, scenarios)?;
     let mut session = loop {
-        match start_session(a) {
+        match start_session(a, &spec) {
             Ok(Ok(s)) => break s,
             Ok(Err(code)) => return Ok(code),
+            Err(e) if e.downcast_ref::<stagehand::session::Refused>().is_some() => {
+                // The game refused the configuration: trying again would be refused again.
+                let detail = format!("{e:#}");
+                eprintln!("stagehand: FAILED: {detail}");
+                report.checks.push(stagehand::verify::Check {
+                    name: "session".into(),
+                    status: Status::Failed,
+                    detail,
+                    seconds: started.elapsed().as_secs_f64(),
+                    log: None,
+                });
+                std::fs::create_dir_all(&a.evidence)?;
+                report.write(&a.evidence)?;
+                return Ok(1);
+            }
             Err(e) => {
                 // The session never came up: the machine's or the game's doing as far as can be told, not the
                 // mod's failure; its evidence is kept and, while tries remain, the session started anew.
@@ -1014,7 +1072,7 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<
     report.checks.push(stagehand::verify::Check {
         name: "session".into(),
         status: Status::Passed,
-        detail: format!("{} client(s) in the game", a.clients),
+        detail: format!("{} client(s) in the game", spec.clients),
         seconds: started.elapsed().as_secs_f64(),
         log: Some(session.dir.join("events.jsonl")),
     });

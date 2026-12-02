@@ -15,6 +15,8 @@ pub struct Project {
     pub mod_: ModSection,
     #[serde(default)]
     pub package: PackageSection,
+    #[serde(default)]
+    pub session: crate::session::Roster,
     /// The mod's hermetic simulation, if it has one.
     #[serde(default)]
     pub sim: Option<crate::sim::SimSection>,

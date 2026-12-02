@@ -2332,3 +2332,118 @@ mod calibration;
 
 #[path = "cli/replay.rs"]
 mod replay;
+
+#[test]
+fn the_client_fixture_sets_the_chat_identity_before_each_initialization() {
+    let lab = Lab::quick(20.0);
+    let root = unit_project(&lab, "");
+    std::fs::write(
+        root.join("mod/lua/StagehandClient.lua"),
+        include_str!("../../../fixtures/StagehandLab/common/media/lua/client/StagehandClient.lua"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_identity.lua"),
+        r#"
+local hooks = {}
+Events = setmetatable({}, { __index = function(_, event)
+    return { Add = function(fn) hooks[event] = fn end }
+end })
+Stagehand = { register = function() end }
+ISBaseTimedAction = { derive = function() return {} end }
+local function character()
+    return { username = "Bob", setUsername = function(self, name) self.username = name end }
+end
+local loading, created, other = character(), character(), character()
+function getPlayer() return loading end
+function getClientUsername() return "Lab Friend One" end
+require "StagehandClient"
+hooks.OnGameTimeLoaded()
+assert(loading.username == "Lab Friend One")
+hooks.OnCreatePlayer(0, created)
+assert(created.username == "Lab Friend One")
+hooks.OnCreatePlayer(1, other)
+assert(other.username == "Bob")
+"#,
+    )
+    .unwrap();
+    let out = unit(&lab, &root, "identity", &["--only", "test_identity"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}
+
+#[test]
+fn session_and_scenario_resolve_the_roster_before_startup() {
+    let lab = Lab::quick(20.0);
+    std::fs::write(
+        lab.path("stagehand.toml"),
+        "[mod]\nsource='mod'\n[session]\nclients=[{username='Lab Friend One'}, {role='user', username='Sender'}]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        lab.path("whisper.toml"),
+        "name='whisper'\n[session]\nclients=[{username='Peer'}, {role='gm'}, {role='admin'}]\n",
+    )
+    .unwrap();
+    for (args, count) in [
+        (vec!["session", "--root", "."], 2),
+        (vec!["scenario", "--root", ".", "whisper.toml"], 3),
+        (vec!["session", "--client", "user:Lab Friend One", "--client", "user:Sender"], 2),
+        (vec!["scenario", "--client", "observer:Other", "whisper.toml"], 1),
+    ] {
+        let out = lab.cmd().args(args).args(["--clients", "4", "--evidence", "ev"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains(&format!("roster names {count} clients")), "{}", text(&out.stderr));
+        assert!(!lab.path("ev").exists());
+    }
+
+    // A scenario with no roster, or an empty one, plays under the session's: here the project's two. Rosters
+    // making the same accounts are one roster (an unnamed second client is labplayer1); others are refused.
+    std::fs::write(lab.path("plain.toml"), "name='plain'\n").unwrap();
+    std::fs::write(lab.path("empty.toml"), "name='empty'\n[session]\nclients=[]\n").unwrap();
+    std::fs::write(
+        lab.path("same.toml"),
+        "name='same'\n[session]\nclients=[{username='Peer'}, {role='gm', username='labplayer1'}, {role='admin'}]\n",
+    )
+    .unwrap();
+    for (files, count) in [(vec!["plain.toml", "empty.toml"], 2), (vec!["whisper.toml", "same.toml", "plain.toml"], 3)]
+    {
+        let out = lab
+            .cmd()
+            .args(["scenario", "--root", "."])
+            .args(files)
+            .args(["--clients", "4", "--evidence", "ev"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains(&format!("roster names {count} clients")), "{}", text(&out.stderr));
+    }
+    std::fs::write(lab.path("other.toml"), "name='other'\n[session]\nclients=[{username='Someone'}]\n").unwrap();
+    let out = lab.run(&["scenario", "--root", ".", "whisper.toml", "other.toml", "--evidence", "ev"]);
+    assert!(text(&out.stderr).contains("must request the same roster"), "{}", text(&out.stderr));
+    // The command line's roster wins over scenarios that disagree.
+    let out = lab.run(&[
+        "scenario",
+        "whisper.toml",
+        "other.toml",
+        "--client",
+        "user:Carol",
+        "--clients",
+        "4",
+        "--evidence",
+        "ev",
+    ]);
+    assert!(text(&out.stderr).contains("roster names 1 clients"), "{}", text(&out.stderr));
+    assert!(!lab.path("ev").exists());
+
+    for (account, message) in [
+        ("user:LABPLAYER1", "duplicate account"),
+        ("user:Bad.Name", "invalid account"),
+        ("user:AdminOne", "invalid account"),
+        ("user:X", "invalid account"),
+        ("user:Lab\nFriend", "invalid account"),
+        ("user\nquit:Player", "invalid role"),
+    ] {
+        let out = lab.run(&["session", "--client", account, "--client", "user", "--evidence", "ev"]);
+        assert!(text(&out.stderr).contains(message), "{}", text(&out.stderr));
+    }
+}
