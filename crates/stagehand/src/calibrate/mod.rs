@@ -255,8 +255,12 @@ pub fn write_module(path: &Path, runs: &[Run], kinds: &BTreeMap<String, Statisti
     ensure!(path.extension().is_some_and(|e| e == "lua"), "calibration module needs a .lua path");
     let text = module(runs, kinds)?;
     if check {
-        let current = std::fs::read(path).with_context(|| format!("check {}", path.display()))?;
-        ensure!(current == text.as_bytes(), "{} differs from source runs: run stagehand calibrate", path.display());
+        let current = std::fs::read(path).with_context(|| format!("check {}", crate::display_path(path)))?;
+        ensure!(
+            current == text.as_bytes(),
+            "{} differs from source runs: run stagehand calibrate",
+            crate::display_path(path)
+        );
     } else {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
@@ -288,8 +292,12 @@ fn write_asides(path: &Path, runs: &[Run], kinds: &BTreeMap<String, Statistic>, 
         }
     }
     if check {
-        let current = std::fs::read(path).with_context(|| format!("check {}", path.display()))?;
-        ensure!(current == out.as_bytes(), "{} differs from source runs: run stagehand calibrate", path.display());
+        let current = std::fs::read(path).with_context(|| format!("check {}", crate::display_path(path)))?;
+        ensure!(
+            current == out.as_bytes(),
+            "{} differs from source runs: run stagehand calibrate",
+            crate::display_path(path)
+        );
         Ok(())
     } else {
         crate::lua::write_whole(path, &out)

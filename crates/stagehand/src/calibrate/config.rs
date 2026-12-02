@@ -127,7 +127,7 @@ impl Calibration {
             ensure!(module.extension().is_some_and(|e| e == "lua"), "calibration module needs a .lua path");
             write_aside_report(&aside, &runs, &kinds)?;
             write_module(&module, &runs, &kinds, false)
-                .with_context(|| format!("all excluded readings in {}", aside.display()))?;
+                .with_context(|| format!("all excluded readings in {}", crate::display_path(&aside)))?;
         }
         Ok(tally(&runs, &kinds))
     }
