@@ -2,7 +2,7 @@
 
 stagehand is a shared, Rust-first lab for Project Zomboid (Build 42) mods. It stages the scenes a mod is tested in: the game's own dedicated server and a headless client, fixtures that set up the world, scenarios and their judges, the game's own Kahlua interpreter for unit runs, and the packaging that ships. It keeps every project's lab to the same limits on the machine they share. In-game fixtures stay Lua, because the game runs only Lua; everything around them is Rust.
 
-The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Lint, format and packaging work. Unit runs and hermetic simulations run on [kahlua-rs](https://github.com/DevGuyRash/kahlua-rs), the Rust port of the game's Kahlua: a mod's test files each in a fresh state, and its simulation in seeded rounds on worker threads, with the ratchet, the hunt and fingerprints compared between runs. Game facts are read from the game's own classes, with the engine code a mod relies on fingerprinted. Calibration measures what only play shows from recorded sessions, and conformance says where new sessions fall outside those measurements. Tuning searches the constants a mod declares tunable in its own simulation. Replay comes next.
+The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Lint, format and packaging work. Unit runs and hermetic simulations run on [kahlua-rs](https://github.com/DevGuyRash/kahlua-rs), the Rust port of the game's Kahlua: a mod's test files each in a fresh state, and its simulation in seeded rounds on worker threads, with the ratchet, the hunt and fingerprints compared between runs. Game facts are read from the game's own classes, with the engine code a mod relies on fingerprinted. Calibration measures what only play shows from recorded sessions, and conformance says where new sessions fall outside those measurements. Tuning searches the constants a mod declares tunable in its own simulation, and replay plays a session's recorded moments again in it, beside what the game did.
 
 ## Install
 
@@ -309,6 +309,28 @@ step = 0.05                        # moved by this step either way
 - `--write` replaces only the moved literals, the file whole and at once, with its permissions kept, and only after all of that and only when neither `stagehand.toml` nor the simulation's Lua changed during the search; without it the run is a preview. Unless `--seed` gives one, the search's seed comes from the project's seed, the file, `[tune]` and the simulation's Lua, so a changed range, file or model gets rounds no earlier search was judged on, and the same inputs repeat the same search. `--workers`, `--instructions`, `--trial-deadline <s>`, `--no-wait`, `--wait-max <s>`, `--profile` and `--game` work as they do for `sim`.
 
 The file may not be the facts module, the fingerprints, the calibration module or the baseline. Each run prints what moved, the held-out result and the record's judgment, and writes `tune.jsonl` (the configuration and seed, every trial's score, every move, the validation, the record's judgment and the decision) and each trial's simulation evidence into `--evidence <dir>` (default `.lab/tune-<time>`). It exits 0 when the search finished, whether or not it took new values; 1 when it failed (a round that raised is named); 75 when the machine stopped a trial or a trial ran past its deadline; and 130 when it was interrupted. `stagehand::tune::run` gives a Rust lab the same search over its project's `[sim]`; a search over a lab's own evaluator is not built yet.
+
+### Replay
+
+`stagehand replay <session>` plays the moments a session recorded in the game again in the mod's own simulation, and sets what came of each in the simulation beside what came of it in the game over the same span, so a mod sees where its model is kinder or harsher than the game. A fixture writes a snapshot event when a moment starts and an outcome event when its span ends, both from the same source with the same `id` (fresh for each moment on that source), each with a `clock_ms` on the game's own clock (fractions of a millisecond are fine; a wall clock under `lab speed` would give spans that are not game time). The snapshot's other fields are the moment's state (a field named `kind`, `source`, `t_ms` or `since_ms` arrives as `field_` and its name), and the outcome's are its metrics: a number, or an outcome (`hit=true` from a fixture) as 1 or 0. End each moment at a time fixed when it starts rather than by what happens in it, or its span tells the model the outcome. `[replay]` names the two events:
+
+```toml
+[replay]
+snapshot = "store_open"            # the snapshot event's kind
+outcome = "store_count"            # the outcome event's kind
+
+[replay.metrics]
+reserve = { better = "higher" }
+waste = { better = "lower", tolerance = 0.5 }  # a difference this small still agrees
+```
+
+The simulation module (`[sim] module`) gives `replay(state, span_ms, round)`, which builds its world from the snapshot's state (a fresh table every round), plays `span_ms` of it and returns the round's metrics by the same names (a boolean as 1 or 0; anything else it returns is left out). Only the state and the span reach the model, never what the game did.
+
+- Each moment plays `--rounds N` rounds (`[sim] rounds` by default), seeded as `sim` seeds them. For each moment and metric, each round is kinder than the game, harsher, or within the tolerance of it: the row gives the share of rounds on each side, and its verdict is `kinder` or `harsher` only when every round was, `agrees` otherwise.
+- `replay.md` and `replay.json` give each moment and metric (the span, the game's value, the model's least, mean and greatest, the shares and the verdict), how many agree, are kinder and are harsher, the moments still unfinished (a snapshot with no outcome), and the moments set aside with why: an event without a source or id, a clock missing, an outcome whose snapshot was never seen, an id used for two snapshots, two outcomes, no time between snapshot and outcome, an outcome without a number for a metric, a state Lua cannot hold, a round of the model that raised, or rounds that did not all play. The rest are judged all the same, unless the simulation's workers failed their check (a model that keeps state from one round to the next gives rounds that depend on the order they were played) or the machine stopped the run: then no moment is judged. The capture is kept as `capture.json`, and the simulation's own evidence under `simulation/` (its report counts the rounds played; the verdicts are replay's).
+- `--seed`, `--workers`, `--instructions`, `--deadline <s>`, `--no-wait`, `--wait-max <s>` and `--profile` work as they do for `sim`; the record is not judged. It exits 0 when every finished moment's rounds played, 1 when the simulation failed (a round that raised) or no moment had finished, 75 when it did not run or the machine stopped it, and 130 when it was interrupted.
+
+A mod with another trace format builds a `stagehand::replay::Capture` itself and passes it to `stagehand::replay::run`. Not done yet: checking that the session ran the mod code being replayed, and judging, by chance, whether a model leans to one side across many moments.
 
 ## The machine's limits
 
