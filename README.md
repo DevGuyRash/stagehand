@@ -16,8 +16,9 @@ That puts `stagehand` in `~/.cargo/bin`.
 
 ## Commands
 
-- `stagehand hold -- <command> [args...]` runs a command under the machine's limits. A heavy run (a game session or a JVM tool) first takes a heavy slot of the machine-wide lock, and any other lock files configured, and starts only once enough memory is available. `--light` skips the slot and the start gate, which suits a build. Every run is kept to the configured CPUs at the configured priority and watched by the memory guards. `--profile <name>` holds the run to a named profile of the machine's configuration instead of its own limits. `--no-wait`, `--wait-max <s>` and `--deadline <s>` bound the wait and the run.
-- `stagehand status [--profile <name>]` shows the limits (as a profile sets them, if one is named), the profiles there are, the memory available now, whether a heavy run could start, how firmly limits can be held on this machine, and who holds the lock.
+- `stagehand hold -- <command> [args...]` runs a command under the machine's limits. A heavy run (a game session or a JVM tool) first takes a heavy slot of the machine-wide lock, in turn, and starts only once enough memory is available. `--light` skips the slot and the start gate, which suits a build. Every run is kept to the configured CPUs at the configured priority and watched by the memory guards. `--profile <name>` holds the run to a named profile of the machine's configuration instead of its own limits. `--no-wait`, `--wait-max <s>` and `--deadline <s>` bound the wait and the run, and `--needs-gib <GiB>` says how much the run will take as it gets going. A heavy run that has to wait takes its place in line (see [Waiting in line](#waiting-in-line)).
+- `stagehand status [--profile <name>]` shows the limits (as a profile sets them, if one is named), the profiles there are, the memory available now, whether a heavy run could start, how firmly limits can be held on this machine, who holds the lock, the line of runs waiting and the projects paused.
+- `stagehand pause [--project <dir>]` and `stagehand resume [--project <dir>]` pause and resume a project's heavy runs (by default the current folder's project): while paused, its waiting runs keep their place in line but let every other project go first, and its new ones wait; its running runs go on.
 - `stagehand game [--game <dir>]` finds the installed game: in `--game`, else in `$PZ_GAME_DIR`, else in the Steam libraries that `libraryfolders.vdf` lists.
 
 ### Lint, format and package
@@ -360,8 +361,8 @@ nice = 19                   # Unix niceness; Windows: idle from 10, below normal
 
 [locks]
 heavy_slots = 1             # heavy runs at once, across every project on the machine
-extra = []                  # other tools' lock files to honour too, taken shared (flock or LockFileEx): stagehand's
-                            # own runs share them, while a tool that takes its file exclusively waits for them all
+idle_s = 1800               # a game session with no request for this long gives up its slot when another project's
+                            # run waits in line (stopped gently, reported STOPPED, never a failure); 0: never
 
 # Times of day with limits of their own, in local time: each window sets any of heavy_slots, start_above_gib,
 # stop_below_gib, kill_below_gib, run_max_gib, grace_s, cores and nice over the machine's own while it lasts. A window
@@ -387,7 +388,7 @@ The limits a run is held to are laid in order: the machine's (the file's, or the
 
 - **Starting.** A heavy run waits for a slot and memory by the limits of the moment it is let in (read under a short admission lock, so a window opening or closing meanwhile is seen), so a run queued in the evening starts in the night window when two slots open. It starts only while fewer runs hold slots than those limits allow, counting every run still going, so a night run that outlives its window keeps the day to one run at a time until it ends. A game session also waits for room for its JVMs' heaps above the stop line, so the guard does not stop it as it grows (which may ask for more than `start_above_gib`); `hold --needs-gib <GiB>` asks the same for any run, a game pair a lab starts itself, say. A run that could never fit, at any time of day, says so at once instead of waiting. A stagehand stopped while being admitted (Ctrl-Z) holds the others up for two seconds at most each try.
 - **Running.** A run keeps the CPUs, priority, cap and grace of the minute it was let in. The memory lines it is stopped at follow the clock: a night run still going in the morning is held to the day's lines, and asked to end, gently, if memory is already below them; only memory falling below the kill line in force when that stop began kills it before its grace is out.
-- **Waiting.** A slot is held only while its run runs: waiting takes nothing. Waiting runs are not served in order: whichever tries first after a slot frees takes it.
+- **Waiting.** A slot is held only while its run runs: waiting takes nothing but a place in line (below).
 - **The clock.** Windows follow the wall clock of the time zone each stagehand runs in (`TZ` on Unix), so labs that share a machine should share a zone. On the days the clocks change, a window may last an hour more or less: one inside the skipped hour is skipped, and one inside the repeated hour may open twice. On Windows the zone is read without the "adjust for daylight saving time automatically" setting. Where the time zone cannot be read, no window applies (the machine's own limits do), and `status` says why.
 - **Checking.** Every combination is checked when the file is read: the machine's own limits (in force whenever the time zone cannot be read), each window and each profile, alone or together, must keep `kill_below_gib <= stop_below_gib <= start_above_gib`, and must name CPUs stagehand may use. A window that lowers one line may need to lower the next too, as the night above does for the kill line.
 - **Windows.** A gentle stop ends a run's job at once there: Windows has no request to end a console program's whole tree, so the grace applies only on Linux and macOS.
@@ -400,6 +401,20 @@ How firmly each platform holds the limits:
 | Linux without systemd | the watchdog | `sched_setaffinity`, `setpriority` | its own process group |
 | macOS | the watchdog | priority only (macOS has no affinity) | its own process group |
 | Windows | the kernel: a job object with a memory limit (a margin above `run_max_gib`), plus the watchdog | the job's CPU affinity at idle priority | the job, killed when the run ends or the lab dies |
+
+### Waiting in line
+
+Every heavy run takes a place in line, a ticket in the lock folder that it holds while it waits, so a run that dies, however it dies, leaves the line by itself. It is let in by one step under a short admission lock, which takes a slot only when its project is not paused, a slot is free, no run ahead of it in turn could take that slot first, and memory is above its gate.
+
+- **Turns.** Runs take turns by project. A project's place is the later of its last turn and when it began waiting, counted on one ordinal that only admission moves: a project that began waiting long ago goes before one that began just now, and one just served goes behind the others. Each project's own runs go in the order they came. So one project that queues a pile of runs cannot crowd out the others: with four runs of one project waiting before one each of two others, the order is one of the four, then the other two projects, then the rest of the four.
+- **Who stands in the way.** Only a run ahead that could start now holds a later one back: one waiting for more memory than there is, or one that has stopped trying (stopped with Ctrl-Z, or hung, for ten seconds), keeps its place but lets the next go. A run that could never fit at all says so at once.
+- **Projects.** A project is a repository, as git's common directory names it: all its worktrees are one project, and a submodule is a project of its own. A folder outside any repository is a project of its own, or belongs to the repository above it (a home folder kept as one, say).
+
+- **Pausing.** `stagehand pause` in a project (or `--project <dir>`) keeps that project's waiting runs in line but passes over them, and makes its new heavy runs wait as well, until `stagehand resume`. Nothing running is stopped. A lab that stops working for a while pauses its project, and the others go first meanwhile.
+- **Idle sessions.** A game session (`stagehand session`) that has had no request for `locks.idle_s` (30 minutes by default) while another project's run waits in line is stopped gently, and says `STOPPED (idle: ...)` (exit 75), never a failure: the slot goes to the next in line. Its own project's runs, and a paused project's, are not reason enough. A run under `hold` is never judged idle: only a session knows when it is used.
+- **One protocol.** Every stagehand on a machine must be one that knows the line; an older one takes slots out of turn and must be stopped when stagehand is upgraded. Other tools share the machine by running under `stagehand hold`, not by lock files of their own (`locks.extra` is gone).
+
+`status` lists the line in the order it will be served (marking a run that needs more memory than there is, or has stopped trying), the paused projects' runs apart, and the paused projects, and says whether a heavy run of the current folder's project would be let in now, all from one look under the admission lock.
 
 The lock is the operating system's own (`flock` on Unix, `LockFileEx` on Windows), so a holder that dies releases it. It lives in `$XDG_RUNTIME_DIR/stagehand` on Linux, the temporary folder on macOS, and `%LOCALAPPDATA%\stagehand\run` on Windows, or in `$STAGEHAND_RUN_DIR`. stagehand only ever stops processes it started itself, and it never accepts the game's terms.
 
