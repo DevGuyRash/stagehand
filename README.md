@@ -337,7 +337,7 @@ A mod with another trace format builds a `stagehand::replay::Capture` itself and
 
 ## The machine's limits
 
-The limits are the user's, kept in `machine.toml` in the user's own configuration folder, never in a repository: `~/.config/stagehand/machine.toml` on Linux, `~/Library/Application Support/stagehand/machine.toml` on macOS, `%APPDATA%\stagehand\machine.toml` on Windows, or the file `$STAGEHAND_MACHINE` names. Every key is optional. The defaults are made from the machine stagehand runs on, so they suit a small laptop and a large workstation alike: the memory lines are a quarter, an eighth and a twelfth of its memory (to a tenth of a GiB: 8, 4 and 2.7 on a 32 GiB machine; 16, 8 and 5.3 on 64 GiB), and runs keep to a quarter of its CPUs, never fewer than two where it has two. `stagehand status` shows the machine it read, the limits in force and where each window of the schedule begins and ends.
+The limits are the user's, kept in `machine.toml` in the user's own configuration folder, never in a repository: `~/.config/stagehand/machine.toml` on Linux, `~/Library/Application Support/stagehand/machine.toml` on macOS, `%APPDATA%\stagehand\machine.toml` on Windows, or the file `$STAGEHAND_MACHINE` names. Every key is optional. The defaults are made from the machine stagehand runs on, so they suit a small laptop and a large workstation alike: the memory lines are a quarter, an eighth and a twelfth of its memory (to a tenth of a GiB: 8, 4 and 2.7 on a 32 GiB machine; 16, 8 and 5.3 on 64 GiB), and runs keep to a quarter of the CPUs stagehand may use, the highest-numbered (away from CPU 0, where interrupts and your own programs tend to run), never fewer than two where there are two. Where whoever started stagehand kept it to some CPUs (`taskset`, a cgroup's cpuset, a Windows job), its runs keep to those too. `stagehand status` shows the machine it read, the limits in force, the time zone and where each window of the schedule begins and ends.
 
 ```toml
 enforce = "auto"            # "auto": the strongest mechanism the platform has; "soft": the watchdog alone
@@ -352,17 +352,19 @@ poll_ms = 1000
 grace_s = 20
 
 [cpu]
-cores = "quarter"           # CPUs every run is kept to: a share ("all", "half", "quarter"), a count (3: the first
-                            # three) or a list ("0,1", "2-5"); a share is never fewer than two CPUs where there are two
-nice = 19                   # Unix niceness
+cores = "quarter"           # CPUs every run is kept to: a share ("all", "half", "quarter") or a count (3, a number,
+                            # not text: "3" is CPU number 3) of the highest-numbered, a share never fewer than two;
+                            # or a list ("0,1", "2-5"), of which only the CPUs stagehand may use count
+nice = 19                   # Unix niceness; Windows: idle from 10, below normal from 1, normal at 0, above below 0
 
 [locks]
 heavy_slots = 1             # heavy runs at once, across every project on the machine
-extra = []                  # other tools' lock files (taken with flock or LockFileEx) to honour too
+extra = []                  # other tools' lock files to honour too, taken shared (flock or LockFileEx): stagehand's
+                            # own runs share them, while a tool that takes its file exclusively waits for them all
 
-# Times of day with limits of their own, in the machine's local time: each window sets any of heavy_slots and the
-# [memory] and [cpu] keys above over the machine's own while it lasts. A window may cross midnight; windows may not
-# overlap.
+# Times of day with limits of their own, in local time: each window sets any of heavy_slots, start_above_gib,
+# stop_below_gib, kill_below_gib, run_max_gib, grace_s, cores and nice over the machine's own while it lasts. A window
+# may cross midnight; windows may not overlap.
 # [[schedule]]
 # from = "01:00"
 # to = "09:00"
@@ -380,7 +382,13 @@ extra = []                  # other tools' lock files (taken with flock or LockF
 # run_max_gib = 2           # also grace_s, cores and nice
 ```
 
-The limits a run is held to are laid in order: the machine's (the file's, or the defaults), then the window of the time, then the profile the run asked for, so where a window and a profile both set a key the profile wins. A heavy run waits for a slot and memory by the limits of the moment it tries, so a run queued in the evening starts in the night window when two slots open. Once started, a run keeps the slot, CPUs and priority it started with; the memory lines it is stopped at follow the clock, so a night run still going in the morning is held to the day's floors, and stopped if memory is already below them. Every combination is checked when the file is read: a window or a profile, alone or together, must keep `kill_below_gib <= stop_below_gib <= start_above_gib`, and the CPUs they name must exist on the machine.
+The limits a run is held to are laid in order: the machine's (the file's, or the defaults), then the window of the time, then the profile the run asked for, so where a window and a profile both set a key the profile wins.
+
+- **Starting.** A heavy run waits for a slot and memory by the limits of the moment it tries, so a run queued in the evening starts in the night window when two slots open. It starts only while fewer runs hold slots than those limits allow, counting every run still going, so a night run that outlives its window keeps the day to one run at a time until it ends. A game session also waits for room for its JVMs' heaps above the stop line, so the guard does not stop it as it grows.
+- **Running.** A run keeps the CPUs, priority, cap and grace of the minute it was let in. The memory lines it is stopped at follow the clock: a night run still going in the morning is held to the day's lines, and asked to end, gently, if memory is already below them; only memory falling below the kill line in force when that stop began kills it before its grace is out.
+- **Waiting.** A slot is held only while its run runs: waiting takes nothing. Waiting runs are not served in order: whichever tries first after a slot frees takes it.
+- **The clock.** Windows follow the wall clock of the time zone stagehand runs in (`TZ` on Unix). On the days the clocks change, a window may last an hour more or less, and one inside the skipped hour is skipped. On Windows the zone is read without the "adjust for daylight saving time automatically" setting. Where the time zone cannot be read, no window applies (the machine's own limits do), and `status` says why.
+- **Checking.** Every combination is checked when the file is read: the machine's own limits (in force whenever the time zone cannot be read), each window and each profile, alone or together, must keep `kill_below_gib <= stop_below_gib <= start_above_gib`. A window that lowers one line may need to lower the next too, as the night above does for the kill line.
 
 How firmly each platform holds the limits:
 
