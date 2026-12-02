@@ -67,12 +67,12 @@ Three crates are recommended rather than one per module, because three is the si
 
 Several projects' labs, each with JVMs of several GiB, often share a machine with the user's own game. Without one shared lock and one set of memory guards, they can fill memory together and freeze the machine.
 
-- **Tunable guards, in the user's own `machine.toml`:** in the user's config folder (`~/.config/stagehand/` on Linux; the platform's own config folder on macOS and Windows), never in a repository.
-  - `start_above_gib` (default 14): a game session or heavy run starts only above this much available memory. Below it, the run waits in the queue or fails NOT RUN, as the user chooses (`on_low = "wait" | "fail"`).
-  - `stop_below_gib` (default 8): below this, `stagehand` stops everything it started, gently. The client quits, the server is sent `quit`, then a term signal, then a kill after a grace period.
-  - `kill_below_gib` (default 5): below this, `stagehand` kills everything it started at once.
+- **Tunable guards, in the user's own `machine.toml`:** in the user's config folder (`~/.config/stagehand/` on Linux; the platform's own config folder on macOS and Windows), never in a repository. Many modders run stagehand on machines of every size and on every desktop OS, so no default is any one machine's: each is a share of the machine's own memory or CPUs, read through `sysinfo`, and the file overrides any of them.
+  - `start_above_gib` (default a quarter of the machine's memory, to a tenth of a GiB): a game session or heavy run starts only above this much available memory. Below it, the run waits in the queue or fails NOT RUN, as the user chooses (`on_low = "wait" | "fail"`).
+  - `stop_below_gib` (default an eighth): below this, `stagehand` stops everything it started, gently. The client quits, the server is sent `quit`, then a term signal, then a kill after a grace period.
+  - `kill_below_gib` (default a twelfth): below this, `stagehand` kills everything it started at once.
   - `run_max_gib` (none by default): the most memory one run's whole process tree may use. It is enforced by the kernel where the platform allows (see below) and by the watchdog everywhere. Caps for each kind of run (a session, a JVM tool, a worker) can follow.
-  - `poll_ms` (default 1000) and `grace_s` (default 20) under `[memory]`; `cores` (default `0,1`) and `nice` (default 19) under `[cpu]`; `heavy_slots` (default 1) and `extra` under `[locks]`; `enforce` (`auto` or `soft`).
+  - `poll_ms` (default 1000) and `grace_s` (default 20) under `[memory]`; `cores` (default `quarter`: a quarter of the machine's CPUs, never fewer than two; also `all`, `half`, a count or a list such as `0,1`) and `nice` (default 19) under `[cpu]`; `heavy_slots` (default 1) and `extra` under `[locks]`; `enforce` (`auto` or `soft`).
   - Projects may make the guards stricter in their own config, never looser.
 - **Read the same way everywhere:** available memory, and each started process's memory, are read through the `sysinfo` crate on Linux, macOS and Windows, with `MemAvailable` from `/proc/meminfo` used directly on Linux, where `sysinfo` reads it anyway.
 - **Applied to every process the lab starts, as one unit:**
@@ -85,7 +85,8 @@ Several projects' labs, each with JVMs of several GiB, often share a machine wit
 - **One machine-wide lock:** Rust's `File::lock` (`flock` on Unix, `LockFileEx` on Windows), released by the operating system when its holder dies, so a crash never leaves a stale lock. It provides slots for the JVM count and the cores. It lives in `$XDG_RUNTIME_DIR/stagehand` on Linux (falling back to a per-user directory under the temporary folder), `$TMPDIR` on macOS, and `%LOCALAPPDATA%\stagehand\run` on Windows.
   - `extra_locks` in `machine.toml` names other projects' lock files (for example another project's own `heavy.lock`), so that `stagehand` honours them and they honour `stagehand`.
   - `stagehand hold -- <command>` runs any command under the lock and the guards. Labs written in other languages can respect the shared limits on the first day, before anything is ported.
-- **Profiles:** `[profiles.<name>]` in the user's `machine.toml` holds a kind of run to its own lines (a long simulation that must run while other labs hold memory, say), chosen with `hold --profile <name>`. Only the user's file can loosen the machine's limits, and only for the runs it names.
+- **A schedule:** `[[schedule]]` windows (`from` and `to` as `HH:MM` in local time, read through `jiff`; a window may cross midnight, none may overlap) each set any of `heavy_slots` and the memory and CPU keys while they last: more runs at once, more CPUs and lower floors at night, say, when the machine is otherwise idle. A run takes its slot, CPUs and priority from the window it starts in and keeps them (a CPU affinity and a held lock are not taken back halfway); its memory floors follow the clock, since they protect whatever else the machine is doing now.
+- **Profiles:** `[profiles.<name>]` in the user's `machine.toml` holds a kind of run to its own lines (a long simulation that must run while other labs hold memory, say), chosen with `hold --profile <name>`. Only the user's file can loosen the machine's limits, and only for the runs it names. A profile is laid over the window of the time.
 - **A governor only its callers obey frees no memory while other labs run outside it.** `hold` grows in worth as each lab adopts it; until a lab is ported, its existing command run through `hold` (or its own lock file listed in `extra`) brings it under the same limits.
 - **A guard stop is not a loss:** a run stopped by a guard is reported as `STOPPED (memory: 7.4 GB available, below 8)`, never as a failure. Judges and baselines never count it.
 - **Never touched:** the user's own running game (`ProjectZomboid64`) and `~/Zomboid`, apart from reading the recorded terms acceptance. The guard counts the game's memory as the machine's, and only ever stops processes `stagehand` recorded starting. `stagehand` never accepts the game's terms.
@@ -201,7 +202,7 @@ Every session writes one structured event log, `events.jsonl`, beside the proces
 
 1. The name: `stagehand`.
 2. The interpreter: a Rust port of Kahlua2 with a Project Zomboid crate (see "The interpreter"); its repository's name is still to be chosen.
-3. Machine limits: locks plus kernel scopes on many distributions and Windows, and tunable, OS-independent memory guards (see "Machine governor"). The defaults are still to be confirmed.
+3. Machine limits: locks plus kernel scopes on many distributions and Windows, and tunable, OS-independent memory guards (see "Machine governor"). The defaults are shares of each machine's memory and CPUs, and the user's file may set any limit and give times of day their own (decided).
 4. The scenario format for the Python projects: TOML (recommended), or Lua scenario scripts run by the fixture.
 5. Hosting: public or private, under MIT like the mods.
 

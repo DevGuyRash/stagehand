@@ -337,27 +337,39 @@ A mod with another trace format builds a `stagehand::replay::Capture` itself and
 
 ## The machine's limits
 
-The limits are the user's, kept in `machine.toml` in the user's own configuration folder, never in a repository: `~/.config/stagehand/machine.toml` on Linux, `~/Library/Application Support/stagehand/machine.toml` on macOS, `%APPDATA%\stagehand\machine.toml` on Windows, or the file `$STAGEHAND_MACHINE` names. Every key is optional; these are the defaults:
+The limits are the user's, kept in `machine.toml` in the user's own configuration folder, never in a repository: `~/.config/stagehand/machine.toml` on Linux, `~/Library/Application Support/stagehand/machine.toml` on macOS, `%APPDATA%\stagehand\machine.toml` on Windows, or the file `$STAGEHAND_MACHINE` names. Every key is optional. The defaults are made from the machine stagehand runs on, so they suit a small laptop and a large workstation alike: the memory lines are a quarter, an eighth and a twelfth of its memory (to a tenth of a GiB: 8, 4 and 2.7 on a 32 GiB machine; 16, 8 and 5.3 on 64 GiB), and runs keep to a quarter of its CPUs, never fewer than two where it has two. `stagehand status` shows the machine it read, the limits in force and where each window of the schedule begins and ends.
 
 ```toml
 enforce = "auto"            # "auto": the strongest mechanism the platform has; "soft": the watchdog alone
 
 [memory]                    # GiB available, as the OS reports it (Linux: MemAvailable)
-start_above_gib = 14        # a heavy run starts only above this
-stop_below_gib = 8          # below this, everything the lab started is asked to end, then killed after grace_s
-kill_below_gib = 5          # below this, everything the lab started is killed at once
+# start_above_gib = 8       # a heavy run starts only above this (default: a quarter of the machine's memory)
+# stop_below_gib = 4        # below this, everything the lab started is asked to end, then killed after grace_s (an eighth)
+# kill_below_gib = 2.7      # below this, everything the lab started is killed at once (a twelfth)
 # run_max_gib = 10          # the most one run's whole process tree may use (no cap by default)
 on_low = "wait"             # a heavy run short of memory waits ("wait") or does not run ("fail")
 poll_ms = 1000
 grace_s = 20
 
 [cpu]
-cores = "0,1"               # CPUs every run is kept to
+cores = "quarter"           # CPUs every run is kept to: a share ("all", "half", "quarter"), a count (3: the first
+                            # three) or a list ("0,1", "2-5"); a share is never fewer than two CPUs where there are two
 nice = 19                   # Unix niceness
 
 [locks]
 heavy_slots = 1             # heavy runs at once, across every project on the machine
 extra = []                  # other tools' lock files (taken with flock or LockFileEx) to honour too
+
+# Times of day with limits of their own, in the machine's local time: each window sets any of heavy_slots and the
+# [memory] and [cpu] keys above over the machine's own while it lasts. A window may cross midnight; windows may not
+# overlap.
+# [[schedule]]
+# from = "01:00"
+# to = "09:00"
+# heavy_slots = 2
+# cores = "half"
+# stop_below_gib = 4
+# kill_below_gib = 3
 
 # Named profiles: limits for one kind of run, each over the machine's own, chosen with `hold --profile <name>`.
 # They live in this file only, so only the user can loosen the machine's limits, and only for the runs they name.
@@ -367,6 +379,8 @@ extra = []                  # other tools' lock files (taken with flock or LockF
 # kill_below_gib = 3
 # run_max_gib = 2           # also grace_s, cores and nice
 ```
+
+The limits a run is held to are laid in order: the machine's (the file's, or the defaults), then the window of the time, then the profile the run asked for, so where a window and a profile both set a key the profile wins. A heavy run waits for a slot and memory by the limits of the moment it tries, so a run queued in the evening starts in the night window when two slots open. Once started, a run keeps the slot, CPUs and priority it started with; the memory lines it is stopped at follow the clock, so a night run still going in the morning is held to the day's floors, and stopped if memory is already below them. Every combination is checked when the file is read: a window or a profile, alone or together, must keep `kill_below_gib <= stop_below_gib <= start_above_gib`, and the CPUs they name must exist on the machine.
 
 How firmly each platform holds the limits:
 
@@ -381,13 +395,13 @@ The lock is the operating system's own (`flock` on Unix, `LockFileEx` on Windows
 
 ## Developing
 
-Build and test on two CPUs, as the lab itself keeps to them:
+Build and test on a few CPUs at low priority, as the lab itself keeps to them; on Linux, for instance:
 
 ```sh
-taskset -c 0,1 cargo test -j 2 -- --test-threads 2
+taskset -c 0,1 nice -n 19 cargo test -j 2 -- --test-threads 2
 ```
 
-The tests rehearse memory levels through `$STAGEHAND_AVAILABLE_FILE`, a file holding the GiB available, so they never depend on or press on the machine's real memory. See [AGENTS.md](AGENTS.md) for the project's rules.
+The tests rehearse what they would otherwise read from the machine, so they never depend on or press on it: `$STAGEHAND_AVAILABLE_FILE` holds the GiB available, `$STAGEHAND_CLOCK_FILE` the time of day as `HH:MM`, and `$STAGEHAND_MACHINE_GIB` and `$STAGEHAND_MACHINE_CPUS` stand in for the machine the defaults are made from. See [AGENTS.md](AGENTS.md) for the project's rules.
 
 ## License
 
