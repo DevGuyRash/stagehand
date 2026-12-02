@@ -2,7 +2,7 @@
 
 stagehand is a shared, Rust-first lab for Project Zomboid (Build 42) mods. It stages the scenes a mod is tested in: the game's own dedicated server and a headless client, fixtures that set up the world, scenarios and their judges, the game's own Kahlua interpreter for unit runs, and the packaging that ships. It keeps every project's lab to the same limits on the machine they share. In-game fixtures stay Lua, because the game runs only Lua; everything around them is Rust.
 
-The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Lint, format and packaging work. Unit runs and hermetic simulations run on [kahlua-rs](https://github.com/DevGuyRash/kahlua-rs), the Rust port of the game's Kahlua: a mod's test files each in a fresh state, and its simulation in seeded rounds on worker threads, with the ratchet, the hunt and fingerprints compared between runs. Game facts are read from the game's own classes, with the engine code a mod relies on fingerprinted. Calibration, tuning and replay come next.
+The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Lint, format and packaging work. Unit runs and hermetic simulations run on [kahlua-rs](https://github.com/DevGuyRash/kahlua-rs), the Rust port of the game's Kahlua: a mod's test files each in a fresh state, and its simulation in seeded rounds on worker threads, with the ratchet, the hunt and fingerprints compared between runs. Game facts are read from the game's own classes, with the engine code a mod relies on fingerprinted. Calibration measures what only play shows from recorded sessions, and conformance says where new sessions fall outside those measurements. Tuning and replay come next.
 
 ## Install
 
@@ -235,6 +235,39 @@ World speed and drawing:
   - `stagehand selftest` passes all 28 steps (`.lab/selftest-8`).
 
 `hold` exits with the command's own status. It exits with 75 when the run did not start (`NOT RUN`, with the reason) or the guard stopped it (`STOPPED`, with the reason), and with 130 when it was interrupted. A 75 is the machine's doing, not the run's, so a script may try again later.
+
+### Calibration and conformance
+
+Some of what a mod's model needs is in no file, and only play shows it: how long something takes in the running game, how far a thing moves, how often an outcome happens. `stagehand calibrate` turns the session runs a mod's lab recorded into measured values the mod ships, and `stagehand conform` says, kind by kind, whether runs the values were not made from still fall where they say, so fidelity work goes where the game does not do what was measured. `[calibrate]` in `stagehand.toml` names the module, the runs, and each measurement: a field of one kind of event a fixture writes into the session's `events.jsonl`.
+
+```toml
+[calibrate]
+module = "Contents/mods/MyMod/common/media/lua/shared/MyMod/Measured.lua"
+runs = [".lab/first", ".lab/second"]  # session evidence folders inside the project, from its root
+
+[calibrate.measure.cycle_ms]
+event = "cycle"                    # the event's kind
+source = "client0"                 # only this process's events (every source's when left out)
+field = "duration_ms"
+min = 0                            # inclusive validity limits: a reading beyond them is set aside
+max = 60000
+
+[calibrate.measure.success]
+event = "cycle"
+field = "ok"                       # an outcome (`ok=true` from a fixture) counts as 1 or 0
+compare = "mean"                   # conform judges the mean rather than the range
+```
+
+- `stagehand calibrate` writes the module. For each measurement it gives how many readings count and from how many runs, their least, median, greatest and mean, how many were set aside and why (no such field, neither a number nor an outcome, beyond a limit), and the first ten set aside, each with its run, its line and its value where it has one. It prints the same, a line a measurement, and warns of one with no reading that counts: it gets its counts and no estimate. When no measurement has one, nothing is written. The module records each run's SHA-256, so it is held to the exact traces it was made from, and it is replaced whole, never left half written. The runs are named as given, so they must lie inside the project.
+- `--check` writes nothing, and exits 1 when the module is not what the runs give now: a run changed, added or removed, or the file edited by hand.
+- `stagehand conform` holds each run out in turn and judges it against the others; `--holdout <dir>` instead judges one fresh run against all the configured ones. It takes every reading of a kind, in every run, as drawn alike from what the game does, and makes two tests a kind, each giving the chance that a run of the same game would differ at least as much:
+  - `chance`, of the readings that count against the training runs' (what ships). For `range` (the default), the chance that at least as many lie beyond the training readings' least and greatest, counted over every order of the readings; readings that tie make it smaller than it says. For `mean`, the chance that the readings, dealt between the runs at random, part the two means at least as far: counted exactly for readings of 1 and 0, and from seeded deals otherwise, so a judgment repeats exactly.
+  - `aside_chance`, for a measurement with limits, of the share of readings set aside against the training runs' share, so a game whose readings now all fall beyond a limit is caught.
+
+  A kind is `outside` when either chance is under its share of 1% (the tests of one judgment share it; a measurement without limits makes only the first), `consistent` when a run with as many readings could have been outside and neither test said so, and `undecided` when none could have: too few readings on one side or the other. For the range, with `--holdout` and one measurement without limits, a run with one reading of it can be judged only against 200 training readings or more, and one with three readings against 12 or more; limits, more measurements, and leave-one-out need more. It is `no_prediction` when the other runs have no reading of it that counts, and `no_observation` when the held-out run has none with a number. Each row also says what it rests on (`n`, `aside`, `unreadable`, `trained_on`), the range or mean predicted and observed, and how far the run went `under` the least and `over` the greatest. The rows are printed as JSON, then a count of each verdict. It exits 1 when anything was outside or had no prediction, or when no row could be decided. The module must be current, so what is judged is what ships, and runs with the same name or the same trace are refused, so a run is never judged against itself.
+- The 1% holds when a kind's readings are alike from run to run. Where runs differ among themselves (by world seed, or by how busy the machine was), a run is outside more often than that, since it does differ from the others: in leave-one-out, a kind outside in fold after fold says its runs differ among themselves.
+
+A mod with its own Rust lab reads its own traces instead. `stagehand::calibrate::Run::measure` takes a trace's bytes and the mod's extractor (readings from pairs of lines, or from a log of its own). `write_module` ships the same module with a check of its own. `compare` judges a held-out run against the mod's own model: its predictor gives each kind's interval, and anything beyond it is outside. How the model plays the game's moments is `stagehand replay`'s to say.
 
 ## The machine's limits
 
