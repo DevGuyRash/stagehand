@@ -2,7 +2,7 @@
 
 stagehand is a shared, Rust-first lab for Project Zomboid (Build 42) mods. It stages the scenes a mod is tested in: the game's own dedicated server and a headless client, fixtures that set up the world, scenarios and their judges, the game's own Kahlua interpreter for unit runs, and the packaging that ships. It keeps every project's lab to the same limits on the machine they share. In-game fixtures stay Lua, because the game runs only Lua; everything around them is Rust.
 
-The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Lint, format and packaging work. Unit runs and hermetic simulations run on [kahlua-rs](https://github.com/DevGuyRash/kahlua-rs), the Rust port of the game's Kahlua: a mod's test files each in a fresh state, and its simulation in seeded rounds on worker threads, with the ratchet, the hunt and fingerprints compared between runs. Game facts are read from the game's own classes, with the engine code a mod relies on fingerprinted. Calibration measures what only play shows from recorded sessions, and conformance says where new sessions fall outside those measurements. Tuning and replay come next.
+The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Lint, format and packaging work. Unit runs and hermetic simulations run on [kahlua-rs](https://github.com/DevGuyRash/kahlua-rs), the Rust port of the game's Kahlua: a mod's test files each in a fresh state, and its simulation in seeded rounds on worker threads, with the ratchet, the hunt and fingerprints compared between runs. Game facts are read from the game's own classes, with the engine code a mod relies on fingerprinted. Calibration measures what only play shows from recorded sessions, and conformance says where new sessions fall outside those measurements. Tuning searches the constants a mod declares tunable in its own simulation. Replay comes next.
 
 ## Install
 
@@ -268,6 +268,47 @@ compare = "mean"                   # conform judges the mean rather than the ran
 - The 1% holds when a kind's readings are alike from run to run. Where runs differ among themselves (by world seed, or by how busy the machine was), a run is outside more often than that, since it does differ from the others: in leave-one-out, a kind outside in fold after fold says its runs differ among themselves.
 
 A mod with its own Rust lab reads its own traces instead. `stagehand::calibrate::Run::measure` takes a trace's bytes and the mod's extractor (readings from pairs of lines, or from a log of its own). `write_module` ships the same module with a check of its own. `compare` judges a held-out run against the mod's own model: its predictor gives each kind's interval, and anything beyond it is outside. How the model plays the game's moments is `stagehand replay`'s to say.
+
+### Tuning
+
+`stagehand tune` searches the constants a mod declares tunable for values its simulation scores better, and moves nothing else: the game's facts and the measured values stay as the game gives them, since moving them would make the model wrong in order to win in it. The constants live in one Lua file the mod opts in with a first line of `-- stagehand tune`, one `["key"] = number,` to a line inside a single `return { ... }` (comments after a value are kept):
+
+```lua
+-- stagehand tune
+return {
+    ["retry.gain"] = 1.5, -- how hard a retry pushes
+    ["reach"] = 0.85,
+}
+```
+
+```toml
+[tune]
+file = "sim/Tuned.lua"             # under one of [sim] roots, so the simulation requires it as the mod ships it
+metric = "cost"                    # summed over the rounds; without one, passing rounds are counted
+direction = "minimize"             # or "maximize" (the default)
+train_rounds = 40                  # rounds per scenario every candidate plays, on the search's seed
+validation_rounds = 20             # rounds no candidate trained on, for the final comparison
+passes = 6                         # moves at most
+margin = 1                         # the least gain that counts, in training and in validation
+
+[tune.parameters."retry.gain"]
+min = 0.5
+max = 8
+factor = 1.3                       # moved by this factor either way (over a positive range)
+
+[tune.parameters.reach]
+min = 0.5
+max = 1.2
+step = 0.05                        # moved by this step either way
+```
+
+- Each pass moves every declared constant one step either way, plays each candidate on the same training rounds, and keeps the one move that scores best, if it beats the current values by at least `margin` (ties lose). The rounds are seeded, so a candidate scores the same whichever worker plays it, and one already played on a block is not played again. The search stops when no move gains, or after `passes` moves; it says so when no candidate changed the score at all, which usually means the simulation does not read the file. Every round must give the metric: a round without it stops the search.
+- Candidates are played through the mod's own code: a copy of the file with the candidate's values, at the same place in a folder `require` searches first. A file that a root searched earlier would shadow is refused, since the values written there could never be read. The values the steps reach are kept to twelve significant digits, so three steps of 0.1 from 1 write `1.3`.
+- The training rounds start past every round the project's record judges (its rounds, its hunted rounds and the held-out rounds). The values found are then played against the starting ones on the held-out rounds, from round 0, which no candidate trained on. There they must beat the starting values by the margin in total, and round for round beyond chance: among the rounds where the two differ, they must win so many that values no better would do it with a chance under 1% (the sign test). Held-out rounds too few to ever show that (under seven over all scenarios) are refused before the search starts.
+- Then plain runs of the project's record judge both: a candidate that raises in any round, fails a check of the run the starting values pass (a worker over its instruction limit, a hunted round not played), passes fewer rounds of any scenario, or loses a hunted round the starting values pass, is not taken.
+- `--write` replaces only the moved literals, the file whole and at once, with its permissions kept, and only after all of that and only when neither `stagehand.toml` nor the simulation's Lua changed during the search; without it the run is a preview. Unless `--seed` gives one, the search's seed comes from the project's seed, the file, `[tune]` and the simulation's Lua, so a changed range, file or model gets rounds no earlier search was judged on, and the same inputs repeat the same search. `--workers`, `--instructions`, `--trial-deadline <s>`, `--no-wait`, `--wait-max <s>`, `--profile` and `--game` work as they do for `sim`.
+
+The file may not be the facts module, the fingerprints, the calibration module or the baseline. Each run prints what moved, the held-out result and the record's judgment, and writes `tune.jsonl` (the configuration and seed, every trial's score, every move, the validation, the record's judgment and the decision) and each trial's simulation evidence into `--evidence <dir>` (default `.lab/tune-<time>`). It exits 0 when the search finished, whether or not it took new values; 1 when it failed (a round that raised is named); 75 when the machine stopped a trial or a trial ran past its deadline; and 130 when it was interrupted. `stagehand::tune::run` gives a Rust lab the same search over its project's `[sim]`; a search over a lab's own evaluator is not built yet.
 
 ## The machine's limits
 
