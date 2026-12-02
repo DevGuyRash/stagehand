@@ -545,6 +545,7 @@ fn tune_refuses_to_write_when_the_record_changes_during_search() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    lab.spawned.borrow_mut().push(child.id());
     // The first trial's folder is made before it waits at the memory gate, which it cannot pass at 1 GiB; by then
     // tune has already captured the record.
     let started = wait_for(|| lab.path("changed/trial-1").is_dir().then_some(()), Duration::from_secs(10));

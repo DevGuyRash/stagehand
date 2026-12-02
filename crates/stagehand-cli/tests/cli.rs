@@ -15,6 +15,19 @@ use std::time::{Duration, Instant};
 
 struct Lab {
     dir: tempfile::TempDir,
+    /// Every stagehand a test started: whatever of them still runs when the test ends, passed or failed, is ended.
+    spawned: std::cell::RefCell<Vec<u32>>,
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for pid in self.spawned.borrow().iter() {
+            // Asked to end, stagehand ends its run's whole tree; a stopped one is continued first.
+            let _ = Command::new("kill").args(["-CONT", &pid.to_string()]).stderr(Stdio::null()).status();
+            let _ = Command::new("kill").arg(pid.to_string()).stderr(Stdio::null()).status();
+        }
+    }
 }
 
 /// A configuration that answers quickly: memory read ten times a second, two seconds' grace.
@@ -22,7 +35,7 @@ const QUICK: &str = "[memory]\npoll_ms = 100\ngrace_s = 2\n";
 
 impl Lab {
     fn new(config: &str, available: f64) -> Lab {
-        let lab = Lab { dir: tempfile::tempdir().unwrap() };
+        let lab = Lab { dir: tempfile::tempdir().unwrap(), spawned: Default::default() };
         std::fs::write(lab.path("machine.toml"), config).unwrap();
         std::fs::create_dir_all(lab.path("run")).unwrap();
         lab.set_available(available);
@@ -74,7 +87,9 @@ impl Lab {
     }
 
     fn spawn(&self, args: &[&str]) -> Child {
-        self.cmd().args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+        let child = self.cmd().args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        self.spawned.borrow_mut().push(child.id());
+        child
     }
 
     /// A project of its own (a repository) in the lab's folder, by the path it is known by (resolved: macOS's
@@ -100,7 +115,10 @@ impl Lab {
 
     /// Start stagehand in `dir`, as that project's lab would.
     fn spawn_in(&self, dir: &Path, args: &[&str]) -> Child {
-        self.cmd().current_dir(dir).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+        let child =
+            self.cmd().current_dir(dir).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        self.spawned.borrow_mut().push(child.id());
+        child
     }
 
     fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
@@ -1703,6 +1721,7 @@ fn interrupting_a_unit_run_stops_it_and_exits_130() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    lab.spawned.borrow_mut().push(child.id());
     // Once it is in the file that never ends (tests are taken in path order: calc, fails, lua51, spin).
     let log = lab.path("e/unit.log");
     wait_for(|| std::fs::read_to_string(&log).ok().filter(|t| t.contains("lua 5.1 require")), Duration::from_secs(30))
