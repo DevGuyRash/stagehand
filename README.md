@@ -202,6 +202,17 @@ A session is the game's own dedicated server and any number of headless clients 
   - `--server-ini KEY=VALUE` and `--sandbox <SandboxVars file>`: settings for the server and the world (by default, a quiet world with no zombies of its own).
   - `--server-heap` and `--client-heap`: the JVM heap sizes, in MiB.
   - `--seed`: the world's generation seed.
+- Who the clients are: by default client 0 logs in with the server's admin account and the others as `labplayerN`. A roster names every client in order instead: each an ordinary player (`user`) unless given another role, under a username of its own (`labplayerN` unless given), while the server keeps a console admin of its own. It goes in `[session]` of `stagehand.toml` (read with `--root`) or of a scenario file:
+
+  ```toml
+  [session]
+  clients = [
+    { username = "Lab Friend One", role = "user" },
+    { username = "Sender" },
+  ]
+  ```
+
+  or on the command line, one `--client ROLE[:USERNAME]` a client in order (`--client 'user:Lab Friend One' --client user:Sender`). The command line's roster wins over a scenario's, and a scenario's over the project's. Scenarios played in one session must ask for the same accounts; one with no roster (no `[session]`, or no clients in it) plays under the session's. `--clients N` must match the roster's length. Before anything starts, each username is checked against the game's own rules (2 to 32 characters, no space at either end, none of `;@$,\/.'?"` and no line break of any kind, nothing starting with `admin` but `admin` itself, no two alike regardless of case), and each role must be one word. Once the server answers, and before any client starts, it checks each name and role too (its word filter, a non-ASCII name the server does not allow, a role that may not log in): a refusal fails the run at once (exit 1) as the configuration's fault, with no new try. The server then makes each account with a random password and gives it its role; the game echoes those commands, passwords and all, into its own logs in the session's evidence. The fixture names each client's character after its account as the game loads it, before the game's chat takes the name in, so chat and whispers reach the name the others see (without it, a whisper between two lab clients was not delivered). An ordinary client moved by the lab's verbs (`tp`, `enter`) may be kicked by the game's speed anti-cheat, which spares only roles that may teleport or move fast: `--server-ini AntiCheatSpeed=3` has it only log (1 bans, 2 kicks, 3 logs, 4 is off).
 - `stagehand send --evidence <dir> <target> <verb> [args]` sends one command and prints its answer. The target is `server`, `client<N>`, `console` (the server's own admin console) or `lab` (`lab speed <N>`, `lab status`).
 - `stagehand stop --evidence <dir>` ends a session through its owner. If the owner is gone, it signals the processes the session recorded, each checked to be the session's own first.
 - `stagehand log --evidence <dir> [--kind K]... [--source S] [--follow] [--json]` reads the session's event log, `events.jsonl`:
@@ -218,7 +229,7 @@ The fixture's verbs (`verbs` lists them on each side; a mod adds its own with `S
 | Side | Verbs |
 |---|---|
 | both | `ping`, `verbs`, `lua <chunk>`, `run <file>`, `clock` |
-| server | `players`, `spawn <dx> <dy> <n> [shambler/fast/sprinter/crawler] [spread] [dz]`, `clear [radius]`, `heal`, `stat <NAME> [value]`, `injure <BodyPartType> <kind> [value]`, `give <fullType> [n] [condition]`, `drop <fullType>`, `door`, `window`, `rope`, `alarm`, `car <dx> <dy> [door/window] [seat] [script]`, `uncar`, `hour <0-24>`, `sandbox <Option> [value]` |
+| server | `check-account <role> <username>`, `players`, `spawn <dx> <dy> <n> [shambler/fast/sprinter/crawler] [spread] [dz]`, `clear [radius]`, `heal`, `stat <NAME> [value]`, `injure <BodyPartType> <kind> [value]`, `give <fullType> [n] [condition]`, `drop <fullType>`, `door`, `window`, `rope`, `alarm`, `car <dx> <dy> [door/window] [seat] [script]`, `uncar`, `hour <0-24>`, `sandbox <Option> [value]` |
 | client | `status`, `tp <x> <y> [z]` (answers once the ground has loaded), `equip`, `wear`, `unequip`, `busy [ticks]`, `sit`, `idle`, `activity`, `aim`, `terrain [radius]`, `act <read/eat> [fullType]`, `enter [seat]`, `render <full/bare/none>`, `frames <uncapped/N>`, `debug <Option.Name> [true/false]` |
 
 World speed and drawing:

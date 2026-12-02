@@ -96,7 +96,7 @@ Several projects' labs, each with JVMs of several GiB, often share a machine wit
 ### Sessions and the in-game command set
 
 - **Session plumbing:**
-  - Any number of clients (`--clients N`), each with its own access level: admin, user, or none.
+  - Any number of clients (`--clients N`), each with its own access level (admin, user, or another role the server knows). A roster (`[session] clients` in the project or a scenario, or `--client ROLE[:USERNAME]`) gives each its account name and role, the server keeping a console admin of its own (built).
   - Mods to load, given as a list with a load order, including Workshop mods found in the Steam library (Lifestyle, NeatUI).
   - Sandbox and server options set from the scenario.
   - The map can be chosen. Seeds are fixed.
