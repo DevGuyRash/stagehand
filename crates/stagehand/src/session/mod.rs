@@ -847,6 +847,7 @@ impl Session {
     /// Send one command to a side and wait for its answer.
     pub fn send(&mut self, side: Side, line: &str, timeout: Duration) -> Result<Ack> {
         side.check_clients(self.clients)?;
+        let deadline = Instant::now().checked_add(timeout).context("command timeout exceeds the clock's range")?;
         let now = events::now_ms() as u64;
         self.seq = (self.seq + 1).max(now);
         let seq = self.seq;
@@ -859,7 +860,6 @@ impl Session {
         let started = Instant::now();
         let key = (source.clone(), seq);
         let state = self.state.clone();
-        let deadline = Instant::now() + timeout;
         loop {
             self.check_alive()?;
             let asked = line.split_whitespace().next().unwrap_or("");
