@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
 
 /**
  * stagehand's lab-only agent: loaded into a disposable lab game with -javaagent, never shipped and never put into the
@@ -32,7 +33,8 @@ import java.util.function.Predicate;
  *   frame, and its loop runs one frame each pass at the frame rate the game's code assumes (PerformanceSettings);
  * - its gameplay's reads of the wall clock read game time (the packages in GAMEPLAY, on every thread), so a
  *   cooldown, a timeout or a throttle lasts the same game time at any speed;
- * - with no display, its loading screen's "click to start" is answered where the game reads it, on the game thread;
+ * - with no display, its loading screen's "click to start" is answered where the game reads it, on the game thread,
+ *   and its clears of framebuffers nobody sees are dropped (every draw command still runs);
  *
  * and in any lab game it gives the game's Lua the lab's clock. Every change to the frame timing is checked first
  * against the code it expects; code not as expected is left as the game has it, the fixed clock is turned off, and
@@ -75,6 +77,12 @@ public final class Agent {
     /** The Lua functions mods time things with: game time too. */
     static final String LUA_GLOBALS = "zombie/Lua/LuaManager$GlobalObject";
     static final Set<String> LUA_CLOCKS = Set.of("getTimestamp", "getTimestampMs", "getTimeInMillis");
+
+    /** OpenGL's classes in LWJGL, whose static glClear(int) the game calls to clear a framebuffer. */
+    static final Pattern CLEARING = Pattern.compile("org/lwjgl/opengl/GL\\d+C?");
+
+    /** Where the game clears the frame's buffers most (its draw commands' clears, and an FBO's as it starts drawing). */
+    static final List<String> CLEARS = List.of("zombie/IndieGL", "zombie/core/textures/TextureFBO");
 
     private Agent() {}
 
@@ -139,6 +147,20 @@ public final class Agent {
     /** The class as the lab runs it, or null to leave it as the game has it; throws where its code is not as expected. */
     static byte[] fit(String name, byte[] bytes, boolean fixed, boolean headless) {
         if (!name.startsWith("zombie/")) return null;
+        byte[] out = fitClock(name, bytes, fixed, headless);
+        if (!headless) return out;
+        byte[] unseen;
+        try {
+            unseen = skipClears(name, out == null ? bytes : out);
+        } catch (RuntimeException e) {
+            // Its clears only cost time, so a class they cannot be taken from keeps them (Check fails on it).
+            say("kept the clears in " + name + ": " + e);
+            return out;
+        }
+        return unseen == null ? out : unseen;
+    }
+
+    static byte[] fitClock(String name, byte[] bytes, boolean fixed, boolean headless) {
         if (name.equals("zombie/Lua/LuaManager")) return fitLua(bytes);
         if (headless && name.equals(LOADING)) return answerLoadingClick(bytes);
         if (!fixed) return null;
@@ -292,6 +314,40 @@ public final class Agent {
             });
         byte[] out = cf.transformClass(model, ct);
         say("fitted " + LOADING + " to answer its click with no display");
+        return out;
+    }
+
+    static boolean isClear(CodeElement e) {
+        return e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKESTATIC
+            && CLEARING.matcher(i.owner().asInternalName()).matches() && i.name().equalsString("glClear")
+            && i.type().equalsString("(I)V");
+    }
+
+    /** How many times the class's code clears a framebuffer. */
+    static long clears(ClassModel model) {
+        return model.methods().stream().flatMap(m -> m.code().stream())
+            .mapToLong(c -> c.elementStream().filter(Agent::isClear).count()).sum();
+    }
+
+    /**
+     * With no display nobody sees a pixel, so the game's clears of its framebuffers (glClear, which software OpenGL
+     * pays for pixel by pixel) are dropped: each call's mask is popped instead. Every draw command still runs, so all
+     * the render thread's bookkeeping (chunk FBOs handed back, drawers released, models and atlases marked ready) is
+     * the game's own; only pixels differ. What its play reads back from textures (the puddles' height map, the masks it
+     * makes of textures) comes from image files these calls never clear, and it has no occlusion queries; it reads
+     * drawn pixels only for pictures (screenshots, saved textures, a save's thumbnail), which may then show stale pixels.
+     */
+    static byte[] skipClears(String name, byte[] bytes) {
+        ClassFile cf = ClassFile.of();
+        ClassModel model = cf.parse(bytes);
+        long clears = clears(model);
+        if (clears == 0) return null;
+        ClassTransform ct = ClassTransform.transformingMethodBodies((cob, ce) -> {
+            if (isClear(ce)) cob.pop();
+            else cob.with(ce);
+        });
+        byte[] out = cf.transformClass(model, ct);
+        say("no clears in " + name + " (" + clears + (clears == 1 ? " call)" : " calls)"));
         return out;
     }
 
