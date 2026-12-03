@@ -392,6 +392,17 @@ fn rescue(stdout: &Path, source: &str, log: &EventLog, state: &State) {
     let mut bytes = Vec::new();
     let _ = file.read_to_end(&mut bytes);
     for line in String::from_utf8_lossy(&bytes).lines() {
+        // A side's last words (the agent refusing, a world that would not start) are kept as surely as its answers.
+        if FATAL.iter().any(|f| line.contains(f)) {
+            let fresh = state.0.lock().map(|s| !s.fatal.contains_key(source)).unwrap_or(false);
+            if fresh {
+                log.emit(source, "fatal", json!({ "line": line, "rescued": true }));
+                if let Ok(mut s) = state.0.lock() {
+                    s.fatal.insert(source.to_string(), line.to_string());
+                }
+                state.1.notify_all();
+            }
+        }
         if let Some(Said::Ack { seq, ok, verb, result }) = events::parse(line) {
             let key = (source.to_string(), seq);
             let fresh = state.0.lock().map(|s| !s.acks.contains_key(&key)).unwrap_or(false);
@@ -653,7 +664,7 @@ impl Session {
             None
         };
         if spec.uses_agent() {
-            agent::check_runtime(&game.dir)?;
+            agent::check_runtime(&game.java)?;
         }
         let terms = accepted_terms()?;
         // The session's JVMs take their heaps as they get going: it starts only with room for them above the stop line.
@@ -1020,6 +1031,11 @@ impl Session {
         }
     }
 
+    /// The first side that said it cannot go on, and what it said.
+    fn fatal(&self) -> Option<(String, String)> {
+        self.state.0.lock().ok().and_then(|s| s.fatal.iter().next().map(|(k, v)| (k.clone(), v.clone())))
+    }
+
     /// The server's process, or why there is none.
     fn server_pid(&self) -> Result<u32> {
         self.server.as_ref().map(|s| s.id()).context("a single-player session has no server")
@@ -1036,9 +1052,7 @@ impl Session {
         }
         // A side that said it cannot go on (the lab's agent refusing the game's code, a world that would not start)
         // ends the session whenever it says so, not only while it starts.
-        if let Some((source, line)) =
-            self.state.0.lock().ok().and_then(|s| s.fatal.iter().next().map(|(k, v)| (k.clone(), v.clone())))
-        {
+        if let Some((source, line)) = self.fatal() {
             bail!("{source}: {}", line.trim());
         }
         if let Some(server) = &mut self.server
@@ -1231,6 +1245,10 @@ impl Session {
         loop {
             if guard::interrupted() {
                 return ended("interrupted".into(), false);
+            }
+            // A side's fatal line fails the session (an error, exit 1): what it ran is not what was asked for.
+            if let Some((source, line)) = self.fatal() {
+                bail!("{source}: {}", line.trim());
             }
             if let Err(e) = self.check_alive() {
                 return ended(e.to_string(), false);

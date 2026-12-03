@@ -43,11 +43,19 @@ S.register("check-account", function(_, rest)
 end, "check a login role and account name against this server")
 
 S.register("players", function()
-    local players = getOnlinePlayers()
     local out = {}
-    for i = 0, (players and players:size() or 0) - 1 do
-        local p = players:get(i)
+    local function add(p)
         out[#out + 1] = string.format("%s@%.0f,%.0f,%d", p:getUsername(), p:getX(), p:getY(), math.floor(p:getZ()))
+    end
+    if isServer() then
+        local players = getOnlinePlayers()
+        for i = 0, (players and players:size() or 0) - 1 do add(players:get(i)) end
+    else
+        -- A single-player game's own players.
+        for i = 0, getNumActivePlayers() - 1 do
+            local p = getSpecificPlayer(i)
+            if p then add(p) end
+        end
     end
     return #out .. " " .. table.concat(out, " ")
 end, "who is online and where")

@@ -42,10 +42,11 @@ pub const MAX_RATE: f64 = 10_000.0;
 /// The Java the agent's classes are built for (class file version 69): a game whose runtime is older cannot load them.
 pub const JAVA: u32 = 25;
 
-/// Whether the game's own runtime can load the agent: its `release` file's `JAVA_VERSION`, where it has one (a layout
-/// without one is left to the JVM to judge).
-pub fn check_runtime(game_dir: &Path) -> Result<()> {
-    let Ok(text) = std::fs::read_to_string(game_dir.join("jre64/release")) else { return Ok(()) };
+/// Whether the game's own runtime can load the agent: the `release` file beside the `java` the lab found (in its
+/// runtime's folder), where it has one (a layout without one is left to the JVM to judge).
+pub fn check_runtime(java: &Path) -> Result<()> {
+    let Some(runtime) = java.parent().and_then(Path::parent) else { return Ok(()) };
+    let Ok(text) = std::fs::read_to_string(runtime.join("release")) else { return Ok(()) };
     let version = text.lines().find_map(|l| l.strip_prefix("JAVA_VERSION=")).map(|v| v.trim_matches('"').to_string());
     let major = version.as_deref().and_then(|v| v.split('.').next()).and_then(|m| m.parse::<u32>().ok());
     match major {
@@ -123,17 +124,15 @@ impl std::fmt::Display for Tick {
 /// (`max`, or the number) and frames run on the fixed clock.
 pub fn tick_took(asked: Tick, answer: &str) -> bool {
     let field = |name: &str| answer.split_whitespace().find_map(|w| w.strip_prefix(name));
-    let named = match asked {
-        Tick::Fixed { rate } => {
-            if rate == 0.0 {
-                "max".to_string()
-            } else {
-                format!("{rate}")
-            }
-        }
-        Tick::Wall => return false,
+    let Tick::Fixed { rate } = asked else { return false };
+    // The fixture prints a rate as Lua's %g does (six significant digits), so it is compared as a number.
+    let said = match field("rate=") {
+        Some("max") => Some(0.0),
+        Some(number) => number.parse::<f64>().ok(),
+        None => None,
     };
-    field("rate=") == Some(named.as_str()) && field("frames=").and_then(|f| f.parse::<u64>().ok()).unwrap_or(0) > 0
+    let same = said.is_some_and(|said| (said - rate).abs() <= 1e-5 * rate.max(1.0));
+    same && field("frames=").and_then(|f| f.parse::<u64>().ok()).unwrap_or(0) > 0
 }
 
 /// The Steam Linux Runtimes' copies of the software OpenGL library (OSMesa), best first: the numbered runtimes
@@ -220,10 +219,10 @@ fn load(library: &Path) -> std::result::Result<PathBuf, String> {
     if handle.is_null() {
         return Err(error());
     }
-    // Every function GLFW's null platform takes from it (its OSMesa context code), or it is not one GLFW can use.
+    // Every function GLFW's null platform needs from it (its OSMesa context code; OSMesaCreateContextAttribs it takes
+    // only where there is one), or it is not one GLFW can use.
     for function in [
         c"OSMesaCreateContextExt",
-        c"OSMesaCreateContextAttribs",
         c"OSMesaDestroyContext",
         c"OSMesaMakeCurrent",
         c"OSMesaGetColorBuffer",
@@ -295,6 +294,10 @@ mod tests {
         assert!(!tick_took(Tick::Fixed { rate: 1.0 }, live));
         assert!(tick_took(Tick::Fixed { rate: 50.0 }, "rate=50 step=0.016667 frames=3 game_s=0.05"));
         assert!(tick_took(Tick::Fixed { rate: 0.5 }, "rate=0.5 frames=1"));
+        // Lua's %g keeps six significant digits.
+        assert!(tick_took(Tick::Fixed { rate: 1.234567 }, "rate=1.23457 frames=9"));
+        assert!(!tick_took(Tick::Fixed { rate: 1.3 }, "rate=1.23457 frames=9"));
+        assert!(!tick_took(Tick::Fixed { rate: 0.05 }, "rate=max frames=9"));
         assert!(!tick_took(Tick::Fixed { rate: 0.0 }, "rate=max step=0.016667 frames=0 game_s=0.00"));
         assert!(!tick_took(Tick::Wall, live));
     }
@@ -302,14 +305,15 @@ mod tests {
     #[test]
     fn a_game_on_an_older_java_is_refused_before_it_starts() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("jre64")).unwrap();
+        std::fs::create_dir_all(dir.path().join("jre64/bin")).unwrap();
+        let java = dir.path().join("jre64/bin/java");
         // No release file: the JVM judges.
-        assert!(check_runtime(dir.path()).is_ok());
+        assert!(check_runtime(&java).is_ok());
         for (release, ok) in
             [("JAVA_VERSION=\"25.0.5\"", true), ("JAVA_VERSION=\"27\"", true), ("JAVA_VERSION=\"17.0.9\"", false)]
         {
             std::fs::write(dir.path().join("jre64/release"), format!("IMPLEMENTOR=\"x\"\n{release}\n")).unwrap();
-            assert_eq!(check_runtime(dir.path()).is_ok(), ok, "{release}");
+            assert_eq!(check_runtime(&java).is_ok(), ok, "{release}");
         }
     }
 

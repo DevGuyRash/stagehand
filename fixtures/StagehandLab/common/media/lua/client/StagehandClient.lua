@@ -126,12 +126,12 @@ Events.OnPlayerDeath.Add(function(p)
     if p ~= player() then return end
     -- In a single-player game a death ends the game (there is no co-op screen to come back through): said, not mended.
     if not isClient() then S.event("death", { at = S.status(), respawn = "none" }); return end
-    S.respawnAt = getTimestampMs() + 3000
+    S.respawnAt = S.wallMs() + 3000
     S.event("death", { at = S.status() })
 end)
 
 Events.OnTick.Add(function()
-    if not S.respawnAt or getTimestampMs() < S.respawnAt then return end
+    if not S.respawnAt or S.wallMs() < S.respawnAt then return end
     local post = ISPostDeathUI.instance[0]
     if post and post:isVisible() then post:onRespawn() end
     local creation = CoopCharacterCreation.instance
@@ -159,7 +159,7 @@ S.register("tp", function(args)
     local x, y, z = tonumber(args[1]), tonumber(args[2]), tonumber(args[3] or 0)
     if not (x and y and z) then error("tp <x> <y> [z]") end
     player():teleportTo(x, y, z)
-    arriving[#arriving + 1] = { seq = S.current, x = x, y = y, z = z, until_ = getTimestampMs() + 60000 }
+    arriving[#arriving + 1] = { seq = S.current, x = x, y = y, z = z, until_ = S.wallMs() + 60000 }
     return S.LATER
 end, "move the survivor and wait for the ground to load")
 
@@ -170,7 +170,7 @@ Events.OnTick.Add(function()
         if sq then
             table.remove(arriving, i)
             S.answer(a.seq, true, "tp", string.format("%.1f,%.1f,%d", a.x, a.y, a.z))
-        elseif getTimestampMs() > a.until_ then
+        elseif S.wallMs() > a.until_ then
             table.remove(arriving, i)
             S.answer(a.seq, false, "tp", "the square never loaded")
         end
@@ -307,7 +307,7 @@ S.register("enter", function(args)
     local seat = tonumber(args[1] or 1)
     local car = nearestVehicle(player())
     if car then return climbIn(player(), car, seat) end
-    boarding[#boarding + 1] = { seq = S.current, seat = seat, until_ = getTimestampMs() + 15000 }
+    boarding[#boarding + 1] = { seq = S.current, seat = seat, until_ = S.wallMs() + 15000 }
     return S.LATER
 end, "get into the nearest vehicle")
 
@@ -319,7 +319,7 @@ Events.OnTick.Add(function()
             table.remove(boarding, i)
             local ok, result = pcall(climbIn, player(), car, b.seat)
             S.answer(b.seq, ok, "enter", result)
-        elseif getTimestampMs() > b.until_ then
+        elseif S.wallMs() > b.until_ then
             table.remove(boarding, i)
             S.answer(b.seq, false, "enter", "no vehicle within 8 tiles in 15 s")
         end

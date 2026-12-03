@@ -17,6 +17,14 @@ local function clean(v)
     return (tostring(v):gsub("[\r\n]+", " "))
 end
 
+-- Milliseconds of the wall, for the fixture's own deadlines and polling: on a fixed tick getTimestampMs is game time,
+-- so the tick's wall clock instead (a deadline set and read through this keeps to one clock).
+function S.wallMs()
+    local c = StagehandClock
+    if c and c.fixed() then return c.wallSeconds() * 1000 end
+    return getTimestampMs()
+end
+
 function S.say(...)
     local parts = {}
     for i = 1, select("#", ...) do parts[#parts + 1] = clean(select(i, ...)) end
@@ -86,7 +94,7 @@ end
 -- (an empty server can pause, and a roster's accounts are made before any client joins). The throttle keeps a frame
 -- that fires both events from polling twice.
 local function poll()
-    local now = getTimestampMs()
+    local now = S.wallMs()
     if now < S.nextPoll then return end
     S.nextPoll = now + 100
     local lines = readLines("stagehand-cmd.txt")
