@@ -120,8 +120,8 @@ impl std::fmt::Display for Tick {
     }
 }
 
-/// Whether a game's answer to the fixture's `tick` shows the tick asked for: its rate named as the fixture names it
-/// (`max`, or the number) and frames run on the fixed clock.
+/// Whether a game's answer to the fixture's `tick` shows the tick asked for: its rate (`max`, or a number, compared as
+/// one) and frames run on the fixed clock.
 pub fn tick_took(asked: Tick, answer: &str) -> bool {
     let field = |name: &str| answer.split_whitespace().find_map(|w| w.strip_prefix(name));
     let Tick::Fixed { rate } = asked else { return false };
@@ -235,13 +235,13 @@ fn load(library: &Path) -> std::result::Result<PathBuf, String> {
             return Err(format!("it has no {}, so GLFW cannot use it", function.to_string_lossy()));
         }
     }
-    // Where it came from: the file of one of its own functions.
+    // Where it came from: the file of one of its own functions (found above).
     let symbol = unsafe { libc::dlsym(handle, c"OSMesaCreateContextExt".as_ptr()) };
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
-    let path = if !symbol.is_null() && unsafe { libc::dladdr(symbol, &mut info) } != 0 && !info.dli_fname.is_null() {
+    let path = if unsafe { libc::dladdr(symbol, &mut info) } != 0 && !info.dli_fname.is_null() {
         Ok(PathBuf::from(unsafe { CStr::from_ptr(info.dli_fname) }.to_string_lossy().into_owned()))
     } else {
-        Err("it has no OSMesaCreateContextExt, so it is not OSMesa".to_string())
+        Err("its file could not be told".to_string())
     };
     unsafe { libc::dlclose(handle) };
     path

@@ -253,6 +253,19 @@ struct Shared {
 }
 
 /// The game's own words for a load it has given up on: once one is in a side's console, it will not come up.
+/// The fatal lines that are the configuration's or the game's code's doing, not the machine's: a run that says one is
+/// failed at once and not tried again.
+const REFUSALS: &[&str] = &["STAGEHAND agent refused", "[STAGEHAND] SOLO-FAILED"];
+
+/// A side's fatal line as the error it is: the configuration's (`Refused`) or the machine's, maybe passing.
+fn fatal_error(what: &str, line: &str) -> anyhow::Error {
+    if REFUSALS.iter().any(|r| line.contains(r)) {
+        Refused(format!("{what}: {}", line.trim())).into()
+    } else {
+        anyhow::anyhow!("{what}: {}", line.trim())
+    }
+}
+
 const FATAL: &[&str] = &[
     "GameLoadingState$1.run> Exception thrown",
     "Timed out waiting for the server",
@@ -382,6 +395,33 @@ fn tail(log: &Path, offset: &mut u64) -> Result<Option<(String, bool)>> {
 /// Follow `console` for `source` until `done`: keep all of it in `full`, and turn its fixture lines into events.
 /// The acknowledgements near the end of a process's own output (`stdout`) that were not read from its console: what a
 /// console started anew can lose between two reads (the game prints each line to both).
+/// Keep a side's fatal line (the first it says), if this line is one.
+fn note_fatal(source: &str, line: &str, log: &EventLog, state: &State) {
+    if !FATAL.iter().any(|f| line.contains(f)) {
+        return;
+    }
+    let fresh = state.0.lock().map(|s| !s.fatal.contains_key(source)).unwrap_or(false);
+    if fresh {
+        log.emit(source, "fatal", json!({ "line": line, "rescued": true }));
+        if let Ok(mut s) = state.0.lock() {
+            s.fatal.insert(source.to_string(), line.to_string());
+        }
+        state.1.notify_all();
+    }
+}
+
+/// Read the start of a side's own output for fatal lines: the lab's agent speaks there before the game's console
+/// file exists, so a refusal it makes as the game starts is not in the console at all.
+fn early_fatal(stdout: &Path, source: &str, log: &EventLog, state: &State) {
+    const START: u64 = 1 << 20;
+    let Ok(file) = File::open(stdout) else { return };
+    let mut bytes = Vec::new();
+    let _ = file.take(START).read_to_end(&mut bytes);
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        note_fatal(source, line, log, state);
+    }
+}
+
 fn rescue(stdout: &Path, source: &str, log: &EventLog, state: &State) {
     const NEAR: u64 = 1 << 20;
     let Ok(mut file) = File::open(stdout) else { return };
@@ -393,16 +433,7 @@ fn rescue(stdout: &Path, source: &str, log: &EventLog, state: &State) {
     let _ = file.read_to_end(&mut bytes);
     for line in String::from_utf8_lossy(&bytes).lines() {
         // A side's last words (the agent refusing, a world that would not start) are kept as surely as its answers.
-        if FATAL.iter().any(|f| line.contains(f)) {
-            let fresh = state.0.lock().map(|s| !s.fatal.contains_key(source)).unwrap_or(false);
-            if fresh {
-                log.emit(source, "fatal", json!({ "line": line, "rescued": true }));
-                if let Ok(mut s) = state.0.lock() {
-                    s.fatal.insert(source.to_string(), line.to_string());
-                }
-                state.1.notify_all();
-            }
-        }
+        note_fatal(source, line, log, state);
         if let Some(Said::Ack { seq, ok, verb, result }) = events::parse(line) {
             let key = (source.to_string(), seq);
             let fresh = state.0.lock().map(|s| !s.acks.contains_key(&key)).unwrap_or(false);
@@ -931,11 +962,15 @@ impl Session {
                 .push(std::thread::spawn(move || follow(console, full, out, thread_source, log, state, done)));
             session.record(port)?;
             session.wait_progressing(&source, Side::Client(n))?;
+            early_fatal(&dir.join(format!("{source}.log")), &source, &session.log, &session.state);
+            session.check_alive()?;
             if spec.tick != Tick::Wall {
                 // The fixed tick, seen from the game's own Lua: a game that came up on the wall clock is not this run.
                 let ack = session.send(Side::Client(n), "tick", Duration::from_secs(120))?;
                 if !ack.ok || !agent::tick_took(spec.tick, &ack.result) {
-                    bail!("{source} came up without the fixed tick asked for ({}): {}", spec.tick, ack.result);
+                    let why =
+                        format!("{source} came up without the fixed tick asked for ({}): {}", spec.tick, ack.result);
+                    return Err(Refused(why).into());
                 }
                 session.log.emit(
                     "lab",
@@ -990,7 +1025,7 @@ impl Session {
                 Side::Client(_) => s.ready.get(&source).cloned(),
             });
             if let Some(line) = self.state.0.lock().ok().and_then(|s| s.fatal.get(&side.source()).cloned()) {
-                bail!("{what}: the game gave up loading: {}", line.trim());
+                return Err(fatal_error(what, &line));
             }
             if let Ok(status) = up {
                 self.log.emit("lab", "up", json!({ "what": what, "after_ms": started.elapsed().as_millis() as u64 }));
@@ -1053,7 +1088,7 @@ impl Session {
         // A side that said it cannot go on (the lab's agent refusing the game's code, a world that would not start)
         // ends the session whenever it says so, not only while it starts.
         if let Some((source, line)) = self.fatal() {
-            bail!("{source}: {}", line.trim());
+            return Err(fatal_error(&source, &line));
         }
         if let Some(server) = &mut self.server
             && let Some(status) = server.try_wait()?
@@ -1248,7 +1283,7 @@ impl Session {
             }
             // A side's fatal line fails the session (an error, exit 1): what it ran is not what was asked for.
             if let Some((source, line)) = self.fatal() {
-                bail!("{source}: {}", line.trim());
+                return Err(fatal_error(&source, &line));
             }
             if let Err(e) = self.check_alive() {
                 return ended(e.to_string(), false);
@@ -1600,6 +1635,33 @@ pub fn stop_recorded(dir: &Path) -> Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fatal_line_in_a_sides_own_output_is_kept_and_fails_the_session_as_the_configurations() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::create(&dir.path().join("events.jsonl")).unwrap();
+        let state: State = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
+        let out = dir.path().join("client0.log");
+        // The agent speaks first, before the game's console exists (as it did in a live session).
+        std::fs::write(
+            &out,
+            "STAGEHAND agent clock=fixed step_ns=16666666 rate=0.0 display=none\n\
+             STAGEHAND agent refused zombie/Lua/LuaManager: java.lang.IllegalStateException: no method init()V\n",
+        )
+        .unwrap();
+        early_fatal(&out, "client0", &log, &state);
+        let line = state.0.lock().unwrap().fatal.get("client0").cloned().expect("kept");
+        assert!(line.contains("agent refused zombie/Lua/LuaManager"), "{line}");
+        assert!(fatal_error("client0", &line).downcast_ref::<Refused>().is_some());
+        // The console's own give-up lines stay the machine's: a run may be tried again.
+        assert!(fatal_error("client0", "Timed out waiting for the server").downcast_ref::<Refused>().is_none());
+        // A console rolled over: the end of the output is read again for answers and fatal lines alike.
+        let state: State = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
+        std::fs::write(&out, "LOG  : Lua f:9> [STAGEHAND] SOLO-FAILED the session's sandbox file did not load\n")
+            .unwrap();
+        rescue(&out, "client0", &log, &state);
+        assert!(state.0.lock().unwrap().fatal.get("client0").is_some_and(|l| l.contains("SOLO-FAILED")));
+    }
 
     #[test]
     fn an_idle_time_reads_as_it_is_set() {

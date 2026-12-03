@@ -127,14 +127,14 @@ pub fn find(explicit: Option<&Path>) -> Result<Game> {
 pub const SCRUBBED: &[&str] =
     &["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVA_OPTS", "CLASSPATH", "LD_PRELOAD"];
 
-/// A `java` command for the game's own JVM, in the game's folder, with the launcher's module flags and its native
-/// libraries on the path, inherited Java options removed, and the collector and the JVM's idea of how many CPUs it
-/// has kept to the lab's cores. Run it through `machine::guard::prepare` to hold it to the machine's limits.
 /// The native library path the game's own launcher gives its JVM on Linux.
 pub fn library_path(game: &Game) -> String {
     format!("{0}:{0}/natives:{0}/jre64/lib", game.dir.display())
 }
 
+/// A `java` command for the game's own JVM, in the game's folder, with the launcher's module flags and its native
+/// libraries on the path, inherited Java options removed, and the collector and the JVM's idea of how many CPUs it
+/// has kept to the lab's cores. Run it through `machine::guard::prepare` to hold it to the machine's limits.
 pub fn java(game: &Game, limits: &Limits) -> Command {
     let mut command = Command::new(&game.java);
     for key in SCRUBBED {
