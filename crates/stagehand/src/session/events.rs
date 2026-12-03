@@ -96,7 +96,8 @@ pub enum Said {
 /// The fixture's message in a console line (the game prefixes its own log fields), if the line holds one.
 pub fn parse(line: &str) -> Option<Said> {
     let at = line.find("[STAGEHAND] ")?;
-    let message = line[at + "[STAGEHAND] ".len()..].trim_end();
+    let message = line[at + "[STAGEHAND] ".len()..].trim_end_matches(['\r', '\n']);
+    let message = if message.starts_with("OBS ") { message } else { message.trim_end() };
     let mut words = message.splitn(2, ' ');
     let head = words.next().unwrap_or("");
     let rest = words.next().unwrap_or("");
