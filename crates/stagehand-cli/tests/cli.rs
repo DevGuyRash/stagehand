@@ -641,18 +641,29 @@ fn a_run_that_says_what_it_needs_waits_for_room_above_the_stop_line() {
 #[cfg(unix)]
 #[test]
 fn a_schedule_read_in_no_known_time_zone_does_not_apply() {
-    // Windows over the whole day; with a time zone that cannot be read, the machine's own single slot holds.
+    // Windows over the whole day; with a machine time zone that cannot be read, the machine's own single slot holds.
     let lab = Lab::new(
         "[[schedule]]\nfrom = \"00:00\"\nto = \"12:00\"\nheavy_slots = 2\n[[schedule]]\nfrom = \"12:00\"\nto = \"00:00\"\nheavy_slots = 2\n",
         20.0,
     );
-    let out = lab.cmd().env("TZ", "Nowhere/Bogus").env("STAGEHAND_MACHINE_CPUS", "8").arg("status").output().unwrap();
-    let stdout = text(&out.stdout);
-    assert!(stdout.contains("now: the local time zone cannot be read"), "{stdout}");
+    std::fs::write(lab.path("localtime"), "not a zone file").unwrap();
+    let status = |zone: &Path| {
+        let out = lab
+            .cmd()
+            .env("STAGEHAND_ZONE_FILE", zone)
+            .env("TZ", "Pacific/Kiritimati")
+            .env("STAGEHAND_MACHINE_CPUS", "8")
+            .arg("status")
+            .output()
+            .unwrap();
+        text(&out.stdout)
+    };
+    let stdout = status(&lab.path("localtime"));
+    assert!(stdout.contains("now: the machine's time zone ("), "{stdout}");
     assert!(stdout.contains("so no window applies: the machine's own limits"), "{stdout}");
     assert!(stdout.contains("heavy runs at a time: 1"), "{stdout}");
-    let out = lab.cmd().env("TZ", "UTC").env("STAGEHAND_MACHINE_CPUS", "8").arg("status").output().unwrap();
-    let stdout = text(&out.stdout);
+    // The machine's zone, not the run's TZ, is read: a zone database's UTC file under TZ=Pacific/Kiritimati.
+    let stdout = status(Path::new("/usr/share/zoneinfo/UTC"));
     assert!(stdout.contains(" UTC): in the window "), "{stdout}");
     assert!(stdout.contains("heavy runs at a time: 2"), "{stdout}");
 }
@@ -2598,5 +2609,30 @@ fn session_and_scenario_resolve_the_roster_before_startup() {
     ] {
         let out = lab.run(&["session", "--client", account, "--client", "user", "--evidence", "ev"]);
         assert!(text(&out.stderr).contains(message), "{}", text(&out.stderr));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn every_run_reads_the_schedule_in_the_machines_own_time_zone() {
+    // Runs share the machine's lock and its schedule: one started under another TZ (TZ=UTC, say) must read the window
+    // in the same zone as every other run, or it counts slots by another hour while the others wait on it.
+    let lab = Lab::new(&format!("{QUICK}[[schedule]]\nfrom = \"00:00\"\nto = \"12:00\"\nheavy_slots = 2\n"), 20.0);
+    let zone_under = |tz: Option<&str>| {
+        let mut c = lab.cmd();
+        c.env("STAGEHAND_MACHINE_CPUS", "8").arg("status");
+        if let Some(tz) = tz {
+            c.env("TZ", tz);
+        }
+        let out = c.output().unwrap();
+        let stdout = text(&out.stdout);
+        let line =
+            stdout.lines().find(|l| l.starts_with("now (")).unwrap_or_else(|| panic!("no clock line:\n{stdout}"));
+        // `now (HH:MM ZONE): ...`
+        line["now (HH:MM ".len()..].split_once(')').unwrap().0.to_string()
+    };
+    let machine = zone_under(None);
+    for tz in ["UTC", "Pacific/Kiritimati", "America/St_Johns", ":/nonexistent"] {
+        assert_eq!(zone_under(Some(tz)), machine, "under TZ={tz}");
     }
 }

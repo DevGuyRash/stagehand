@@ -228,8 +228,8 @@ fn minute_of(text: &str) -> Result<u32> {
 
 /// The local time now as the minute of the day and the time zone it was told in, or why it cannot be told (then no
 /// window of the schedule applies: a schedule read in the wrong zone would loosen the limits at the wrong hours). It
-/// is the wall clock of this process's zone (`TZ` on Unix), so on the days the clocks change a window may last an hour
-/// more or less, and one inside the hour skipped is skipped. `$STAGEHAND_CLOCK_FILE`, a file holding a time as
+/// is the wall clock of the machine's own zone (`machine_zone`), the one every run sharing the machine's lock reads,
+/// so on the days the clocks change a window may last an hour more or less, and one inside the hour skipped is skipped. `$STAGEHAND_CLOCK_FILE`, a file holding a time as
 /// `HH:MM`, stands in for the clock while it holds one, to rehearse the schedule (the lab's own tests set it); nothing
 /// else should.
 pub fn local_now() -> std::result::Result<(u32, String), String> {
@@ -239,10 +239,35 @@ pub fn local_now() -> std::result::Result<(u32, String), String> {
     {
         return Ok((minute, "rehearsed".into()));
     }
-    let zone = jiff::tz::TimeZone::try_system().map_err(|e| format!("the local time zone cannot be read: {e}"))?;
+    let zone = machine_zone()?;
     let name = zone.iana_name().unwrap_or("local").to_string();
     let now = jiff::Timestamp::now().to_zoned_datetime(zone);
     Ok((u32::from(now.hour().unsigned_abs()) * 60 + u32::from(now.minute().unsigned_abs()), name))
+}
+
+/// The machine's own time zone, which every run on it shares: on Unix the system's (`/etc/localtime`), never a
+/// process's `TZ`, so a run started under `TZ=UTC` counts slots by the same hour as every other run; where the system
+/// has no such file, and on Windows, the zone the platform gives this process. `$STAGEHAND_ZONE_FILE` stands in for
+/// the system's file, to rehearse it (the lab's own tests set it); nothing else should.
+fn machine_zone() -> std::result::Result<jiff::tz::TimeZone, String> {
+    #[cfg(unix)]
+    {
+        let path =
+            std::env::var_os("STAGEHAND_ZONE_FILE").map_or_else(|| PathBuf::from("/etc/localtime"), PathBuf::from);
+        if let Ok(data) = std::fs::read(&path) {
+            // Its name, where the file is (or links to) one of the zone database's (`.../zoneinfo/Area/City`).
+            let target = std::fs::read_link(&path).unwrap_or_else(|_| path.clone());
+            let target = target.to_string_lossy();
+            let name = target
+                .split_once("zoneinfo/")
+                .map(|(_, name)| name.trim_start_matches("posix/").to_string())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "localtime".into());
+            return jiff::tz::TimeZone::tzif(&name, &data)
+                .map_err(|e| format!("the machine's time zone ({}) cannot be read: {e}", path.display()));
+        }
+    }
+    jiff::tz::TimeZone::try_system().map_err(|e| format!("the local time zone cannot be read: {e}"))
 }
 
 /// The minute of the day now, where the local time can be told.

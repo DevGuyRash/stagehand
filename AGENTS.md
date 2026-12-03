@@ -28,7 +28,7 @@ cargo check --all-targets --target x86_64-pc-windows-gnu
 cargo check --all-targets --target x86_64-apple-darwin
 ```
 
-Build and test on a few CPUs at low priority, one JVM at a time, and start a game session only when `stagehand status` says a heavy run could start. The tests rehearse memory through `$STAGEHAND_AVAILABLE_FILE`, the clock through `$STAGEHAND_CLOCK_FILE` and the machine through `$STAGEHAND_MACHINE_GIB` and `$STAGEHAND_MACHINE_CPUS` rather than reading or pressing on the real ones; expected values come from those stand-ins, worked out by hand.
+Build and test on a few CPUs at low priority, one JVM at a time, and start a game session only when `stagehand status` says a heavy run could start. The tests rehearse memory through `$STAGEHAND_AVAILABLE_FILE`, the clock through `$STAGEHAND_CLOCK_FILE`, the machine's time zone through `$STAGEHAND_ZONE_FILE` and the machine through `$STAGEHAND_MACHINE_GIB` and `$STAGEHAND_MACHINE_CPUS` rather than reading or pressing on the real ones; expected values come from those stand-ins, worked out by hand.
 
 ## Write
 
