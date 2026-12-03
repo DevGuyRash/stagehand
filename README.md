@@ -1,6 +1,6 @@
 # stagehand
 
-stagehand is a shared, Rust-first lab for Project Zomboid (Build 42) mods. It stages the scenes a mod is tested in: the game's own dedicated server and a headless client, fixtures that set up the world, scenarios and their judges, the game's own Kahlua interpreter for unit runs, and the packaging that ships. It keeps every project's lab to the same limits on the machine they share. In-game fixtures stay Lua, because the game runs only Lua; everything around them is Rust.
+stagehand is a shared, Rust-first lab for Project Zomboid (Build 42) mods. It stages the scenes a mod is tested in: the game's own dedicated server with optional clients, fixtures that set up the world, scenarios and their judges, the game's own Kahlua interpreter for unit runs, and the packaging that ships. It keeps every project's lab to the same limits on the machine they share. In-game fixtures stay Lua, because the game runs only Lua; everything around them is Rust.
 
 The design is in [docs/design.md](docs/design.md). Built so far: the machine governor, game discovery, the verifier core, game sessions with the lab's fixture, scenarios, world speed, render levels and the event log. Lint, format and packaging work. Unit runs and hermetic simulations run on [kahlua-rs](https://github.com/DevGuyRash/kahlua-rs), the Rust port of the game's Kahlua: a mod's test files each in a fresh state, and its simulation in seeded rounds on worker threads, with the ratchet, the hunt and fingerprints compared between runs. Game facts are read from the game's own classes, with the engine code a mod relies on fingerprinted. Calibration measures what only play shows from recorded sessions, and conformance says where new sessions fall outside those measurements. Tuning searches the constants a mod declares tunable in its own simulation, and replay plays a session's recorded moments again in it, beside what the game did.
 
@@ -222,7 +222,7 @@ A session starts the game's own dedicated server on loopback with free ports and
   - every guard decision.
   Every process's whole console is also kept as `<source>-full.log`, though the game starts its console anew every few megabytes.
 - `stagehand scenario --evidence <dir> <file.toml>...` plays scenario files in one fresh session. Each step is one of `send`, `console`, `speed`, `wait_s` or an `event` to wait for, judged by `expect` (and `fails`). The run writes `report.json` and `report.md`. See `crates/stagehand/src/scenario.rs` for the format.
-- `stagehand selftest --evidence <dir>` plays the lab's own scenario: every built-in verb on both sides, the world's clock at 1000x, and every render level.
+- `stagehand selftest --evidence <dir>` plays the lab's own scenario with at least one client. It exercises the fixtures on both sides, the world's clock at 1000x, and every render level.
 
 The fixture's verbs (`verbs` lists them on each side; a mod adds its own with `Stagehand.register("verb", fn)` from a fixture mod of its own):
 

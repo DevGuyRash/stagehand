@@ -1029,6 +1029,61 @@ fn a_display_is_required_only_for_clients() {
     assert!(!lab.path("ev").exists());
 }
 
+#[test]
+fn every_scenario_must_address_clients_in_the_resolved_session_before_startup() {
+    let lab = Lab::quick(20.0);
+    std::fs::write(lab.path("world.toml"), "name='world'\n[[step]]\nsend='server ping'\n").unwrap();
+    std::fs::write(lab.path("send.toml"), "name='actor'\n[[step]]\nsend='client ping'\n").unwrap();
+    std::fs::write(lab.path("watch.toml"), "name='watch'\n[[step]]\nevent={kind='beat', source='client1'}\n").unwrap();
+    for (command, clients, files, diagnostic) in [
+        ("selftest", "0", &[][..], "there is no client0 (the session has 0)"),
+        (
+            "scenario",
+            "0",
+            &["world.toml", "send.toml"][..],
+            r#"scenario "actor", step 1: there is no client0 (the session has 0)"#,
+        ),
+        ("scenario", "1", &["watch.toml"][..], r#"scenario "watch", step 1: there is no client1 (the session has 1)"#),
+    ] {
+        let out = lab
+            .cmd()
+            .args([command, "--clients", clients, "--game", "missing", "--evidence", "ev"])
+            .args(files)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains(diagnostic), "{}", text(&out.stderr));
+        assert!(!lab.path("ev").exists());
+    }
+}
+
+#[test]
+fn valid_client_targets_and_literal_event_sources_reach_game_discovery() {
+    let lab = Lab::quick(20.0);
+    let named = concat!(
+        "name='roster'\n[session]\nclients=[{role='user'}, {role='user'}]\n",
+        "[[step]]\nsend='client1 ping'\n",
+        "[[step]]\nevent={kind='beat', source='client1'}\n",
+    );
+    let server = concat!(
+        "name='world'\n[[step]]\nsend='server ping'\n",
+        "[[step]]\nevent={kind='message', source='client01'}\n",
+        "[[step]]\nevent={kind='message', source='client'}\n",
+        "[[step]]\nevent={kind='message', field='side', contains='client1'}\n",
+    );
+    for (name, definition, args) in [("roster", named, &[][..]), ("server", server, &["--clients", "0"][..])] {
+        std::fs::write(lab.path("scenario.toml"), definition).unwrap();
+        let out = lab
+            .cmd()
+            .args(["scenario", "scenario.toml", "--game", "missing", "--attempts", "1", "--evidence", name])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(75), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("no Project Zomboid"), "{}", text(&out.stderr));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_session_never_reuses_an_evidence_folder() {

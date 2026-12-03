@@ -193,7 +193,7 @@ enum Cmd {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
-    /// Play the lab's own scenario: every built-in verb on both sides, the clock at 1000x, and the render levels.
+    /// Play the lab's own scenario with at least one client, including the clock at 1000x and the render levels.
     Selftest {
         #[command(flatten)]
         session: SessionArgs,
@@ -336,7 +336,7 @@ struct SessionArgs {
     /// A mod under test (a folder with 42/mod.info); repeat for more.
     #[arg(long = "mod")]
     mods: Vec<PathBuf>,
-    /// Number of clients (default: the roster length, or one legacy admin). Use 0 for a display-free dedicated server.
+    /// Number of clients (default: the roster length, or one legacy admin). Use 0 with `session` or a server-only `scenario` for a display-free server.
     #[arg(long)]
     clients: Option<u32>,
     /// Read the default roster from [session] in this project's stagehand.toml.
@@ -1026,6 +1026,9 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<
     let attempts = a.attempts.max(1);
     let mut attempt = 1;
     let spec = session_spec(a, scenarios)?;
+    for scenario in scenarios {
+        scenario.check_clients(spec.clients)?;
+    }
     let mut session = loop {
         match start_session(a, &spec) {
             Ok(Ok(s)) => break s,

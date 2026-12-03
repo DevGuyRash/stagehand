@@ -81,9 +81,32 @@ impl Scenario {
         }
         Ok(())
     }
+
+    /// Check the session has the clients this scenario addresses before starting the game.
+    pub fn check_clients(&self, clients: u32) -> Result<()> {
+        for (i, step) in self.steps.iter().enumerate() {
+            step.check_clients(clients).with_context(|| format!("scenario {:?}, step {}", self.name, i + 1))?;
+        }
+        Ok(())
+    }
 }
 
 impl Step {
+    fn check_clients(&self, clients: u32) -> Result<()> {
+        let side = if let Some(send) = &self.send {
+            send.split_once(' ').and_then(|(target, _)| Side::parse(target))
+        } else if let Some(source) = self.event.as_ref().and_then(|wait| wait.source.as_deref()) {
+            // Event sources are literal labels. Only the game's canonical labels identify its processes.
+            Side::parse(source).filter(|side| side.source() == source)
+        } else {
+            None
+        };
+        if let Some(side) = side {
+            side.check_clients(clients)?;
+        }
+        Ok(())
+    }
+
     pub fn label(&self, index: usize) -> String {
         if let Some(name) = &self.name {
             return name.clone();
@@ -185,6 +208,7 @@ fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
         return Ok((true, String::new()));
     }
     if let Some(wait) = &s.event {
+        s.check_clients(session.clients)?;
         let log = session.dir.join("events.jsonl");
         let from = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
         let event = await_event(&log, from, wait, timeout)?;

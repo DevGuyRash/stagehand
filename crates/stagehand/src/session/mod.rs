@@ -133,6 +133,15 @@ impl Side {
         }
         text.strip_prefix("client").and_then(|n| n.parse().ok()).map(Side::Client)
     }
+
+    pub(crate) fn check_clients(self, clients: u32) -> Result<()> {
+        if let Side::Client(n) = self
+            && n >= clients
+        {
+            bail!("there is no client{n} (the session has {clients})");
+        }
+        Ok(())
+    }
 }
 
 /// A side's answer to a command.
@@ -826,11 +835,7 @@ impl Session {
 
     /// Send one command to a side and wait for its answer.
     pub fn send(&mut self, side: Side, line: &str, timeout: Duration) -> Result<Ack> {
-        if let Side::Client(n) = side
-            && n >= self.clients
-        {
-            bail!("there is no client{n} (the session has {})", self.clients);
-        }
+        side.check_clients(self.clients)?;
         let now = events::now_ms() as u64;
         self.seq = (self.seq + 1).max(now);
         let seq = self.seq;
