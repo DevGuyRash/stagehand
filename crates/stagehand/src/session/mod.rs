@@ -149,6 +149,7 @@ impl Side {
 /// A side's answer to a command.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ack {
+    pub seq: u64,
     pub ok: bool,
     pub verb: String,
     pub result: String,
@@ -386,6 +387,7 @@ fn read_line(source: &str, line: &str, log: &EventLog, state: &State) {
             signal.notify_all();
         }
         Said::Event { kind, text } => log.emit(source, &kind, Value::Object(fields(&text))),
+        Said::Observation { kind, fields } => log.emit(source, &kind, Value::Object(fields)),
         Said::Ready(status) => {
             log.emit(source, "ready", json!({ "status": status }));
             if let Ok(mut s) = lock.lock() {
@@ -864,7 +866,7 @@ impl Session {
             self.check_alive()?;
             let asked = line.split_whitespace().next().unwrap_or("");
             match wait_until(&state, Duration::from_secs(1), |s| s.acks.get(&key).filter(|a| a.1 == asked).cloned()) {
-                Ok((ok, verb, result)) => return Ok(Ack { ok, verb, result, round_trip: started.elapsed() }),
+                Ok((ok, verb, result)) => return Ok(Ack { seq, ok, verb, result, round_trip: started.elapsed() }),
                 Err(e) if !e.to_string().contains("timed out") => return Err(e),
                 Err(_) if Instant::now() > deadline => {
                     bail!("{source} did not answer `{line}` within {} s", timeout.as_secs())

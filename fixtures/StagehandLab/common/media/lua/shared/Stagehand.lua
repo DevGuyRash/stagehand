@@ -24,13 +24,41 @@ function S.say(...)
 end
 
 -- An event for the lab's log: a kind and its fields (each value written without spaces).
-function S.event(kind, fields)
-    local parts = { "EV", kind }
+local function fieldText(fields)
+    local parts = {}
     local keys = {}
     for k in pairs(fields or {}) do keys[#keys + 1] = k end
     table.sort(keys)
     for _, k in ipairs(keys) do parts[#parts + 1] = k .. "=" .. (clean(fields[k]):gsub("%s", "_")) end
-    S.say(table.concat(parts, " "))
+    return table.concat(parts, " ")
+end
+
+function S.event(kind, fields)
+    S.say("EV", kind, fieldText(fields))
+end
+
+-- Counts this side's OnTick deliveries. Paused command polling does not advance it.
+S.update = 0
+Events.OnTick.Add(function() S.update = S.update + 1 end)
+
+-- Keep the account verbatim after the tab. The older EV fields deliberately normalize whitespace.
+function S.observation(kind, p, fields, seq)
+    local id = seq or S.current
+    if not id then error("an observation outside a command needs its sequence number") end
+    S.say("OBS", id, S.update, getGameTime():getWorldAgeHours(), kind,
+        fieldText(fields) .. (p and "\t" .. p:getUsername() or ""))
+end
+
+function S.itemState(p, fullType)
+    return { item = fullType, count = p:getInventory():getItemCountRecurse(fullType),
+        hunger = p:getStats():get(CharacterStat.HUNGER) }
+end
+
+-- The rest of the command after --to is the account, including interior whitespace.
+function S.target(rest)
+    local spec, name = rest:match("^(.-)%s+%-%-to%s(.+)$")
+    if not name and rest:match("%s%-%-to%s*$") then error("missing username after --to") end
+    return spec or rest, name
 end
 
 function S.register(verb, fn, help)
@@ -43,13 +71,18 @@ function S.answer(seq, ok, verb, result)
     S.say("ACK", seq, ok and "ok" or "fail", verb, result)
 end
 
+function S.words(rest)
+    local args = {}
+    for word in rest:gmatch("%S+") do args[#args + 1] = word end
+    return args
+end
+
 function S.execute(line)
     local seq, verb, rest = line:match("^(%d+)%s+(%S+)%s*(.*)$")
     seq = tonumber(seq)
     if not seq or seq <= S.lastSeq then return end
     S.lastSeq = seq
-    local args = {}
-    for word in rest:gmatch("%S+") do args[#args + 1] = word end
+    local args = S.words(rest)
     local entry = S.verbs[verb]
     local ok, result
     S.current = seq
@@ -130,6 +163,17 @@ S.register("clock", function()
     return string.format("hour=%.3f multiplier=%.3f true=%.3f fps=%s", t:getTimeOfDay(), t:getMultiplier(),
         t:getTrueMultiplier(), tostring(S.fps()))
 end, "the game's clock and speed")
+
+-- observe <fullType> [--to username]: inventory and hunger on the side asked.
+S.register("observe", function(_, rest)
+    local fullType, name = S.target(rest)
+    if not fullType:match("^%S+$") then error('observe <fullType> [--to username]') end
+    local p = S.player(nil, name)
+    if not p or p:isDead() or (name and p:getUsername() ~= name) then error("no matching live player") end
+    local fields = S.itemState(p, fullType)
+    S.observation("player-state", p, fields)
+    return fieldText(fields)
+end, "observe a survivor's inventory count and hunger")
 
 -- A heartbeat for the lab's log: the clock and frame rate every five seconds of real time.
 local nextBeat = 0

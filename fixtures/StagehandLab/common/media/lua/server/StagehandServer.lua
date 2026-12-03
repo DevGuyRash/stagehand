@@ -6,14 +6,14 @@ if not isServer() then return end
 local S = Stagehand
 
 -- The first living online player (after a death and respawn the list can still hold the dead one), or player N.
-local function player(n)
+local function player(n, name)
     local players = getOnlinePlayers()
     if not players then return nil end
     local alive = 0
     for i = 0, players:size() - 1 do
         local p = players:get(i)
         if p and not p:isDead() then
-            if alive == (n or 0) then return p end
+            if (name and p:getUsername() == name) or (not name and alive == (n or 0)) then return p end
             alive = alive + 1
         end
     end
@@ -140,8 +140,10 @@ end, "heal the first player fully")
 
 -- stat <NAME> [value]: read or set one of the game's character stats (CharacterStat: HUNGER, THIRST, FATIGUE,
 -- ENDURANCE, BOREDOM, STRESS, PANIC, ...), which the server owns.
-S.register("stat", function(a)
-    local p = need(player())
+S.register("stat", function(_, rest)
+    local spec, name = S.target(rest)
+    local a = S.words(spec)
+    local p = need(player(nil, name))
     local name = tostring(a[1] or ""):upper()
     local stat = CharacterStat[name]
     if not stat then error("no CharacterStat " .. name) end
@@ -172,15 +174,24 @@ end, "hurt a body part")
 -- Items --------------------------------------------------------------------------------------------
 
 -- give <fullType> [count] [condition]: items made on the server (inventories are its) and sent to the client.
-S.register("give", function(a)
-    local p = need(player())
+S.register("give", function(_, rest)
+    local spec, name = S.target(rest)
+    local a = S.words(spec)
+    local p = need(player(nil, name))
     local count = tonumber(a[2] or 1)
+    local itemId
     for _ = 1, count do
         local item = instanceItem(a[1])
         if not item then error("no item " .. tostring(a[1])) end
         if a[3] then item:setCondition(tonumber(a[3])) end
         p:getInventory():AddItem(item)
         sendAddItemToContainer(p:getInventory(), item)
+        if name and count == 1 then itemId = item:getID() end
+    end
+    if name then
+        local fields = S.itemState(p, a[1])
+        fields.item_id = itemId
+        S.observation("given", p, fields)
     end
     return string.format("%s x%d weight=%.1f", a[1], count, p:getInventoryWeight())
 end, "give the first player items")
