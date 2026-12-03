@@ -997,6 +997,40 @@ fn a_malformed_scenario_is_refused_before_any_game_starts() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_display_is_required_only_for_clients() {
+    let lab = Lab::quick(20.0);
+    let game = fake_game(&lab.path("game"));
+    let bin = lab.path("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).unwrap();
+    let refusal = |clients: &str| {
+        let out = lab
+            .cmd()
+            .env("HOME", lab.dir.path())
+            .env("PATH", &bin)
+            .env_remove("DISPLAY")
+            .args(["session", "--game"])
+            .arg(&game)
+            .args(["--evidence", "ev", "--clients", clients, "--no-wait"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        text(&out.stderr)
+    };
+
+    // This private home has no terms acceptance. With no clients, that is the first missing prerequisite.
+    let error = refusal("0");
+    assert!(error.contains("read ~/Zomboid/options.ini"), "{error}");
+    let error = refusal("1");
+    assert!(error.contains("Xvfb is needed"), "{error}");
+    std::os::unix::fs::symlink("/bin/true", bin.join("Xvfb")).unwrap();
+    let error = refusal("1");
+    assert!(error.contains("xdotool is needed"), "{error}");
+    assert!(!lab.path("ev").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_session_never_reuses_an_evidence_folder() {
     let lab = Lab::quick(20.0);
     let game = fake_game(&lab.path("game"));

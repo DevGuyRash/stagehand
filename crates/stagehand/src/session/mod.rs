@@ -504,17 +504,19 @@ impl Session {
             bail!("evidence folder already exists: {}", dir.display());
         }
         if !cfg!(target_os = "linux") {
-            bail!("game sessions need Linux for now (a private X display per client)");
+            bail!("game sessions need Linux for now");
         }
-        for tool in ["Xvfb", "xdotool"] {
-            if Command::new("sh")
-                .args(["-c", &format!("command -v {tool}")])
-                .stdout(Stdio::null())
-                .status()
-                .map(|s| !s.success())
-                .unwrap_or(true)
-            {
-                bail!("{tool} is needed for game sessions");
+        if spec.clients > 0 {
+            for tool in ["Xvfb", "xdotool"] {
+                if Command::new("sh")
+                    .args(["-c", &format!("command -v {tool}")])
+                    .stdout(Stdio::null())
+                    .status()
+                    .map(|s| !s.success())
+                    .unwrap_or(true)
+                {
+                    bail!("{tool} is needed for game sessions with clients");
+                }
             }
         }
         let terms = accepted_terms()?;

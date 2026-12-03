@@ -336,7 +336,7 @@ struct SessionArgs {
     /// A mod under test (a folder with 42/mod.info); repeat for more.
     #[arg(long = "mod")]
     mods: Vec<PathBuf>,
-    /// Number of clients (default: the roster length, or one legacy admin).
+    /// Number of clients (default: the roster length, or one legacy admin). Use 0 for a display-free dedicated server.
     #[arg(long)]
     clients: Option<u32>,
     /// Read the default roster from [session] in this project's stagehand.toml.
