@@ -1058,6 +1058,38 @@ fn every_scenario_must_address_clients_in_the_resolved_session_before_startup() 
 }
 
 #[test]
+fn a_reset_must_check_its_work_in_the_requested_session() {
+    let lab = Lab::quick(20.0);
+    std::fs::write(lab.path("case.toml"), "name='case'\n[[step]]\nsend='server ping'").unwrap();
+    for (steps, message) in [
+        ("", "must end with a fixture command"),
+        ("[[step]]\nconsole='save'", "must end with a fixture command"),
+        ("[[step]]\nsend='client ping'\nexpect='pong'", "there is no client0"),
+        ("[[step]]\nsend='server ping'\ntimeout_s=-1.0", "timeout_s must be a finite, nonnegative duration"),
+        ("[[step]]\nwait_s=nan", "wait_s must be a finite, nonnegative duration"),
+        ("[[step]]\nsend='server ping'\ntimeout_s=inf", "timeout_s must be a finite, nonnegative duration"),
+        ("[[step]]\nwait_s=1.0e300", "wait_s must be a finite, nonnegative duration"),
+    ] {
+        std::fs::write(lab.path("reset.toml"), format!("name='reset'\n{steps}")).unwrap();
+        let out = lab.run(&[
+            "scenario",
+            "--clients",
+            "0",
+            "--game",
+            "missing",
+            "--evidence",
+            "ev",
+            "--reset",
+            "reset.toml",
+            "case.toml",
+        ]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains(message), "{}", text(&out.stderr));
+        assert!(!lab.path("ev").exists());
+    }
+}
+
+#[test]
 fn valid_client_targets_and_literal_event_sources_reach_game_discovery() {
     let lab = Lab::quick(20.0);
     let named = concat!(

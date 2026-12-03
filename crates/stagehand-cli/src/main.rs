@@ -3,7 +3,7 @@
 mod replay;
 mod tune;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use stagehand::machine::{self, Config, Limits, Outcome, Wait, guard, lock, memory};
 use std::path::PathBuf;
@@ -190,6 +190,9 @@ enum Cmd {
     Scenario {
         #[command(flatten)]
         session: SessionArgs,
+        /// Run this reset scenario and check its postconditions before every file, including the first.
+        #[arg(long, value_name = "FILE")]
+        reset: Option<PathBuf>,
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
@@ -468,11 +471,20 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Log { evidence, kind, source, follow, json } => log(&evidence, &kind, source.as_deref(), follow, json),
-        Cmd::Scenario { session, files } => {
+        Cmd::Scenario { session, reset, files } => {
+            let reset = reset.as_deref().map(stagehand::scenario::Scenario::read).transpose()?;
+            if let Some(reset) = &reset {
+                let last = reset.steps.last();
+                anyhow::ensure!(
+                    last.is_some_and(|s| s.send.is_some() || s.event.is_some() || s.speed.is_some()),
+                    "reset scenario {:?} must end with a fixture command, an event check, or a verified speed",
+                    reset.name
+                );
+            }
             let scenarios = files.iter().map(|f| stagehand::scenario::Scenario::read(f)).collect::<Result<Vec<_>>>()?;
-            play(&session, &scenarios)
+            play(&session, &scenarios, reset)
         }
-        Cmd::Selftest { session } => play(&session, &[stagehand::scenario::selftest()]),
+        Cmd::Selftest { session } => play(&session, &[stagehand::scenario::selftest()], None),
         Cmd::Tune(args) => tune::run(args),
         Cmd::Sim { sim: args } => sim(&args),
         Cmd::Replay(args) => replay::run(args),
@@ -938,7 +950,10 @@ fn parse_client(s: &str) -> Result<stagehand::session::Client> {
     Ok(stagehand::session::Client { role: role.to_owned(), username })
 }
 
-fn session_spec(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<stagehand::session::Spec> {
+fn session_spec<'a>(
+    a: &SessionArgs,
+    scenarios: impl IntoIterator<Item = &'a stagehand::scenario::Scenario>,
+) -> Result<stagehand::session::Spec> {
     let (w, h) = a.window.split_once('x').ok_or_else(|| anyhow::anyhow!("--window is WIDTHxHEIGHT"))?;
     let mut server_ini = Vec::new();
     for kv in &a.server_ini {
@@ -955,7 +970,7 @@ fn session_spec(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) ->
         let accounts = |r: &stagehand::session::Roster| {
             r.clients.iter().enumerate().map(|(n, c)| (c.username(n), c.role.clone())).collect::<Vec<_>>()
         };
-        let mut requested = scenarios.iter().filter_map(|s| s.session.as_ref()).filter(|r| !r.clients.is_empty());
+        let mut requested = scenarios.into_iter().filter_map(|s| s.session.as_ref()).filter(|r| !r.clients.is_empty());
         let scenario = requested.next();
         if let Some(first) = scenario
             && requested.any(|other| accounts(other) != accounts(first))
@@ -1021,14 +1036,19 @@ fn start_session(
 
 /// Play scenarios in one fresh session and write the report beside its log: 0 all passed, 1 one failed, 75 the
 /// machine had no room or its guard stopped the run.
-fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<i32> {
+fn play(
+    a: &SessionArgs,
+    scenarios: &[stagehand::scenario::Scenario],
+    mut reset: Option<stagehand::scenario::Scenario>,
+) -> Result<i32> {
     use stagehand::verify::{Report, Status};
     let mut report = Report::new();
     let started = std::time::Instant::now();
     let attempts = a.attempts.max(1);
     let mut attempt = 1;
-    let spec = session_spec(a, scenarios)?;
-    for scenario in scenarios {
+    let planned = reset.iter().chain(scenarios);
+    let spec = session_spec(a, planned.clone())?;
+    for scenario in planned {
         scenario.check_clients(spec.clients)?;
     }
     let mut evidence = stagehand::session::Evidence::new(&a.evidence)?;
@@ -1082,16 +1102,45 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<
         seconds: started.elapsed().as_secs_f64(),
         log: Some(session.dir.join("events.jsonl")),
     });
-    for scenario in scenarios {
-        for check in stagehand::scenario::run(&mut session, scenario) {
+    let reset_name = reset.as_ref().map(|r| r.name.clone()).unwrap_or_default();
+    let mut run = |scenario: &stagehand::scenario::Scenario| -> Result<Status> {
+        let checks = stagehand::scenario::run(&mut session, scenario);
+        let status = checks.first().context("a scenario must report its outcome")?.status;
+        for check in checks {
             eprintln!("{:<8} {} {}", check.status.word(), check.name, check.detail);
             report.checks.push(check);
             report.write(&session.dir)?;
         }
+        Ok(status)
+    };
+    let mut blocked = None;
+    for (i, scenario) in scenarios.iter().enumerate() {
+        if let Some(reset) = &mut reset {
+            reset.name = format!("{reset_name} before case {} ({})", i + 1, scenario.name);
+            if run(reset)? != Status::Passed {
+                blocked = Some((i, format!("reset did not pass: {}", reset.name)));
+                break;
+            }
+        }
+        if run(scenario)? == Status::Stopped && reset.is_some() {
+            blocked = Some((i + 1, format!("session stopped during {}", scenario.name)));
+            break;
+        }
     }
     let dir = session.dir.clone();
-    drop(session);
+    if let Some((first, why)) = blocked {
+        for skipped in &scenarios[first..] {
+            report.checks.push(stagehand::verify::Check {
+                name: skipped.name.clone(),
+                status: Status::NotRun,
+                detail: why.clone(),
+                seconds: 0.0,
+                log: Some(dir.join("events.jsonl")),
+            });
+        }
+    }
     report.write(&dir)?;
+    drop(session);
     eprintln!("stagehand: report in {}", dir.join("report.md").display());
     Ok(if report.passed() {
         0

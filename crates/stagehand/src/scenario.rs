@@ -78,6 +78,7 @@ impl Scenario {
             if kinds.iter().filter(|k| **k).count() != 1 {
                 bail!("step {} must be exactly one of send, console, speed, wait_s or event", i + 1);
             }
+            s.durations().with_context(|| format!("step {}", i + 1))?;
         }
         Ok(())
     }
@@ -92,6 +93,19 @@ impl Scenario {
 }
 
 impl Step {
+    fn durations(&self) -> Result<(Duration, Option<Duration>)> {
+        let duration = |field: &str, seconds| -> Result<Duration> {
+            let value = Duration::try_from_secs_f64(seconds)
+                .with_context(|| format!("{field} must be a finite, nonnegative duration"))?;
+            Instant::now().checked_add(value).with_context(|| format!("{field} exceeds the clock's range"))?;
+            Ok(value)
+        };
+        Ok((
+            duration("timeout_s", self.timeout_s.unwrap_or(60.0))?,
+            self.wait_s.map(|v| duration("wait_s", v)).transpose()?,
+        ))
+    }
+
     fn check_clients(&self, clients: u32) -> Result<()> {
         let side = if let Some(send) = &self.send {
             send.split_once(' ').and_then(|(target, _)| Side::parse(target))
@@ -154,10 +168,13 @@ fn matches(event: &Value, wait: &EventWait) -> bool {
 }
 
 /// Wait until an event of the session's log written after byte `from` matches `wait`.
-fn await_event(log: &Path, from: u64, wait: &EventWait, timeout: Duration) -> Result<Value> {
-    let deadline = Instant::now() + timeout;
+fn await_event(session: &mut Session, wait: &EventWait, timeout: Duration) -> Result<Value> {
+    let log = session.dir.join("events.jsonl");
+    let from = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+    let deadline = Instant::now().checked_add(timeout).context("event timeout exceeds the clock's range")?;
     loop {
-        let text = std::fs::read(log).unwrap_or_default();
+        session.health()?;
+        let text = std::fs::read(&log).unwrap_or_default();
         let text = String::from_utf8_lossy(&text[(from as usize).min(text.len())..]).into_owned();
         for line in text.lines() {
             if let Ok(event) = serde_json::from_str::<Value>(line)
@@ -174,7 +191,7 @@ fn await_event(log: &Path, from: u64, wait: &EventWait, timeout: Duration) -> Re
 }
 
 fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
-    let timeout = Duration::from_secs_f64(s.timeout_s.unwrap_or(60.0));
+    let (timeout, wait_duration) = s.durations()?;
     if let Some(send) = &s.send {
         let (target, line) = send.split_once(' ').context("send is `<target> <line>`")?;
         let side = Side::parse(target).with_context(|| format!("no target `{target}` (server, client<N>)"))?;
@@ -203,15 +220,20 @@ fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
         let near = reported.is_some_and(|r| r >= n as f64 / 2.0 && r <= n as f64 * 2.0);
         return Ok((ack.ok && near, ack.result));
     }
-    if let Some(w) = s.wait_s {
-        std::thread::sleep(Duration::from_secs_f64(w));
-        return Ok((true, String::new()));
+    if let Some(wait) = wait_duration {
+        let deadline = Instant::now().checked_add(wait).context("wait_s exceeds the clock's range")?;
+        loop {
+            session.health()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok((true, String::new()));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(200)));
+        }
     }
     if let Some(wait) = &s.event {
         s.check_clients(session.clients)?;
-        let log = session.dir.join("events.jsonl");
-        let from = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-        let event = await_event(&log, from, wait, timeout)?;
+        let event = await_event(session, wait, timeout)?;
         return Ok((true, event.to_string()));
     }
     bail!("an empty step")
