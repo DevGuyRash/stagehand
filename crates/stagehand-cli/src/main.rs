@@ -920,8 +920,8 @@ fn status(profile: Option<&str>) -> Result<i32> {
     }
     if now.locks.idle_s > 0 {
         println!(
-            "idle sessions: a session with no request for {} min gives up its slot when another project waits",
-            now.locks.idle_s / 60
+            "idle sessions: a session with no request for {} gives up its slot when another project waits",
+            stagehand::session::span(now.locks.idle_s)
         );
     }
     for (name, p) in &machine.profiles {

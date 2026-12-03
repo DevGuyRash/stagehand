@@ -1121,12 +1121,21 @@ impl IdleWatch {
 /// Why a session quiet for `idle` gives up its slot to `next`.
 fn idle_stop(idle: Duration, next: &machine::queue::Waiter) -> String {
     format!(
-        "idle: no request for {} min while pid {} ({}) of {} waited for a slot",
-        idle.as_secs() / 60,
+        "idle: no request for {} while pid {} ({}) of {} waited for a slot",
+        span(idle.as_secs()),
         next.pid,
         next.program,
         next.project.name
     )
+}
+
+/// A length of time as people say it: seconds up to two minutes, then minutes (and the seconds left over, if any).
+pub fn span(secs: u64) -> String {
+    match (secs / 60, secs % 60) {
+        _ if secs < 120 => format!("{secs} s"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m} min {s} s"),
+    }
 }
 
 fn write_answer(request: &Path, ok: bool, result: &str) {
@@ -1342,6 +1351,17 @@ pub fn stop_recorded(dir: &Path) -> Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_time_reads_as_it_is_set() {
+        // A short idle time is never shown as "0 min".
+        assert_eq!(span(8), "8 s");
+        assert_eq!(span(20), "20 s");
+        assert_eq!(span(119), "119 s");
+        assert_eq!(span(120), "2 min");
+        assert_eq!(span(1800), "30 min");
+        assert_eq!(span(1830), "30 min 30 s");
+    }
 
     #[test]
     fn a_request_to_a_closed_session_is_refused_at_once_not_left_to_time_out() {

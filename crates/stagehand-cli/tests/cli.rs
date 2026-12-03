@@ -824,6 +824,14 @@ fn a_lock_file_of_another_tool_is_no_longer_named_in_the_machines_file() {
 }
 
 #[test]
+fn status_gives_the_idle_time_as_it_is_set() {
+    let lab = Lab::quick(20.0);
+    assert!(lab.status_on(8).contains("a session with no request for 30 min gives up its slot"));
+    std::fs::write(lab.path("machine.toml"), format!("{QUICK}[locks]\nidle_s = 20\n")).unwrap();
+    assert!(lab.status_on(8).contains("a session with no request for 20 s gives up its slot"));
+}
+
+#[test]
 fn a_bad_configuration_is_refused_with_its_reason() {
     // Above the machine's 16, where heavy runs start.
     let lab = Lab::new("[memory]\nstop_below_gib = 17\n", 20.0);
