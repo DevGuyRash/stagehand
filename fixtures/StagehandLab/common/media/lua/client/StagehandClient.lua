@@ -156,8 +156,8 @@ S.register("status", function() return S.status() end, "where the survivor is an
 -- tp <x> <y> [z]: move the survivor there, and answer once the square it stands on is loaded.
 local arriving = {}
 S.register("tp", function(args)
-    local x, y, z = tonumber(args[1]), tonumber(args[2]), tonumber(args[3] or 0)
-    if not (x and y and z) then error("tp <x> <y> [z]") end
+    local usage = "tp <x> <y> [z]"
+    local x, y, z = S.number(args, 1, nil, usage), S.number(args, 2, nil, usage), S.number(args, 3, 0, usage, true)
     player():teleportTo(x, y, z)
     arriving[#arriving + 1] = { seq = S.current, x = x, y = y, z = z, until_ = S.wallMs() + 60000 }
     return S.LATER
@@ -220,7 +220,7 @@ end
 S.register("busy", function(args)
     local p = player()
     ISTimedActionQueue.clear(p)
-    ISTimedActionQueue.add(StagehandBusyAction:new(p, tonumber(args[1] or 100000)))
+    ISTimedActionQueue.add(StagehandBusyAction:new(p, S.number(args, 1, 100000, "busy [ticks]")))
     return "busy"
 end, "start a long stationary action")
 
@@ -291,7 +291,7 @@ end
 
 local function climbIn(p, car, seat)
     local outside = car:getPassengerPosition(seat, "outside")
-    if not outside then error("no seat " .. seat) end
+    if not outside then error("no seat " .. tostring(seat)) end
     local at = car:getWorldPos(outside:getOffset(), Vector3f.new())
     p:setX(at:x()); p:setY(at:y()); p:setLastX(at:x()); p:setLastY(at:y())
     ISTimedActionQueue.clear(p)
@@ -304,7 +304,7 @@ end
 -- has only just made reaches the client a moment later: it is looked for each tick for up to fifteen seconds.
 local boarding = {}
 S.register("enter", function(args)
-    local seat = tonumber(args[1] or 1)
+    local seat = S.number(args, 1, 1, "enter [seat]", true)
     local car = nearestVehicle(player())
     if car then return climbIn(player(), car, seat) end
     boarding[#boarding + 1] = { seq = S.current, seat = seat, until_ = S.wallMs() + 15000 }
@@ -329,7 +329,7 @@ end)
 -- terrain [radius]: what lies about the survivor (for finding places to stage).
 S.register("terrain", function(args)
     local p = player()
-    local r = tonumber(args[1] or 10)
+    local r = S.number(args, 1, 10, "terrain [radius]", true)
     local cx, cy, cz = math.floor(p:getX()), math.floor(p:getY()), math.floor(p:getZ())
     local total, trees, bushes, inside, loaded = 0, 0, 0, 0, 0
     for dy = -r, r do

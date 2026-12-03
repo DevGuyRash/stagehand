@@ -99,9 +99,9 @@ end
 -- spawn <dx> <dy> <count> [shambler|fast|sprinter|crawler] [spread] [dz]: zombies at an offset from the first player.
 S.register("spawn", function(a)
     local p = need(player())
-    local dx, dy, count = tonumber(a[1]), tonumber(a[2]), tonumber(a[3] or 1)
-    local kind, spread, dz = a[4] or "shambler", tonumber(a[5] or 0), tonumber(a[6] or 0)
-    if not (dx and dy and count) then error("spawn <dx> <dy> <count> [kind] [spread] [dz]") end
+    local usage = "spawn <dx> <dy> <count> [kind] [spread] [dz]"
+    local dx, dy, count = S.number(a, 1, nil, usage), S.number(a, 2, nil, usage), S.number(a, 3, 1, usage, true)
+    local kind, spread, dz = a[4] or "shambler", S.number(a, 5, 0, usage), S.number(a, 6, 0, usage, true)
     local crawler = kind == "crawler"
     local floor = math.floor(p:getZ()) + dz
     local placed = 0
@@ -123,7 +123,7 @@ end, "zombies at an offset from the first player")
 -- clear [radius]: every zombie within radius of the first player (every zombie, with no player).
 S.register("clear", function(a)
     local p = player()
-    local radius = tonumber(a[1] or 200)
+    local radius = S.number(a, 1, 200, "clear [radius]")
     local list = getCell():getZombieList()
     local removed = 0
     for i = list:size() - 1, 0, -1 do
@@ -156,7 +156,7 @@ S.register("stat", function(a)
     local name = tostring(a[1] or ""):upper()
     local stat = CharacterStat[name]
     if not stat then error("no CharacterStat " .. name) end
-    if a[2] then p:getStats():set(stat, tonumber(a[2])) end
+    if a[2] then p:getStats():set(stat, S.number(a, 2, nil, "stat <NAME> [value]")) end
     return name .. "=" .. tostring(p:getStats():get(stat))
 end, "read or set a character stat")
 
@@ -166,7 +166,7 @@ S.register("injure", function(a)
     local p = need(player())
     local part = p:getBodyDamage():getBodyPart(BodyPartType[a[1]])
     if not part then error("no BodyPartType " .. tostring(a[1])) end
-    local k, v = a[2], tonumber(a[3])
+    local k, v = a[2], a[3] and S.number(a, 3, nil, "injure <BodyPartType> <injury> [value]")
     if k == "fracture" then part:setFractureTime(v or 25)
     elseif k == "splint" then
         if part:getFractureTime() <= 0 then part:setFractureTime(25) end
@@ -185,11 +185,13 @@ end, "hurt a body part")
 -- give <fullType> [count] [condition]: items made on the server (inventories are its) and sent to the client.
 S.register("give", function(a)
     local p = need(player())
-    local count = tonumber(a[2] or 1)
+    local usage = "give <fullType> [count] [condition]"
+    local count = S.number(a, 2, 1, usage, true)
+    local condition = a[3] and S.number(a, 3, nil, usage, true)
     for _ = 1, count do
         local item = instanceItem(a[1])
         if not item then error("no item " .. tostring(a[1])) end
-        if a[3] then item:setCondition(tonumber(a[3])) end
+        if condition then item:setCondition(condition) end
         p:getInventory():AddItem(item)
         sendAddItemToContainer(p:getInventory(), item)
     end
@@ -217,12 +219,18 @@ local function objectAt(x, y, z, test)
     return nil, sq
 end
 
+-- The square <x> <y> <z> a verb was given, as three whole numbers.
+local function square(a, usage)
+    return S.number(a, 1, nil, usage, true), S.number(a, 2, nil, usage, true), S.number(a, 3, nil, usage, true)
+end
+
 local function isDoor(o) return instanceof(o, "IsoDoor") or (instanceof(o, "IsoThumpable") and o:isDoor()) end
 local function isWindow(o) return instanceof(o, "IsoWindow") end
 
 -- door <x> <y> <z> <open|shut|lock>: the door there opened, shut or shut and locked, by its own toggle and lock.
 S.register("door", function(a)
-    local d = objectAt(tonumber(a[1]), tonumber(a[2]), tonumber(a[3]), isDoor)
+    local x, y, z = square(a, "door <x> <y> <z> <open|shut|lock>")
+    local d = objectAt(x, y, z, isDoor)
     if not d then error("no door") end
     local want = a[4] or "shut"
     if (want == "open") ~= d:IsOpen() then d:ToggleDoor(player()) end
@@ -232,7 +240,8 @@ end, "open, shut or lock a door")
 
 -- window <x> <y> <z> <open|shut>: the window there opened or shut.
 S.register("window", function(a)
-    local w = objectAt(tonumber(a[1]), tonumber(a[2]), tonumber(a[3]), isWindow)
+    local x, y, z = square(a, "window <x> <y> <z> <open|shut>")
+    local w = objectAt(x, y, z, isWindow)
     if not w then error("no window") end
     if ((a[4] or "shut") == "open") ~= w:IsOpen() then w:ToggleWindow(player()) end
     return "open=" .. tostring(w:IsOpen()) .. " smashed=" .. tostring(w:isSmashed())
@@ -240,7 +249,8 @@ end, "open or shut a window")
 
 -- rope <x> <y> <z> [off]: a sheet rope hung from the window there (opened first), or taken down.
 S.register("rope", function(a)
-    local w = objectAt(tonumber(a[1]), tonumber(a[2]), tonumber(a[3]), isWindow)
+    local x, y, z = square(a, "rope <x> <y> <z> [off]")
+    local w = objectAt(x, y, z, isWindow)
     if not w then error("no window") end
     if a[4] == "off" then return "removed=" .. tostring(w:haveSheetRope() and w:removeSheetRope(player())) end
     if w:haveSheetRope() then return "already" end
@@ -250,7 +260,7 @@ end, "hang or take down a sheet rope")
 
 -- alarm <x> <y> <z>: the alarm of the building there goes off, as when an alarmed house is broken into.
 S.register("alarm", function(a)
-    local sq = getCell():getGridSquare(tonumber(a[1]), tonumber(a[2]), tonumber(a[3]))
+    local sq = getCell():getGridSquare(square(a, "alarm <x> <y> <z>"))
     local room = sq and sq:getRoom()
     if not room then error("no room") end
     local def = room:getRoomDef()
@@ -278,7 +288,7 @@ S.register("car", function(a)
     if not car then error("no vehicle " .. tostring(a[5] or "Base.CarNormal")) end
     S.cars[1] = car
     car:repair()
-    local door = car:getPassengerDoor(tonumber(a[4] or 1))
+    local door = car:getPassengerDoor(S.number(a, 4, 1, "car <dx> <dy> [door|window] [seat] [script]", true))
     if a[3] == "door" and door then
         door:getDoor():setOpen(true)
         car:transmitPartDoor(door)

@@ -2724,3 +2724,23 @@ fn a_fixed_tick_and_a_single_player_game_are_refused_where_they_cannot_be_played
     assert!(!text(&out.stderr).contains("roster"), "{}", text(&out.stderr));
     assert!(!text(&out.stderr).contains("single-player session has"), "{}", text(&out.stderr));
 }
+
+#[test]
+fn an_option_of_sends_own_after_the_target_is_refused_rather_than_sent_as_part_of_the_command() {
+    let lab = Lab::quick(20.0);
+    // Refused before any session is looked for (there is none here), naming the word and where options go.
+    for word in ["--timeout", "--timeout=60", "--evidence", "--evidence=ev"] {
+        let out = lab.cmd().args(["send", "--evidence", "ev", "client0", "enter", word, "60"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{word}: {}", text(&out.stderr));
+        let said = text(&out.stderr);
+        assert!(said.contains(&format!("`{word}` after the target")), "{word}: {said}");
+        assert!(said.contains("put send's options before the target"), "{word}: {said}");
+    }
+    // Before the target they are send's own, and a word that only contains one (a quoted chunk) is the command's.
+    let out = lab
+        .cmd()
+        .args(["send", "--timeout", "1", "--evidence", "ev", "client0", "lua", "return 1 --timeout"])
+        .output()
+        .unwrap();
+    assert!(text(&out.stderr).contains("no session in"), "{}", text(&out.stderr));
+}

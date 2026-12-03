@@ -154,7 +154,9 @@ enum Cmd {
         session: SessionArgs,
     },
     /// Send one command to a running session: `server <verb> ...`, `client<N> <verb> ...`, `console <admin command>`,
-    /// or `lab speed <N>` / `lab status`. Prints its answer; exits 1 if the answer is a failure.
+    /// or `lab speed <N>` / `lab status`. Everything after the target is the command (it may run over several lines,
+    /// such as a chunk for `lua`), so send's own options go before the target. Prints its answer; exits 1 if the answer
+    /// is a failure.
     Send {
         #[arg(long)]
         evidence: PathBuf,
@@ -456,6 +458,16 @@ fn run(cli: Cli) -> Result<i32> {
             }
         }
         Cmd::Send { evidence, target, line, timeout } => {
+            // Everything after the target is the command, so an option of send's own written there would reach the
+            // fixture as part of it.
+            if let Some(word) = line.iter().find(|w| {
+                ["--evidence", "--timeout"].iter().any(|o| w.as_str() == *o || w.starts_with(&format!("{o}=")))
+            }) {
+                anyhow::bail!(
+                    "`{word}` after the target would be sent as part of the command: put send's options before the \
+                     target (stagehand send --evidence E --timeout 60 {target} ...)"
+                );
+            }
             let (ok, result) =
                 stagehand::session::request(&evidence, &target, &line.join(" "), Duration::from_secs(timeout))?;
             println!("{} {result}", if ok { "ok" } else { "fail" });

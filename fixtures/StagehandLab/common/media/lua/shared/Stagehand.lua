@@ -1,8 +1,9 @@
 -- stagehand's lab fixture: the command channel and the verb registry, on the server and on every client.
 -- Development only: loaded into the lab's disposable sessions, never shipped with any mod.
 --
--- The lab writes one command at a time to Lua/stagehand-cmd.txt in this side's cache ("<seq> <verb> <rest>"); the
--- fixture runs each one once, in order of its sequence number, and answers on the console:
+-- The lab writes one command at a time to Lua/stagehand-cmd.txt in this side's cache ("<seq> <verb> <rest>", where
+-- the rest may run over several lines, such as a chunk for `lua`); the fixture runs each one once, in order of its
+-- sequence number, and answers on the console:
 --   [STAGEHAND] ACK <seq> ok|fail <verb> <result>
 --   [STAGEHAND] EV <kind> key=value ...        (an event for the lab's log)
 -- A mod adds verbs of its own from a fixture of its own: Stagehand.register("verb", function(args, rest) ... end).
@@ -39,6 +40,21 @@ function S.event(kind, fields)
     table.sort(keys)
     for _, k in ipairs(keys) do parts[#parts + 1] = k .. "=" .. (clean(fields[k]):gsub("%s", "_")) end
     S.say(table.concat(parts, " "))
+end
+
+-- The number a verb was given at args[i], or `default` where it was given none (none and no default: refused). A word
+-- that is not a number (whole, with `whole`) is refused with the verb's usage, rather than read as nil.
+function S.number(args, i, default, usage, whole)
+    local word = args[i]
+    if word == nil then
+        if default == nil then error(usage) end
+        return default
+    end
+    local n = tonumber(word)
+    if not n or (whole and n ~= math.floor(n)) then
+        error(usage .. " (" .. word .. " is not a " .. (whole and "whole number" or "number") .. ")")
+    end
+    return n
 end
 
 function S.register(verb, fn, help)
@@ -97,10 +113,9 @@ local function poll()
     local now = S.wallMs()
     if now < S.nextPoll then return end
     S.nextPoll = now + 100
+    -- The file holds one command, which may run over several lines.
     local lines = readLines("stagehand-cmd.txt")
-    if lines then
-        for _, line in ipairs(lines) do S.execute(line) end
-    end
+    if lines and #lines > 0 then S.execute(table.concat(lines, "\n")) end
 end
 Events.OnTick.Add(poll)
 if Events.OnTickEvenPaused then Events.OnTickEvenPaused.Add(poll) end
