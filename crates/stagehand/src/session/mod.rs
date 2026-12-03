@@ -533,6 +533,16 @@ fn read_line(source: &str, line: &str, log: &EventLog, state: &State) {
     }
 }
 
+/// The JVM option giving a game process a temporary folder of its own in its cache (made here). The game unpacks native
+/// libraries there each time it starts (SQLite's), and a lab game that is ended never deletes them: in the machine's
+/// shared temporary folder they pile up against its space or the user's quota there, and a full one stops the next
+/// game loading its saves. In the cache they go with the session's folder.
+fn private_tmp(cache: &Path) -> Result<String> {
+    let tmp = cache.join("tmp");
+    std::fs::create_dir_all(&tmp)?;
+    Ok(format!("-Djava.io.tmpdir={}", tmp.display()))
+}
+
 /// Start Xvfb on a free display (`-displayfd`, kept to the lab's CPUs): the child and its display's name.
 #[cfg(target_os = "linux")]
 fn start_display(log: &Path, window: (u32, u32), limits: &Limits) -> Result<(Child, String)> {
@@ -764,6 +774,7 @@ impl Session {
                 "-Djava.awt.headless=true",
                 "-Dzomboid.steam=0",
             ])
+            .arg(private_tmp(&server_cache)?)
             .args(["-cp", ".:projectzomboid.jar", "zombie.network.GameServer"])
             .arg(format!("-cachedir={}", server_cache.display()))
             .args(["-nosteam", "-servername", "stagehand", "-ip", "127.0.0.1"])
@@ -923,6 +934,7 @@ impl Session {
                 "-Dzomboid.steam=0",
                 "-Djava.awt.headless=true",
             ])
+            .arg(private_tmp(&cache)?)
             .arg(format!("-Xlog:gc:file={}:uptime,time", dir.join(format!("{source}-gc.log")).display()));
             if let Some(jar) = &agent_jar {
                 // The agent's jar joins the class path, so its no-display main class is found too.
@@ -1635,6 +1647,14 @@ pub fn stop_recorded(dir: &Path) -> Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_game_gets_a_temporary_folder_of_its_own_in_its_cache() {
+        let cache = tempfile::tempdir().unwrap();
+        let option = private_tmp(cache.path()).unwrap();
+        assert_eq!(option, format!("-Djava.io.tmpdir={}", cache.path().join("tmp").display()));
+        assert!(cache.path().join("tmp").is_dir());
+    }
 
     #[test]
     fn a_fatal_line_in_a_sides_own_output_is_kept_and_fails_the_session_as_the_configurations() {
