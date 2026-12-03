@@ -12,8 +12,8 @@ import java.util.zip.ZipFile;
  * Fits every class of the installed game the agent would change, as a fixed-clock lab game with no display would, without starting the
  * game, and checks each result with the JDK's own class-file verifier. Run with the game's jar on the class path:
  * `java -cp stagehand-agent.jar:projectzomboid.jar stagehand.agent.Check projectzomboid.jar`. Exits 0 when the frame
- * timing, the frame rate, Lua and the frame's clears were fitted, every changed class verified and none of them still
- * clears a framebuffer, 1 otherwise.
+ * timing, the frame rate, Lua and the frame's pixel writes were fitted, every changed class verified and none of them
+ * still writes pixels, 1 otherwise.
  */
 public final class Check {
     private Check() {}
@@ -37,9 +37,9 @@ public final class Check {
                 if (out == null) continue;
                 ClassModel model = ClassFile.of().parse(out);
                 var errors = ClassFile.of().verify(model);
-                long clears = Agent.clears(model);
+                long writes = Agent.pixelWrites(model);
                 if (!errors.isEmpty()) failed.add(name + ": does not verify: " + errors.get(0).getMessage());
-                else if (clears > 0) failed.add(name + ": still clears a framebuffer with no display (" + clears + (clears == 1 ? " call)" : " calls)"));
+                else if (writes > 0) failed.add(name + ": still writes pixels with no display (" + writes + (writes == 1 ? " call)" : " calls)"));
                 else fitted.add(name);
             }
         }
@@ -47,7 +47,7 @@ public final class Check {
         for (String why : failed) System.out.println("FAILED " + why);
         List<String> needed = new ArrayList<>(List.of("zombie/FPSTracking", "zombie/GameWindow", Agent.SETTINGS, "zombie/Lua/LuaManager",
             Agent.LUA_GLOBALS, Agent.LOADING));
-        needed.addAll(Agent.CLEARS);
+        needed.addAll(Agent.PIXEL_WRITERS);
         boolean whole = fitted.containsAll(needed) && failed.isEmpty();
         System.out.println((whole ? "verified " : "incomplete: ") + fitted.size() + " classes fitted, " + failed.size() + " failed");
         System.exit(whole ? 0 : 1);

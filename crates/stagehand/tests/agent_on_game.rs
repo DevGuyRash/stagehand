@@ -52,9 +52,12 @@ fn the_agent_fits_and_verifies_the_installed_games_classes() {
         "zombie/characters/IsoZombie$Aggro",
         "zombie/iso/IsoMovingObject",
         "zombie/core/utils/UpdateLimit",
-        // With no display, the clears software OpenGL spent most of the render thread's time on.
+        // With no display, the pixel writes software OpenGL spent the render thread's time on: clears, then the
+        // sprites' and models' draws.
         "zombie/IndieGL",
         "zombie/core/textures/TextureFBO",
+        "zombie/core/SpriteRenderer$RingBuffer",
+        "zombie/core/skinnedmodel/model/VertexBufferObject",
     ] {
         assert!(stdout.lines().any(|l| l == format!("fitted {class}")), "{class} was not fitted:\n{stdout}");
     }

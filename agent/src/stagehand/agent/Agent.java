@@ -34,7 +34,8 @@ import java.util.regex.Pattern;
  * - its gameplay's reads of the wall clock read game time (the packages in GAMEPLAY, on every thread), so a
  *   cooldown, a timeout or a throttle lasts the same game time at any speed;
  * - with no display, its loading screen's "click to start" is answered where the game reads it, on the game thread,
- *   and its clears of framebuffers nobody sees are dropped (every draw command still runs);
+ *   and its OpenGL calls that only write pixels nobody sees (clears, draws, copies between framebuffers) are dropped,
+ *   while every draw command of the game's own still runs;
  *
  * and in any lab game it gives the game's Lua the lab's clock. Every change to the frame timing is checked first
  * against the code it expects; code not as expected is left as the game has it, the fixed clock is turned off, and
@@ -78,11 +79,22 @@ public final class Agent {
     static final String LUA_GLOBALS = "zombie/Lua/LuaManager$GlobalObject";
     static final Set<String> LUA_CLOCKS = Set.of("getTimestamp", "getTimestampMs", "getTimeInMillis");
 
-    /** OpenGL's classes in LWJGL, whose static glClear(int) the game calls to clear a framebuffer. */
-    static final Pattern CLEARING = Pattern.compile("org/lwjgl/opengl/GL\\d+C?");
+    /** OpenGL's classes in LWJGL, whose static functions the game calls. */
+    static final Pattern OPENGL = Pattern.compile("org/lwjgl/opengl/GL\\d+C?");
 
-    /** Where the game clears the frame's buffers most (its draw commands' clears, and an FBO's as it starts drawing). */
-    static final List<String> CLEARS = List.of("zombie/IndieGL", "zombie/core/textures/TextureFBO");
+    /**
+     * The OpenGL functions that only write pixels: clears of framebuffers and textures, draws, and copies between
+     * framebuffers. Not the ones that set state (glClearColor, glDrawBuffers).
+     */
+    static final Pattern PIXEL_WRITES = Pattern.compile(
+        "gl(Clear|ClearBuffer[a-z]+|ClearTex(Sub)?Image|Draw(Arrays|Elements|RangeElements)\\w*|MultiDraw\\w+|BlitFramebuffer)");
+
+    /**
+     * Where the game writes the frame's pixels most: its draw commands' clears, a framebuffer's as it starts drawing,
+     * the sprites' draws and the models'.
+     */
+    static final List<String> PIXEL_WRITERS = List.of("zombie/IndieGL", "zombie/core/textures/TextureFBO",
+        "zombie/core/SpriteRenderer$RingBuffer", "zombie/core/skinnedmodel/model/VertexBufferObject");
 
     private Agent() {}
 
@@ -151,10 +163,10 @@ public final class Agent {
         if (!headless) return out;
         byte[] unseen;
         try {
-            unseen = skipClears(name, out == null ? bytes : out);
+            unseen = skipPixels(name, out == null ? bytes : out);
         } catch (RuntimeException e) {
-            // Its clears only cost time, so a class they cannot be taken from keeps them (Check fails on it).
-            say("kept the clears in " + name + ": " + e);
+            // Its pixels only cost time, so a class they cannot be taken from keeps them (Check fails on it).
+            say("kept the pixels of " + name + ": " + e);
             return out;
         }
         return unseen == null ? out : unseen;
@@ -317,37 +329,47 @@ public final class Agent {
         return out;
     }
 
-    static boolean isClear(CodeElement e) {
+    static boolean writesPixels(CodeElement e) {
         return e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKESTATIC
-            && CLEARING.matcher(i.owner().asInternalName()).matches() && i.name().equalsString("glClear")
-            && i.type().equalsString("(I)V");
+            && OPENGL.matcher(i.owner().asInternalName()).matches() && PIXEL_WRITES.matcher(i.name().stringValue()).matches()
+            && i.typeSymbol().returnType().equals(ConstantDescs.CD_void);
     }
 
-    /** How many times the class's code clears a framebuffer. */
-    static long clears(ClassModel model) {
+    /** How many of the class's calls only write pixels. */
+    static long pixelWrites(ClassModel model) {
         return model.methods().stream().flatMap(m -> m.code().stream())
-            .mapToLong(c -> c.elementStream().filter(Agent::isClear).count()).sum();
+            .mapToLong(c -> c.elementStream().filter(Agent::writesPixels).count()).sum();
     }
 
     /**
-     * With no display nobody sees a pixel, so the game's clears of its framebuffers (glClear, which software OpenGL
-     * pays for pixel by pixel) are dropped: each call's mask is popped instead. Every draw command still runs, so all
-     * the render thread's bookkeeping (chunk FBOs handed back, drawers released, models and atlases marked ready) is
-     * the game's own; only pixels differ. What its play reads back from textures (the puddles' height map, the masks it
-     * makes of textures) comes from image files these calls never clear, and it has no occlusion queries; it reads
-     * drawn pixels only for pictures (screenshots, saved textures, a save's thumbnail), which may then show stale pixels.
+     * With no display nobody sees a pixel, so the game's calls that only write pixels (clears, draws, copies between
+     * framebuffers, which software OpenGL pays for pixel by pixel) are dropped: each call's arguments are popped
+     * instead. Every draw command of the game's own still runs, and its buffers are still filled and bound, so all the
+     * render thread's bookkeeping (chunk FBOs handed back, drawers released, models and atlases marked ready) is the
+     * game's own; only pixels differ. What its play reads back from textures (the puddles' height map, the masks it
+     * makes of textures) comes from image files nothing here writes, and it has no occlusion queries or transform
+     * feedback; it reads drawn pixels only for pictures (screenshots, saved textures, a save's thumbnail), which then
+     * show nothing true.
      */
-    static byte[] skipClears(String name, byte[] bytes) {
+    static byte[] skipPixels(String name, byte[] bytes) {
         ClassFile cf = ClassFile.of();
         ClassModel model = cf.parse(bytes);
-        long clears = clears(model);
-        if (clears == 0) return null;
+        long writes = pixelWrites(model);
+        if (writes == 0) return null;
         ClassTransform ct = ClassTransform.transformingMethodBodies((cob, ce) -> {
-            if (isClear(ce)) cob.pop();
-            else cob.with(ce);
+            if (!writesPixels(ce)) {
+                cob.with(ce);
+                return;
+            }
+            List<ClassDesc> args = ((InvokeInstruction) ce).typeSymbol().parameterList();
+            for (int k = args.size() - 1; k >= 0; k--) {
+                ClassDesc arg = args.get(k);
+                if (arg.equals(ConstantDescs.CD_long) || arg.equals(ConstantDescs.CD_double)) cob.pop2();
+                else cob.pop();
+            }
         });
         byte[] out = cf.transformClass(model, ct);
-        say("no clears in " + name + " (" + clears + (clears == 1 ? " call)" : " calls)"));
+        say("no pixels from " + name + " (" + writes + (writes == 1 ? " call)" : " calls)"));
         return out;
     }
 
