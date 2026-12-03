@@ -379,7 +379,7 @@ struct SessionArgs {
     #[arg(long, default_value_t = 4096)]
     client_heap: u32,
     /// How many times `scenario` and `selftest` try to start a session that did not come up (a busy machine can make
-    /// the game give up loading); each failed try's folder is kept as `<evidence>.failed-<n>`.
+    /// the game give up loading). Files from a failed start go in a fresh `<evidence>.failed-<n>` folder.
     #[arg(long, default_value_t = 2)]
     attempts: u32,
 }
@@ -422,7 +422,8 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Session { session } => {
             let spec = session_spec(&session, &[])?;
-            let mut s = match start_session(&session, &spec)? {
+            let mut evidence = stagehand::session::Evidence::new(&session.evidence)?;
+            let mut s = match start_session(&session, &spec, &mut evidence)? {
                 Ok(s) => s,
                 Err(code) => return Ok(code),
             };
@@ -991,6 +992,7 @@ fn session_spec(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) ->
 fn start_session(
     a: &SessionArgs,
     spec: &stagehand::session::Spec,
+    evidence: &mut stagehand::session::Evidence,
 ) -> Result<std::result::Result<stagehand::session::Session, i32>> {
     let (config, _) = Config::load()?;
     let config = match &a.profile {
@@ -1006,7 +1008,7 @@ fn start_session(
     } else {
         Wait::from_config(&config)
     };
-    match stagehand::session::Session::start(&game, &a.evidence, spec, &config, wait, |note| {
+    match stagehand::session::Session::start_attempt(&game, evidence, spec, &config, wait, |note| {
         eprintln!("stagehand: {note}")
     })? {
         Ok(session) => Ok(Ok(session)),
@@ -1029,8 +1031,9 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<
     for scenario in scenarios {
         scenario.check_clients(spec.clients)?;
     }
+    let mut evidence = stagehand::session::Evidence::new(&a.evidence)?;
     let mut session = loop {
-        match start_session(a, &spec) {
+        match start_session(a, &spec, &mut evidence) {
             Ok(Ok(s)) => break s,
             Ok(Err(code)) => return Ok(code),
             Err(e) if e.downcast_ref::<stagehand::session::Refused>().is_some() => {
@@ -1044,8 +1047,7 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<
                     seconds: started.elapsed().as_secs_f64(),
                     log: None,
                 });
-                std::fs::create_dir_all(&a.evidence)?;
-                report.write(&a.evidence)?;
+                report.write(evidence.claim()?)?;
                 return Ok(1);
             }
             Err(e) => {
@@ -1053,18 +1055,19 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<
                 // mod's failure; its evidence is kept and, while tries remain, the session started anew.
                 let detail = format!("{e:#}");
                 eprintln!("stagehand: the session did not start (try {attempt} of {attempts}): {detail}");
-                let kept = PathBuf::from(format!("{}.failed-{attempt}", a.evidence.display()));
-                let moved = a.evidence.exists() && std::fs::rename(&a.evidence, &kept).is_ok();
+                let kept = evidence.archive_attempt(attempt)?;
                 report.checks.push(stagehand::verify::Check {
                     name: format!("session (try {attempt})"),
                     status: Status::NotRun,
-                    detail: if moved { format!("{detail} (its evidence: {})", kept.display()) } else { detail },
+                    detail: match kept {
+                        Some(dir) => format!("{detail} (its evidence: {})", dir.display()),
+                        None => detail,
+                    },
                     seconds: started.elapsed().as_secs_f64(),
                     log: None,
                 });
                 if attempt >= attempts {
-                    std::fs::create_dir_all(&a.evidence)?;
-                    report.write(&a.evidence)?;
+                    report.write(evidence.claim()?)?;
                     eprintln!("stagehand: NOT RUN (the session did not start in {attempts} tries)");
                     return Ok(TEMPFAIL);
                 }

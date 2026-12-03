@@ -221,7 +221,7 @@ A session starts the game's own dedicated server on loopback with free ports and
   - errors from the consoles;
   - every guard decision.
   Every process's whole console is also kept as `<source>-full.log`, though the game starts its console anew every few megabytes.
-- `stagehand scenario --evidence <dir> <file.toml>...` plays scenario files in one fresh session. Each step is one of `send`, `console`, `speed`, `wait_s` or an `event` to wait for, judged by `expect` (and `fails`). The run writes `report.json` and `report.md`. See `crates/stagehand/src/scenario.rs` for the format.
+- `stagehand scenario --evidence <dir> <file.toml>...` plays scenario files in one fresh session. Give the run a new evidence directory. If startup produces files and then fails, Stagehand keeps those files in a fresh sibling named `<dir>.failed-<n>` and skips occupied backup names. Each step is one of `send`, `console`, `speed`, `wait_s` or an `event` to wait for, judged by `expect` (and `fails`). The run writes `report.json` and `report.md`. See `crates/stagehand/src/scenario.rs` for the format.
 - `stagehand selftest --evidence <dir>` plays the lab's own scenario with at least one client. It exercises the fixtures on both sides, the world's clock at 1000x, and every render level.
 
 The fixture's verbs (`verbs` lists them on each side; a mod adds its own with `Stagehand.register("verb", fn)` from a fixture mod of its own):

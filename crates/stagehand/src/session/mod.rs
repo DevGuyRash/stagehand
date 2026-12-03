@@ -7,7 +7,9 @@
 //! process owns a session: other stagehand processes reach it through request files in `<evidence>/control`.
 
 pub mod events;
+mod evidence;
 mod roster;
+pub use evidence::Evidence;
 pub use roster::{Client, Roster};
 
 use crate::game::{self, Game};
@@ -508,10 +510,19 @@ impl Session {
         wait: Wait,
         note: impl FnMut(&str),
     ) -> Result<std::result::Result<Session, NotRun>> {
+        Self::start_attempt(game, &mut Evidence::new(dir)?, spec, config, wait, note)
+    }
+
+    /// Start in this run's evidence directory after any previous attempt has ended and been archived.
+    pub fn start_attempt(
+        game: &Game,
+        evidence: &mut Evidence,
+        spec: &Spec,
+        config: &Config,
+        wait: Wait,
+        note: impl FnMut(&str),
+    ) -> Result<std::result::Result<Session, NotRun>> {
         spec.roster.validate(spec.clients)?;
-        if dir.exists() {
-            bail!("evidence folder already exists: {}", dir.display());
-        }
         if !cfg!(target_os = "linux") {
             bail!("game sessions need Linux for now");
         }
@@ -536,8 +547,8 @@ impl Session {
             Ok(held) => held,
             Err(not_run) => return Ok(Err(not_run)),
         };
-        std::fs::create_dir_all(dir.join("control"))?;
-        let dir = dir.canonicalize()?;
+        let dir = evidence.claim()?.to_owned();
+        std::fs::create_dir(dir.join("control"))?;
         let log = Arc::new(EventLog::create(&dir.join("events.jsonl"))?);
         let limits = Limits::admitted(config, &held)?;
         log.emit("lab", "session-start", json!({ "clients": spec.clients, "mods": spec.mods, "seed": spec.seed, "window": [spec.window.0, spec.window.1] }));

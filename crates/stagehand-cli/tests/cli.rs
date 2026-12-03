@@ -1095,6 +1095,62 @@ fn a_session_never_reuses_an_evidence_folder() {
     assert!(text(&out.stderr).contains("evidence folder already exists"), "{}", text(&out.stderr));
 }
 
+#[test]
+fn a_failed_scenario_cannot_move_or_overwrite_another_runs_evidence() {
+    let lab = Lab::quick(20.0);
+    std::fs::write(lab.path("world.toml"), "name='world'\n").unwrap();
+    let reports = [("report.json", b"first report\0".as_slice()), ("report.md", b"first summary\n".as_slice())];
+    for (verb, files) in [("scenario", &["world.toml"][..]), ("selftest", &[][..])] {
+        let ev = lab.path(verb);
+        std::fs::create_dir(&ev).unwrap();
+        for (name, bytes) in reports {
+            std::fs::write(ev.join(name), bytes).unwrap();
+        }
+        let backup = lab.path(&format!("{verb}.failed-1"));
+        for occupied in [false, true] {
+            if occupied {
+                std::fs::create_dir(&backup).unwrap();
+                std::fs::write(backup.join("previous"), b"earlier attempt").unwrap();
+            }
+            let out = lab.cmd().args([verb, "--game", "missing", "--evidence", verb]).args(files).output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+            assert!(text(&out.stderr).contains("evidence folder already exists"), "{}", text(&out.stderr));
+            for (name, bytes) in reports {
+                assert_eq!(std::fs::read(ev.join(name)).unwrap(), bytes);
+            }
+            assert_eq!(backup.exists(), occupied);
+            if occupied {
+                assert_eq!(std::fs::read(backup.join("previous")).unwrap(), b"earlier attempt");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_evidence_symlink_is_preserved_even_when_its_target_does_not_exist() {
+    let lab = Lab::quick(20.0);
+    std::fs::write(lab.path("world.toml"), "name='world'\n").unwrap();
+    let target = lab.path("target");
+    let link = lab.path("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    for exists in [false, true] {
+        if exists {
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(target.join("report.json"), b"untouched").unwrap();
+        }
+        let out = lab.run(&["scenario", "world.toml", "--evidence", "link", "--game", "missing"]);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("evidence folder already exists"), "{}", text(&out.stderr));
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        assert_eq!(target.exists(), exists);
+        if exists {
+            assert_eq!(std::fs::read(target.join("report.json")).unwrap(), b"untouched");
+        }
+        assert!(!lab.path("link.failed-1").exists());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_package_holds_only_what_is_allowed_and_is_the_same_every_time() {
