@@ -1,12 +1,15 @@
 -- stagehand's lab fixture, server side: the verbs that only the server can carry out in multiplayer, where it owns
--- body damage, stats, inventories, the world's objects, zombies and the clock. Development only: never shipped.
+-- body damage, stats, inventories, the world's objects, zombies and the clock. A single-player game owns all of that
+-- itself, so they load there too (on its one client, as client0's verbs). Development only: never shipped.
 
-if not isServer() then return end
+if isClient() then return end
 
 local S = Stagehand
 
--- The first living online player (after a death and respawn the list can still hold the dead one), or player N.
+-- The first living online player (after a death and respawn the list can still hold the dead one), or player N; in a
+-- single-player game, the local player N.
 local function player(n)
+    if not isServer() then return getSpecificPlayer(n or 0) end
     local players = getOnlinePlayers()
     if not players then return nil end
     local alive = 0

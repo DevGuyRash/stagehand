@@ -122,7 +122,7 @@ A lab session is disposable and the lab's alone, so stagehand may bend the game 
 
 - **World speed, two kinds:**
   - **Clock speed:** the game's own time multiplier and day length. Needs, the clock, growth and decay advance faster per tick. It is cheap, but each tick's step grows, so it suits needs, time of day, farming and decay, not fights or movement.
-  - **Tick speed:** the engine's own loop runs faster than real time, with every tick the same size. Behaviour stays the same, only sooner. It is bounded by the CPU, and turning rendering off is what frees it.
+  - **Tick speed:** the engine's own loop runs faster than real time, with every tick the same size. Behaviour stays the same, only sooner. It is bounded by the CPU, and turning rendering off is what frees it. Built for single-player sessions (`--tick`): the lab's agent gives the game's frame timing a clock that advances one 1/60 s step a frame and paces it to the rate asked for. Next: background work the game thread waits on (paths, chunks, lighting) kept in step with the tick, and the render thread's work cut, so `max` runs faster than real time.
   - **Ownership:** in multiplayer the server owns the clock, and clients follow it.
   - **Recording:** every run records the speed it achieved (in-game seconds per real second) and its tick step. A scenario declares the speeds it tolerates, so a fight is never judged at a clock speed that changes it.
   - **Mechanisms:** they are read from the game's code before they are used: the time multiplier, the server's time settings, the frame limiter, the server loop's sleep. Where the engine has no switch, a lab-only Java agent (the kind of JVM patching an in-game mod manager does) may lift a limiter inside disposable sessions only. It is never shipped and never touches the user's game.
@@ -130,6 +130,7 @@ A lab session is disposable and the lab's alone, so stagehand may bend the game 
   - The cheapest options the game has: the smallest textures, no blood, puddles, reflections or shadows, and the UI drawn rarely.
   - Then past what the options screen allows: a smaller window, a lower frame cap, the engine's own debug render switches (the `DebugOptions` groups for models, terrain tiles, weather, sprites, characters and the offscreen buffer), and software GL on the lab's own cores.
   - At the extreme, no world drawn at all, for runs that only simulate.
+  - No display at all (built, `--no-display`): GLFW's null platform with software OpenGL, through the lab's agent, so a client needs no X server or input tool.
   - **Fidelity:** each switch must change only what is drawn. A fidelity check plays the same rounds with and without it and compares fingerprints of the world's state (positions, health, inventories, the clock).
 - **Exposure:** every lever is a fixture command (`speed`, `render`) and a scenario setting, with its effect measured and logged.
 

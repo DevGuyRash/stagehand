@@ -363,6 +363,20 @@ struct SessionArgs {
     /// Start the clients with the game's -debug flag.
     #[arg(long)]
     debug: bool,
+    /// One single-player game and no server: its one client is the world (send its commands to client0).
+    #[arg(long, conflicts_with_all = ["roster", "server_ini"])]
+    single_player: bool,
+    /// Where a single-player world's player starts: X,Y,Z on the vanilla map, or MAP:X,Y,Z.
+    #[arg(long, requires = "single_player", value_parser = parse_start)]
+    start: Option<stagehand::session::Start>,
+    /// Start the clients with no display at all: GLFW's null platform and software OpenGL (OSMesa), through the lab's
+    /// agent, with no X server and no input tool.
+    #[arg(long)]
+    no_display: bool,
+    /// How the game's frames take their step: `wall` (the game's own way), or a fixed tick of 1/60 s a frame at `max`
+    /// speed or N game seconds per wall second (single-player only: in multiplayer the server owns the clock).
+    #[arg(long, default_value = "wall", value_parser = parse_tick)]
+    tick: stagehand::session::Tick,
     /// The world's generation seed.
     #[arg(long, default_value = "stagehand")]
     seed: String,
@@ -951,6 +965,9 @@ fn session_spec(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) ->
     // defaults filled in); without any, the project's.
     let roster = if !a.roster.is_empty() {
         stagehand::session::Roster { clients: a.roster.clone() }
+    } else if a.single_player {
+        // One single-player game has no accounts: the project's or a scenario's roster is for multiplayer.
+        stagehand::session::Roster::default()
     } else {
         let accounts = |r: &stagehand::session::Roster| {
             r.clients.iter().enumerate().map(|(n, c)| (c.username(n), c.role.clone())).collect::<Vec<_>>()
@@ -980,12 +997,25 @@ fn session_spec(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) ->
         debug: a.debug,
         server_heap_mb: a.server_heap,
         client_heap_mb: a.client_heap,
+        single_player: a.single_player,
+        start: a.start.clone().unwrap_or_default(),
+        no_display: a.no_display,
+        tick: a.tick,
         ..Default::default()
     };
     if let Some(path) = &a.sandbox {
         spec.sandbox = std::fs::read_to_string(path)?;
     }
+    spec.check()?;
     Ok(spec)
+}
+
+fn parse_tick(s: &str) -> Result<stagehand::session::Tick> {
+    stagehand::session::Tick::parse(s)
+}
+
+fn parse_start(s: &str) -> Result<stagehand::session::Start> {
+    stagehand::session::Start::parse(s)
 }
 
 /// Start the session the arguments describe, or the exit code of why it did not start (75: NOT RUN).

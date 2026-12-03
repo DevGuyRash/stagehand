@@ -14,6 +14,7 @@ stagehand is a shared, Rust-first lab for Project Zomboid (Build 42) mods. [docs
 - `tune` moves only the literals of the one file a mod opts in (`-- stagehand tune`), never the facts module, the fingerprints, the calibration module or the baseline. A candidate reaches the model only as that file, through `require`, so the mod's own code reads it as it reads the shipped one; a gain counts only on seeded rounds held out from training, beyond chance (`calibrate::LEVEL`; each held-out round is one unit, and where a round's gain is bounded the test assumes no symmetry), and when the record the baseline holds loses nothing scenario by scenario. Aliases of the tuned file are refused, and trials never load from `.lab` or `.git` under a root.
 - `replay` gives the mod's `replay(state, span_ms, round)` only a moment's recorded state and span, never what the game did of it; a verdict says kinder or harsher only where every round of the model fell on one side of the game's value beyond the metric's tolerance, and a window that cannot be judged is set aside with its reason rather than failing the rest.
 - A simulation's driver (`crates/stagehand/src/sim/driver.lua`) uses only what both kahlua-rs's pool and the game's own Kahlua runner give a script (`ARGS`, `require`, `claim`, `clock`, `print`), so the game's Kahlua can play the same rounds. kahlua-rs is a dependency pinned by revision; its changes are made in its own repository.
+- What the game's Lua cannot reach in a lab game (its frame clock, its display) is fitted by the lab-only Java agent in `agent/` (`agent/README.md`), loaded with `-javaagent` into disposable lab games only, never shipped and never put into the user's game. It builds with the JDK alone (the class-file API and reflection, none of the game's classes at build time); every change it makes is checked first against the code it expects, and code that is not as expected is left as the game has it, said on the console. `agent/classes` is its build, embedded as is: rebuild it after changing `agent/src` (below), and CI fails when the two differ.
 - Use the platform's own mechanisms, behind `cfg`: systemd scopes, cgroups, process groups and signals on Unix, job objects on Windows. Never depend on a distribution's packages where a system call does the job.
 
 ## Verify
@@ -28,6 +29,12 @@ cargo check --all-targets --target x86_64-pc-windows-gnu
 cargo check --all-targets --target x86_64-apple-darwin
 ```
 
+After changing the agent's source, rebuild what is embedded with JDK 27:
+
+```sh
+rm -rf agent/classes && javac --release 25 -Xlint:all -Werror -d agent/classes $(find agent/src -name '*.java' | sort)
+```
+
 Build and test on a few CPUs at low priority, one JVM at a time, and start a game session only when `stagehand status` says a heavy run could start. The tests rehearse memory through `$STAGEHAND_AVAILABLE_FILE`, the clock through `$STAGEHAND_CLOCK_FILE`, the machine's time zone through `$STAGEHAND_ZONE_FILE` and the machine through `$STAGEHAND_MACHINE_GIB` and `$STAGEHAND_MACHINE_CPUS` rather than reading or pressing on the real ones; expected values come from those stand-ins, worked out by hand.
 
 ## Write
@@ -36,4 +43,4 @@ Write Markdown prose as one logical line per paragraph.
 
 ## Commit
 
-Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary` in the imperative, at most 100 characters. Scopes name the module or area: `machine`, `guard`, `lock`, `game`, `verify`, `session`, `fixture`, `scenario`, `kahlua`, `check`, `package`, `facts`, `calibrate`, `tune`, `replay`, `harness`, `cli`, `docs`, `ci`.
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary` in the imperative, at most 100 characters. Scopes name the module or area: `machine`, `guard`, `lock`, `game`, `verify`, `session`, `agent`, `fixture`, `scenario`, `kahlua`, `check`, `package`, `facts`, `calibrate`, `tune`, `replay`, `harness`, `cli`, `docs`, `ci`.

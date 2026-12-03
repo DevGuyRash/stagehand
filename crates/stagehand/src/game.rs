@@ -130,13 +130,18 @@ pub const SCRUBBED: &[&str] =
 /// A `java` command for the game's own JVM, in the game's folder, with the launcher's module flags and its native
 /// libraries on the path, inherited Java options removed, and the collector and the JVM's idea of how many CPUs it
 /// has kept to the lab's cores. Run it through `machine::guard::prepare` to hold it to the machine's limits.
+/// The native library path the game's own launcher gives its JVM on Linux.
+pub fn library_path(game: &Game) -> String {
+    format!("{0}:{0}/natives:{0}/jre64/lib", game.dir.display())
+}
+
 pub fn java(game: &Game, limits: &Limits) -> Command {
     let mut command = Command::new(&game.java);
     for key in SCRUBBED {
         command.env_remove(key);
     }
     #[cfg(target_os = "linux")]
-    command.env("LD_LIBRARY_PATH", format!("{0}:{0}/natives:{0}/jre64/lib", game.dir.display()));
+    command.env("LD_LIBRARY_PATH", library_path(game));
     command.current_dir(&game.dir);
     command.args(["-XX:+UseSerialGC", &format!("-XX:ActiveProcessorCount={}", limits.cores.len().max(1))]);
     command.args([

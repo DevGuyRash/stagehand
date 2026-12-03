@@ -125,21 +125,79 @@ S.register("run", function(args)
 end, "run a Lua file from this side's Lua folder")
 
 -- clock: the game's clock and how fast it runs.
+-- The lab's fixed tick (the lab's agent puts StagehandClock in the game's Lua): nil on the wall clock.
+local function fixedClock()
+    local c = StagehandClock
+    if c and c.fixed() then return c end
+end
+S.fixedClock = fixedClock
+
+local function rateName(r) return r == 0 and "max" or string.format("%g", r) end
+
 S.register("clock", function()
     local t = getGameTime()
-    return string.format("hour=%.3f multiplier=%.3f true=%.3f fps=%s", t:getTimeOfDay(), t:getMultiplier(),
+    local text = string.format("hour=%.3f multiplier=%.3f true=%.3f fps=%s", t:getTimeOfDay(), t:getMultiplier(),
         t:getTrueMultiplier(), tostring(S.fps()))
+    local c = fixedClock()
+    if c then text = text .. string.format(" tick=%s frames=%d game_s=%.2f", rateName(c.rate()), c.frames(), c.gameSeconds()) end
+    return text
 end, "the game's clock and speed")
 
--- A heartbeat for the lab's log: the clock and frame rate every five seconds of real time.
-local nextBeat = 0
+-- tick [max|N]: the fixed tick (each frame one step of game time): ask for N game seconds per wall second (0.05 to
+-- 10000), or as fast as the machine allows, and say what it achieved since the last tick asked (or its first frame).
+local lastTick
+S.register("tick", function(a)
+    local c = fixedClock()
+    if not c then error("this game is on the wall clock: start the session with a fixed tick") end
+    local rate
+    if a[1] then
+        if a[2] then error("tick [max|N]: one rate at most") end
+        rate = a[1] == "max" and 0 or tonumber(a[1])
+        -- (NaN fails every comparison, so it is named.)
+        if not rate or rate ~= rate or (a[1] ~= "max" and not (rate >= 0.05 and rate <= 10000)) then
+            error("tick [max|N]: N game seconds per wall second, from 0.05 to 10000")
+        end
+    end
+    local frames, game, wall = c.frames(), c.gameSeconds(), c.wallSeconds()
+    local since = lastTick or { frames = 0, game = 0, wall = 0 }
+    lastTick = { frames = frames, game = game, wall = wall }
+    if rate then c.setRate(rate) end
+    local spent = wall - since.wall
+    -- The rate asked for (taken up at the next frame), and what the frames since the last tick achieved.
+    return string.format("rate=%s step=%.6f frames=%d game_s=%.2f wall_s=%.2f achieved=%.2f", rateName(c.rate()), c.step(),
+        frames - since.frames, game - since.game, spent, spent > 0 and (game - since.game) / spent or 0)
+end, "the fixed tick: ask for a rate (max or N) and see what it achieved")
+
+-- A heartbeat for the lab's log: the clock and frame rate every five seconds of real time, and on a fixed tick the
+-- game seconds it ran per wall second since the last beat.
+local nextBeat, beatGame, beatWall = 0, nil, nil
 Events.OnTick.Add(function()
-    local now = getTimestampMs()
+    -- Every five seconds of the wall: on a fixed tick getTimestampMs is game time, so the tick's own wall clock.
+    local c = fixedClock()
+    local now = c and c.wallSeconds() * 1000 or getTimestampMs()
     if now < nextBeat then return end
     nextBeat = now + 5000
     local t = getGameTime()
-    S.event("beat", { side = S.side, hour = string.format("%.3f", t:getTimeOfDay()), fps = S.fps(),
-        multiplier = string.format("%.3f", t:getTrueMultiplier()) })
+    local fields = { side = S.side, hour = string.format("%.3f", t:getTimeOfDay()), fps = S.fps(),
+        multiplier = string.format("%.3f", t:getTrueMultiplier()) }
+    local c = fixedClock()
+    if c then
+        local game, wall = c.gameSeconds(), c.wallSeconds()
+        fields.tick = rateName(c.rate())
+        if beatWall and wall > beatWall then
+            local achieved = (game - beatGame) / (wall - beatWall)
+            fields.achieved = string.format("%.2f", achieved)
+            -- The game's worker threads (paths, chunks, lighting) still run on the wall clock: faster than real time,
+            -- what they hand the game arrives later in game time than in the stock game. Said once.
+            if achieved > 1.1 and not S.warnedFast then
+                S.warnedFast = true
+                S.event("tick-faster-than-real-time", { achieved = fields.achieved,
+                    note = "paths,chunks,lighting_run_on_the_wall_clock" })
+            end
+        end
+        beatGame, beatWall = game, wall
+    end
+    S.event("beat", fields)
 end)
 
 S.say("LOADED", S.side)

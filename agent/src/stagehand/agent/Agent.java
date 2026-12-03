@@ -1,0 +1,313 @@
+package stagehand.agent;
+
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.ClassTransform;
+import java.lang.classfile.CodeBuilder;
+import java.lang.classfile.CodeElement;
+import java.lang.classfile.CodeModel;
+import java.lang.classfile.CodeTransform;
+import java.lang.classfile.Label;
+import java.lang.classfile.MethodModel;
+import java.lang.classfile.Opcode;
+import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.classfile.instruction.ReturnInstruction;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDescs;
+import java.lang.constant.MethodTypeDesc;
+import java.lang.instrument.ClassFileTransformer;
+import java.lang.instrument.Instrumentation;
+import java.lang.reflect.AccessFlag;
+import java.security.ProtectionDomain;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Predicate;
+
+/**
+ * stagehand's lab-only agent: loaded into a disposable lab game with -javaagent, never shipped and never put into the
+ * user's own game. With the fixed clock it fits the stock game to the lab:
+ *
+ * - its frame timing (FPSTracking, and the game thread's loop in GameWindow) reads the lab's clock, one fixed step a
+ *   frame, and its loop runs one frame each pass at the frame rate the game's code assumes (PerformanceSettings);
+ * - its gameplay's reads of the wall clock read game time (the packages in GAMEPLAY, on every thread), so a
+ *   cooldown, a timeout or a throttle lasts the same game time at any speed;
+ * - with no display, its loading screen's "click to start" is answered where the game reads it, on the game thread;
+ *
+ * and in any lab game it gives the game's Lua the lab's clock. Every change to the frame timing is checked first
+ * against the code it expects; code not as expected is left as the game has it, the fixed clock is turned off, and
+ * the console says so ("STAGEHAND agent refused"), which the lab treats as the session failing.
+ *
+ * Options (comma-separated): clock=fixed|wall, rate=R (game seconds per wall second; 0 for as fast as the machine
+ * allows; default 0), display=none (the game was started by Headless, with no display).
+ */
+public final class Agent {
+    static final ClassDesc CLOCK = ClassDesc.of("stagehand.agent.Clock");
+    static final ClassDesc LUA = ClassDesc.of("stagehand.agent.LuaApi");
+    static final MethodTypeDesc LONG = MethodTypeDesc.of(ConstantDescs.CD_long);
+    static final MethodTypeDesc INT = MethodTypeDesc.of(ConstantDescs.CD_int);
+    static final MethodTypeDesc VOID = MethodTypeDesc.of(ConstantDescs.CD_void);
+    static final MethodTypeDesc BOOL_BOOL = MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_boolean);
+
+    /** The game's own frame timing: each method (name and descriptor) and how many times it reads System.nanoTime(). */
+    static final Map<String, Map<String, Integer>> FRAME_CLOCK = Map.of(
+        "zombie/FPSTracking", Map.of("init()V", 1, "frameStep()J", 1),
+        "zombie/GameWindow", Map.of("mainThreadStart()V", 1, "mainThreadStep()V", 1));
+
+    /** Where the game keeps the frame rate its code assumes, read as a static int. */
+    static final String SETTINGS = "zombie/core/PerformanceSettings";
+
+    /**
+     * The game's gameplay: on the game thread its reads of System.currentTimeMillis() are game time. AI states,
+     * characters, the world and its objects, the populations, vehicles and their physics, items and their transfers,
+     * world sounds, and the engine's own throttles (UpdateLimit, UpdateTimer) that pace them.
+     */
+    static final List<String> GAMEPLAY = List.of(
+        "zombie/ai/", "zombie/characters/", "zombie/iso/", "zombie/popman/", "zombie/vehicles/", "zombie/inventory/",
+        "zombie/audio/", "zombie/randomizedWorld/", "zombie/core/physics/", "zombie/core/utils/UpdateLimit",
+        "zombie/core/utils/UpdateTimer", "zombie/core/Transaction", "zombie/core/ImportantArea",
+        "zombie/VirtualZombieManager", "zombie/MapCollisionData", "zombie/AmbientSoundManager", "zombie/SoundManager",
+        "zombie/WorldSoundManager");
+
+    /** The loading screen's check for its "click to start" (one read of the mouse's first button). */
+    static final String LOADING = "zombie/gameStates/GameLoadingState";
+
+    /** The Lua functions mods time things with: game time too. */
+    static final String LUA_GLOBALS = "zombie/Lua/LuaManager$GlobalObject";
+    static final Set<String> LUA_CLOCKS = Set.of("getTimestamp", "getTimestampMs", "getTimeInMillis");
+
+    private Agent() {}
+
+    static void say(String line) {
+        System.out.println("STAGEHAND agent " + line);
+    }
+
+    public static void premain(String args, Instrumentation inst) {
+        boolean fixed = false;
+        boolean headless = false;
+        double rate = 0;
+        if (args != null && !args.isBlank()) {
+            for (String part : args.split(",")) {
+                String[] kv = part.split("=", 2);
+                String key = kv[0].trim();
+                String value = kv.length == 2 ? kv[1].trim() : "";
+                switch (key) {
+                    case "clock" -> {
+                        if (!value.equals("fixed") && !value.equals("wall")) throw new IllegalArgumentException("clock is fixed or wall, not " + value);
+                        fixed = value.equals("fixed");
+                    }
+                    case "rate" -> rate = Double.parseDouble(value);
+                    case "display" -> {
+                        if (!value.equals("none")) throw new IllegalArgumentException("display is none, not " + value);
+                        headless = true;
+                    }
+                    default -> throw new IllegalArgumentException("unknown stagehand agent option " + key);
+                }
+            }
+        }
+        Clock.configure(fixed, rate);
+        say("clock=" + (fixed ? "fixed" : "wall") + " step_ns=" + Clock.STEP_NANOS + " rate=" + rate + (headless ? " display=none" : ""));
+        inst.addTransformer(new Fitter(fixed, headless));
+    }
+
+    static boolean gameplay(String name) {
+        return GAMEPLAY.stream().anyMatch(name::startsWith);
+    }
+
+    static final class Fitter implements ClassFileTransformer {
+        private final boolean fixed;
+        private final boolean headless;
+
+        Fitter(boolean fixed, boolean headless) {
+            this.fixed = fixed;
+            this.headless = headless;
+        }
+
+        @Override
+        public byte[] transform(ClassLoader loader, String name, Class<?> redefining, ProtectionDomain domain, byte[] bytes) {
+            if (name == null) return null;
+            try {
+                return fit(name, bytes, fixed, headless);
+            } catch (Throwable t) {
+                if (fixed) Clock.turnOff();
+                say("refused " + name + ": " + t + (fixed ? "; the fixed clock is off" : ""));
+                return null;
+            }
+        }
+    }
+
+    /** The class as the lab runs it, or null to leave it as the game has it; throws where its code is not as expected. */
+    static byte[] fit(String name, byte[] bytes, boolean fixed, boolean headless) {
+        if (!name.startsWith("zombie/")) return null;
+        if (name.equals("zombie/Lua/LuaManager")) return fitLua(bytes);
+        if (headless && name.equals(LOADING)) return answerLoadingClick(bytes);
+        if (!fixed) return null;
+        if (FRAME_CLOCK.containsKey(name)) return fitFrameClock(name, bytes);
+        if (name.equals(SETTINGS)) return pinFrameRate(bytes);
+        if (name.equals(LUA_GLOBALS)) return toGameTime(name, bytes, m -> LUA_CLOCKS.contains(m.methodName().stringValue()));
+        if (gameplay(name)) return toGameTime(name, bytes, m -> true);
+        return null;
+    }
+
+    static boolean calls(CodeElement e, String owner, String name, String descriptor) {
+        return e instanceof InvokeInstruction i && i.owner().asInternalName().equals(owner) && i.name().equalsString(name)
+            && i.type().equalsString(descriptor);
+    }
+
+    static boolean isNanoTime(CodeElement e) {
+        return e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKESTATIC && calls(e, "java/lang/System", "nanoTime", "()J");
+    }
+
+    static boolean isMillis(CodeElement e) {
+        return e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKESTATIC
+            && calls(e, "java/lang/System", "currentTimeMillis", "()J");
+    }
+
+    static boolean isUncappedCheck(CodeElement e) {
+        return e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKEVIRTUAL
+            && calls(e, SETTINGS, "isFramerateUncapped", "()Z");
+    }
+
+    static String key(MethodModel m) {
+        return m.methodName().stringValue() + m.methodType().stringValue();
+    }
+
+    static CodeModel codeOf(ClassModel model, String key) {
+        MethodModel method = model.methods().stream().filter(m -> key(m).equals(key)).findFirst()
+            .orElseThrow(() -> new IllegalStateException("no method " + key));
+        return method.code().orElseThrow(() -> new IllegalStateException(key + " has no code"));
+    }
+
+    /** Counts each expected method's clock reads (and the loop's frame-rate check) before changing anything. */
+    static byte[] fitFrameClock(String name, byte[] bytes) {
+        ClassFile cf = ClassFile.of();
+        ClassModel model = cf.parse(bytes);
+        Map<String, Integer> expected = FRAME_CLOCK.get(name);
+        for (Map.Entry<String, Integer> want : expected.entrySet()) {
+            long reads = codeOf(model, want.getKey()).elementStream().filter(Agent::isNanoTime).count();
+            if (reads != want.getValue()) {
+                throw new IllegalStateException(want.getKey() + " reads the clock " + reads + " times, not " + want.getValue());
+            }
+        }
+        boolean loop = name.equals("zombie/GameWindow");
+        if (loop) {
+            long checks = codeOf(model, "mainThreadStep()V").elementStream().filter(Agent::isUncappedCheck).count();
+            if (checks != 1) throw new IllegalStateException("mainThreadStep()V asks whether frames are uncapped " + checks + " times, not 1");
+        }
+        ClassTransform ct = ClassTransform.transformingMethods(
+            m -> expected.containsKey(key(m)),
+            (mb, me) -> {
+                if (me instanceof CodeModel code) {
+                    boolean pass = loop && key(code.parent().orElseThrow()).equals("mainThreadStep()V");
+                    mb.transformCode(code, new CodeTransform() {
+                        @Override
+                        public void atStart(CodeBuilder cob) {
+                            if (pass) cob.invokestatic(CLOCK, "frame", VOID);
+                        }
+
+                        @Override
+                        public void accept(CodeBuilder cob, CodeElement ce) {
+                            if (isNanoTime(ce)) {
+                                cob.invokestatic(CLOCK, "nanoTime", LONG);
+                            } else if (pass && isUncappedCheck(ce)) {
+                                cob.with(ce);
+                                cob.invokestatic(CLOCK, "uncapped", BOOL_BOOL);
+                            } else {
+                                cob.with(ce);
+                            }
+                        }
+                    });
+                } else {
+                    mb.with(me);
+                }
+            });
+        byte[] out = cf.transformClass(model, ct);
+        say("fitted " + name + " to the fixed clock");
+        return out;
+    }
+
+    /** PerformanceSettings.getLockFPS() answers the fixed clock's frame rate while it runs. */
+    static byte[] pinFrameRate(byte[] bytes) {
+        ClassFile cf = ClassFile.of();
+        ClassModel model = cf.parse(bytes);
+        MethodModel method = model.methods().stream().filter(m -> key(m).equals("getLockFPS()I")).findFirst()
+            .orElseThrow(() -> new IllegalStateException("no method getLockFPS()I"));
+        if (!method.flags().has(AccessFlag.STATIC)) throw new IllegalStateException("getLockFPS()I is not static");
+        ClassTransform ct = ClassTransform.transformingMethodBodies(
+            m -> key(m).equals("getLockFPS()I"),
+            new CodeTransform() {
+                @Override
+                public void atStart(CodeBuilder cob) {
+                    Label own = cob.newLabel();
+                    cob.invokestatic(CLOCK, "lockFps", INT);
+                    cob.dup();
+                    cob.ifeq(own);
+                    cob.ireturn();
+                    cob.labelBinding(own);
+                    cob.pop();
+                }
+
+                @Override
+                public void accept(CodeBuilder cob, CodeElement ce) {
+                    cob.with(ce);
+                }
+            });
+        byte[] out = cf.transformClass(model, ct);
+        say("fitted " + SETTINGS + " to the fixed clock's frame rate");
+        return out;
+    }
+
+    /** Every read of System.currentTimeMillis() in the chosen methods becomes Clock.gameMillis(). */
+    static byte[] toGameTime(String name, byte[] bytes, Predicate<MethodModel> methods) {
+        ClassFile cf = ClassFile.of();
+        ClassModel model = cf.parse(bytes);
+        long reads = model.methods().stream().filter(methods).flatMap(m -> m.code().stream())
+            .mapToLong(c -> c.elementStream().filter(Agent::isMillis).count()).sum();
+        if (reads == 0) return null;
+        ClassTransform ct = ClassTransform.transformingMethodBodies(methods, (cob, ce) -> {
+            if (isMillis(ce)) cob.invokestatic(CLOCK, "gameMillis", LONG);
+            else cob.with(ce);
+        });
+        byte[] out = cf.transformClass(model, ct);
+        say("game time for " + name + " (" + reads + (reads == 1 ? " read)" : " reads)"));
+        return out;
+    }
+
+    static boolean isButtonCheck(CodeElement e) {
+        return e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKESTATIC && calls(e, "zombie/input/Mouse", "isButtonDown", "(I)Z");
+    }
+
+    /** The loading screen's one mouse check answers "pressed" too while the game runs with no display. */
+    static byte[] answerLoadingClick(byte[] bytes) {
+        ClassFile cf = ClassFile.of();
+        ClassModel model = cf.parse(bytes);
+        long checks = codeOf(model, "update()Lzombie/gameStates/GameStateMachine$StateAction;").elementStream()
+            .filter(Agent::isButtonCheck).count();
+        if (checks != 1) throw new IllegalStateException("the loading screen reads the mouse " + checks + " times, not 1");
+        ClassTransform ct = ClassTransform.transformingMethodBodies(
+            m -> key(m).equals("update()Lzombie/gameStates/GameStateMachine$StateAction;"),
+            (cob, ce) -> {
+                cob.with(ce);
+                if (isButtonCheck(ce)) cob.invokestatic(ClassDesc.of("stagehand.agent.Headless"), "click", BOOL_BOOL);
+            });
+        byte[] out = cf.transformClass(model, ct);
+        say("fitted " + LOADING + " to answer its click with no display");
+        return out;
+    }
+
+    /** Puts the lab's Lua functions back every time the game builds its Lua (LuaManager.init). */
+    static byte[] fitLua(byte[] bytes) {
+        ClassFile cf = ClassFile.of();
+        ClassModel model = cf.parse(bytes);
+        codeOf(model, "init()V");
+        ClassTransform ct = ClassTransform.transformingMethodBodies(
+            m -> key(m).equals("init()V"),
+            (cob, ce) -> {
+                if (ce instanceof ReturnInstruction) cob.invokestatic(LUA, "install", VOID);
+                cob.with(ce);
+            });
+        byte[] out = cf.transformClass(model, ct);
+        say("fitted zombie/Lua/LuaManager to give Lua the lab's clock");
+        return out;
+    }
+}

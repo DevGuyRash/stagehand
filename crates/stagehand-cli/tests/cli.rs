@@ -2683,3 +2683,44 @@ fn session_and_scenario_resolve_the_roster_before_startup() {
         assert!(text(&out.stderr).contains(message), "{}", text(&out.stderr));
     }
 }
+
+#[test]
+fn a_fixed_tick_and_a_single_player_game_are_refused_where_they_cannot_be_played() {
+    let lab = Lab::quick(20.0);
+    std::fs::write(lab.path("x.toml"), "name='x'\n").unwrap();
+    // Each refusal comes before anything starts, game or folder; the expected words are the request's own rules: in
+    // multiplayer the server owns the clock, and one single-player game has one player and no accounts.
+    for (args, message) in [
+        (vec!["session", "--tick", "max"], "a fixed tick (max) needs a single-player session"),
+        (vec!["scenario", "--tick", "10", "x.toml"], "a fixed tick (10x) needs a single-player session"),
+        (vec!["session", "--single-player", "--clients", "2"], "a single-player session has one player, not 2 clients"),
+    ] {
+        let out = lab.cmd().args(&args).args(["--evidence", "ev"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", text(&out.stderr));
+        assert!(text(&out.stderr).contains(message), "{args:?}: {}", text(&out.stderr));
+        assert!(!lab.path("ev").exists());
+    }
+    // What is not a tick or a square, and a roster or a start where they mean nothing, the command line refuses.
+    for (args, message) in [
+        (vec!["session", "--tick", "0"], "a tick is `wall`, `max`, or game seconds per wall second from 0.05 to 10000"),
+        (vec!["session", "--tick", "fast"], "a tick is `wall`, `max`"),
+        (vec!["session", "--single-player", "--start", "10,20"], "a start is X,Y,Z (or MAP:X,Y,Z)"),
+        (vec!["session", "--start", "10,20,0"], "--single-player"),
+        (vec!["session", "--single-player", "--client", "user:Bob"], "cannot be used with"),
+    ] {
+        let out = lab.cmd().args(&args).args(["--evidence", "ev"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out.stderr));
+        assert!(text(&out.stderr).contains(message), "{args:?}: {}", text(&out.stderr));
+        assert!(!lab.path("ev").exists());
+    }
+    // A project's roster is multiplayer's: a single-player session leaves it out rather than refusing.
+    std::fs::write(
+        lab.path("stagehand.toml"),
+        "[mod]\nsource='mod'\n[session]\nclients=[{username='A'}, {username='B'}]\n",
+    )
+    .unwrap();
+    let out =
+        lab.run(&["session", "--root", ".", "--single-player", "--tick", "max", "--evidence", "ev", "--game", "none"]);
+    assert!(!text(&out.stderr).contains("roster"), "{}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains("single-player session has"), "{}", text(&out.stderr));
+}

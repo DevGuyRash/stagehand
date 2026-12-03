@@ -31,6 +31,55 @@ Events.OnMainMenuEnter.Add(function()
         lines[2], "", false, true, 1)
 end)
 
+-- A single-player session: the lab's world, started from the main menu the way the menu's own quick start does, with
+-- the mods this game was started with (the lab's "default" list, as the menu's own Solo path makes them the game's),
+-- the session's sandbox read the way the game's own server reads its file (older versions migrated), the session's
+-- seed, a new survivor with no traits, and the player put on the session's start square (the world reads
+-- selectedDebugScenario.startLoc as it places the player). A start that fails says SOLO-FAILED, which ends the session.
+local starting = false
+local function startSolo(lines)
+    local map, x, y, z, seed = lines[1], tonumber(lines[2]), tonumber(lines[3]), tonumber(lines[4]), lines[5]
+    if not (x and y and z) then error("stagehand-solo.txt holds no start square") end
+    local defaultMods = ActiveMods.getById("default")
+    ActiveMods.getById("currentGame"):copyFrom(defaultMods)
+    if ActiveMods.requiresResetLua(defaultMods) then
+        -- The Lua loaded is not these mods': the game reloads it for them (after this event, through its own deferred
+        -- reset) and the fixture starts again from the menu. Once only: a second mismatch is a failure, not a loop.
+        if S.readLines("stagehand-solo-reloaded.txt") then error("the session's mods still differ from the loaded Lua after one reload") end
+        local marker = getFileWriter("stagehand-solo-reloaded.txt", true, false)
+        marker:write("reloaded\n")
+        marker:close()
+        S.say("SOLO reloading Lua for the session's mods")
+        getCore():DelayResetLua("default", "modsChanged")
+        return
+    end
+    local options = getSandboxOptions()
+    options:resetToDefault()
+    if not options:loadServerLuaFile("stagehand") then error("the session's sandbox file did not load") end
+    options:toLua()
+    if seed and seed ~= "" then WorldGenParams.INSTANCE:setSeedString(seed) end
+    getWorld():setLuaPlayerDesc(SurvivorFactory.CreateSurvivor(SurvivorType.Neutral, false))
+    getWorld():getLuaTraits():clear()
+    selectedDebugScenario = { name = "stagehand", world = map, startLoc = { x = x, y = y, z = z } }
+    local world = "stagehand" .. ZombRand(100000) .. ZombRand(100000)
+    S.say("STARTING", map, x, y, z, "seed=" .. tostring(WorldGenParams.INSTANCE:getSeedString()))
+    getWorld():setGameMode(GameMode.SANDBOX)
+    getWorld():setMap(map)
+    getWorld():setWorld(world)
+    createWorld(world)
+    GameWindow.doRenderEvent(false)
+    forceChangeState(LoadingQueueState.new())
+end
+
+Events.OnMainMenuEnter.Add(function()
+    if starting or connecting then return end
+    local lines = S.readLines("stagehand-solo.txt")
+    if not lines or #lines < 5 then return end
+    starting = true
+    local ok, err = pcall(startSolo, lines)
+    if not ok then S.say("SOLO-FAILED", err) end
+end)
+
 local lastScreen
 Events.OnFETick.Add(function()
     local main = MainScreen.instance
@@ -75,6 +124,8 @@ end)
 -- After a death, a new random character, so that a run of scenarios can go on.
 Events.OnPlayerDeath.Add(function(p)
     if p ~= player() then return end
+    -- In a single-player game a death ends the game (there is no co-op screen to come back through): said, not mended.
+    if not isClient() then S.event("death", { at = S.status(), respawn = "none" }); return end
     S.respawnAt = getTimestampMs() + 3000
     S.event("death", { at = S.status() })
 end)
