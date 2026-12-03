@@ -255,13 +255,19 @@ fn machine_zone() -> std::result::Result<jiff::tz::TimeZone, String> {
         let path =
             std::env::var_os("STAGEHAND_ZONE_FILE").map_or_else(|| PathBuf::from("/etc/localtime"), PathBuf::from);
         if let Ok(data) = std::fs::read(&path) {
-            // Its name, where the file is (or links to) one of the zone database's (`.../zoneinfo/Area/City`).
-            let target = std::fs::read_link(&path).unwrap_or_else(|_| path.clone());
-            let target = target.to_string_lossy();
-            let name = target
-                .split_once("zoneinfo/")
-                .map(|(_, name)| name.trim_start_matches("posix/").to_string())
-                .filter(|name| !name.is_empty())
+            // Its name, where the file is (or links, perhaps relatively, to) one of the zone database's
+            // (`.../zoneinfo/Area/City`): the link as written first, then the file it resolves to.
+            let name_in = |p: &Path| {
+                let text = p.to_string_lossy();
+                text.split_once("zoneinfo/")
+                    .map(|(_, name)| name.trim_start_matches("posix/").to_string())
+                    .filter(|name| !name.is_empty())
+            };
+            let name = std::fs::read_link(&path)
+                .ok()
+                .and_then(|link| name_in(&link))
+                .or_else(|| std::fs::canonicalize(&path).ok().and_then(|real| name_in(&real)))
+                .or_else(|| name_in(&path))
                 .unwrap_or_else(|| "localtime".into());
             return jiff::tz::TimeZone::tzif(&name, &data)
                 .map_err(|e| format!("the machine's time zone ({}) cannot be read: {e}", path.display()));

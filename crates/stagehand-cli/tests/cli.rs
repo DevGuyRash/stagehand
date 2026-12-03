@@ -663,8 +663,9 @@ fn a_schedule_read_in_no_known_time_zone_does_not_apply() {
     assert!(stdout.contains("so no window applies: the machine's own limits"), "{stdout}");
     assert!(stdout.contains("heavy runs at a time: 1"), "{stdout}");
     // The machine's zone, not the run's TZ, is read: a zone database's UTC file under TZ=Pacific/Kiritimati.
+    // (Named UTC, or Etc/UTC where the database's UTC links there.)
     let stdout = status(Path::new("/usr/share/zoneinfo/UTC"));
-    assert!(stdout.contains(" UTC): in the window "), "{stdout}");
+    assert!(stdout.contains(" UTC): in the window ") || stdout.contains(" Etc/UTC): in the window "), "{stdout}");
     assert!(stdout.contains("heavy runs at a time: 2"), "{stdout}");
 }
 
