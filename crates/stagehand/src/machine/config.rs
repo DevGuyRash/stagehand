@@ -229,9 +229,9 @@ fn minute_of(text: &str) -> Result<u32> {
 /// The local time now as the minute of the day and the time zone it was told in, or why it cannot be told (then no
 /// window of the schedule applies: a schedule read in the wrong zone would loosen the limits at the wrong hours). It
 /// is the wall clock of the machine's own zone (`machine_zone`), the one every run sharing the machine's lock reads,
-/// so on the days the clocks change a window may last an hour more or less, and one inside the hour skipped is skipped. `$STAGEHAND_CLOCK_FILE`, a file holding a time as
-/// `HH:MM`, stands in for the clock while it holds one, to rehearse the schedule (the lab's own tests set it); nothing
-/// else should.
+/// so on the days the clocks change a window may last an hour more or less, and one inside the hour skipped is
+/// skipped. `$STAGEHAND_CLOCK_FILE`, a file holding a time as `HH:MM`, stands in for the clock while it holds one, to
+/// rehearse the schedule (the lab's own tests set it); nothing else should.
 pub fn local_now() -> std::result::Result<(u32, String), String> {
     if let Some(minute) = std::env::var_os("STAGEHAND_CLOCK_FILE")
         .and_then(|path| std::fs::read_to_string(path).ok())
@@ -246,34 +246,46 @@ pub fn local_now() -> std::result::Result<(u32, String), String> {
 }
 
 /// The machine's own time zone, which every run on it shares: on Unix the system's (`/etc/localtime`), never a
-/// process's `TZ`, so a run started under `TZ=UTC` counts slots by the same hour as every other run; where the system
-/// has no such file, and on Windows, the zone the platform gives this process. `$STAGEHAND_ZONE_FILE` stands in for
-/// the system's file, to rehearse it (the lab's own tests set it); nothing else should.
+/// process's `TZ`, so a run started under `TZ=UTC` counts slots by the same hour as every other run. A file that is
+/// there but cannot be read (a link to nothing, say) is an error, so no window applies, rather than a fall back to the
+/// run's own `TZ`; only a system with no such file, and Windows, use the zone the platform gives the process.
+/// `$STAGEHAND_ZONE_FILE` stands in for the system's file, to rehearse it (the lab's own tests set it); nothing else
+/// should.
 fn machine_zone() -> std::result::Result<jiff::tz::TimeZone, String> {
     #[cfg(unix)]
     {
-        let path =
-            std::env::var_os("STAGEHAND_ZONE_FILE").map_or_else(|| PathBuf::from("/etc/localtime"), PathBuf::from);
-        if let Ok(data) = std::fs::read(&path) {
-            // Its name, where the file is (or links, perhaps relatively, to) one of the zone database's
-            // (`.../zoneinfo/Area/City`): the link as written first, then the file it resolves to.
-            let name_in = |p: &Path| {
-                let text = p.to_string_lossy();
-                text.split_once("zoneinfo/")
-                    .map(|(_, name)| name.trim_start_matches("posix/").to_string())
-                    .filter(|name| !name.is_empty())
-            };
+        let stand_in = std::env::var_os("STAGEHAND_ZONE_FILE").map(PathBuf::from);
+        let path = stand_in.clone().unwrap_or_else(|| PathBuf::from("/etc/localtime"));
+        if stand_in.is_some() || std::fs::symlink_metadata(&path).is_ok() {
+            let cannot =
+                |e: &dyn std::fmt::Display| format!("the machine's time zone ({}) cannot be read: {e}", path.display());
+            let data = std::fs::read(&path).map_err(|e| cannot(&e))?;
+            // Its name (shown only; the rules are the file's): from the link as written, else the file it resolves
+            // to, else the path, where one names a file of the zone database.
             let name = std::fs::read_link(&path)
                 .ok()
-                .and_then(|link| name_in(&link))
-                .or_else(|| std::fs::canonicalize(&path).ok().and_then(|real| name_in(&real)))
-                .or_else(|| name_in(&path))
+                .and_then(|link| zone_name(&link))
+                .or_else(|| std::fs::canonicalize(&path).ok().and_then(|real| zone_name(&real)))
+                .or_else(|| zone_name(&path))
                 .unwrap_or_else(|| "localtime".into());
-            return jiff::tz::TimeZone::tzif(&name, &data)
-                .map_err(|e| format!("the machine's time zone ({}) cannot be read: {e}", path.display()));
+            return jiff::tz::TimeZone::tzif(&name, &data).map_err(|e| cannot(&e));
         }
     }
     jiff::tz::TimeZone::try_system().map_err(|e| format!("the local time zone cannot be read: {e}"))
+}
+
+/// The zone database's name of a file under a `zoneinfo` folder (`.../zoneinfo/America/Phoenix`, also under its
+/// `posix` and `right` trees), or none.
+#[cfg(unix)]
+fn zone_name(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    let rest = match text.rfind("/zoneinfo/") {
+        Some(i) => &text[i + "/zoneinfo/".len()..],
+        None => text.strip_prefix("zoneinfo/")?,
+    };
+    let rest = rest.strip_prefix("posix/").or_else(|| rest.strip_prefix("right/")).unwrap_or(rest);
+    let whole = !rest.is_empty() && rest.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+    whole.then(|| rest.to_string())
 }
 
 /// The minute of the day now, where the local time can be told.
@@ -687,6 +699,26 @@ pub fn parse_cores(text: &str) -> Result<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zone_is_named_from_the_zone_databases_own_layouts_only() {
+        for (path, name) in [
+            ("/usr/share/zoneinfo/America/Phoenix", Some("America/Phoenix")),
+            ("../usr/share/zoneinfo/America/Phoenix", Some("America/Phoenix")),
+            ("zoneinfo/Etc/UTC", Some("Etc/UTC")),
+            ("/usr/share/zoneinfo/posix/Europe/Paris", Some("Europe/Paris")),
+            ("/usr/share/zoneinfo/right/America/Havana", Some("America/Havana")),
+            ("/etc/zoneinfo/Asia/Tokyo", Some("Asia/Tokyo")),
+            ("/var/db/timezone/zoneinfo/Europe/Berlin", Some("Europe/Berlin")),
+            ("/etc/custom-zoneinfo/Europe/Berlin", None),
+            ("/usr/share/zoneinfo/Etc/../America/Phoenix", None),
+            ("/usr/share/zoneinfo/", None),
+            ("/etc/localtime", None),
+        ] {
+            assert_eq!(zone_name(Path::new(path)).as_deref(), name, "{path}");
+        }
+    }
 
     #[test]
     fn core_lists_show_as_the_runs_they_hold() {

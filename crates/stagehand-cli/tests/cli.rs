@@ -641,32 +641,102 @@ fn a_run_that_says_what_it_needs_waits_for_room_above_the_stop_line() {
 #[cfg(unix)]
 #[test]
 fn a_schedule_read_in_no_known_time_zone_does_not_apply() {
-    // Windows over the whole day; with a machine time zone that cannot be read, the machine's own single slot holds.
+    // Windows over the whole day; with a machine time zone that cannot be read, the machine's own single slot holds,
+    // whatever TZ the run has: a file that is not a zone, a link to nothing, a stand-in that is not there.
     let lab = Lab::new(
         "[[schedule]]\nfrom = \"00:00\"\nto = \"12:00\"\nheavy_slots = 2\n[[schedule]]\nfrom = \"12:00\"\nto = \"00:00\"\nheavy_slots = 2\n",
         20.0,
     );
-    std::fs::write(lab.path("localtime"), "not a zone file").unwrap();
-    let status = |zone: &Path| {
+    std::fs::write(lab.path("garbled"), "not a zone file").unwrap();
+    std::os::unix::fs::symlink(lab.path("missing"), lab.path("dangling")).unwrap();
+    for zone in ["garbled", "dangling", "absent"] {
         let out = lab
             .cmd()
-            .env("STAGEHAND_ZONE_FILE", zone)
-            .env("TZ", "Pacific/Kiritimati")
+            .env("STAGEHAND_ZONE_FILE", lab.path(zone))
+            .env("TZ", "UTC")
             .env("STAGEHAND_MACHINE_CPUS", "8")
             .arg("status")
             .output()
             .unwrap();
-        text(&out.stdout)
+        let stdout = text(&out.stdout);
+        assert!(stdout.contains("now: the machine's time zone ("), "{zone}: {stdout}");
+        assert!(stdout.contains("so no window applies: the machine's own limits"), "{zone}: {stdout}");
+        assert!(stdout.contains("heavy runs at a time: 1"), "{zone}: {stdout}");
+    }
+}
+
+/// A zone file (TZif, RFC 9636) of one fixed offset east of UTC in seconds, no daylight saving, named `abbr`: what a
+/// zone database file holds, built here so the test needs none of the host's.
+#[cfg(unix)]
+fn fixed_zone(offset: i32, abbr: &str, posix: &str) -> Vec<u8> {
+    // With no transitions, the version 1 block and the version 2 block are alike; the footer gives the rule after.
+    let mut block = b"TZif2".to_vec();
+    block.extend_from_slice(&[0; 15]);
+    // isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt
+    for count in [0u32, 0, 0, 0, 1, abbr.len() as u32 + 1] {
+        block.extend_from_slice(&count.to_be_bytes());
+    }
+    block.extend_from_slice(&offset.to_be_bytes());
+    block.extend_from_slice(&[0, 0]);
+    block.extend_from_slice(abbr.as_bytes());
+    block.push(0);
+    let mut out = block.clone();
+    out.extend_from_slice(&block);
+    out.extend_from_slice(format!("\n{posix}\n").as_bytes());
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn every_run_reads_the_schedule_in_the_machines_own_time_zone() {
+    // The machine's zone here: seven hours behind UTC all year (Phoenix's), a file of the zone database linked to as
+    // /etc/localtime links. Its local time now is worked out by hand from UTC; a window an hour either side of it
+    // holds two slots, the rest of the day one.
+    let lab = Lab::new(QUICK, 20.0);
+    let zones = lab.path("zoneinfo/Lab");
+    std::fs::create_dir_all(&zones).unwrap();
+    std::fs::write(zones.join("Seven"), fixed_zone(-7 * 3600, "MST", "MST7")).unwrap();
+    std::os::unix::fs::symlink("zoneinfo/Lab/Seven", lab.path("localtime")).unwrap();
+    let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let local = (utc - 7 * 3600).rem_euclid(86_400) / 60;
+    let hhmm = |m: i64| format!("{:02}:{:02}", m.rem_euclid(1440) / 60, m.rem_euclid(1440) % 60);
+    std::fs::write(
+        lab.path("machine.toml"),
+        format!(
+            "{QUICK}[[schedule]]\nfrom = \"{}\"\nto = \"{}\"\nheavy_slots = 2\n",
+            hhmm(local - 60),
+            hhmm(local + 60)
+        ),
+    )
+    .unwrap();
+    let run = |c: &mut Command, tz: Option<&str>| {
+        c.env("STAGEHAND_ZONE_FILE", lab.path("localtime")).env("STAGEHAND_MACHINE_CPUS", "8");
+        if let Some(tz) = tz {
+            c.env("TZ", tz);
+        }
     };
-    let stdout = status(&lab.path("localtime"));
-    assert!(stdout.contains("now: the machine's time zone ("), "{stdout}");
-    assert!(stdout.contains("so no window applies: the machine's own limits"), "{stdout}");
-    assert!(stdout.contains("heavy runs at a time: 1"), "{stdout}");
-    // The machine's zone, not the run's TZ, is read: a zone database's UTC file under TZ=Pacific/Kiritimati.
-    // (Named UTC, or Etc/UTC where the database's UTC links there.)
-    let stdout = status(Path::new("/usr/share/zoneinfo/UTC"));
-    assert!(stdout.contains(" UTC): in the window ") || stdout.contains(" Etc/UTC): in the window "), "{stdout}");
-    assert!(stdout.contains("heavy runs at a time: 2"), "{stdout}");
+    // Status, under no TZ and under zones far from the machine's, tells the machine's local time and its two slots.
+    for tz in [None, Some("UTC"), Some("Pacific/Kiritimati"), Some(":/nonexistent")] {
+        let mut c = lab.cmd();
+        run(&mut c, tz);
+        let stdout = text(&c.arg("status").output().unwrap().stdout);
+        let line = stdout.lines().find(|l| l.starts_with("now (")).unwrap_or_else(|| panic!("{tz:?}: {stdout}"));
+        let shown = &line["now (".len()..];
+        assert!(
+            [local, local + 1].iter().any(|m| shown.starts_with(&format!("{} Lab/Seven): in the window ", hhmm(*m)))),
+            "under TZ={tz:?}, expected {} Lab/Seven in the window: {line}",
+            hhmm(local)
+        );
+        assert!(stdout.contains("heavy runs at a time: 2"), "{tz:?}: {stdout}");
+    }
+    // The stall this mends: with one slot held, a run started under TZ=UTC (seven hours on, past the window) still
+    // takes the second slot at once.
+    let held = lab.hold_slot();
+    let mut c = lab.cmd();
+    run(&mut c, Some("UTC"));
+    let out = c.args(["hold", "--no-wait", "--", "true"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    Lab::release(held);
 }
 
 #[cfg(unix)]
@@ -2610,30 +2680,5 @@ fn session_and_scenario_resolve_the_roster_before_startup() {
     ] {
         let out = lab.run(&["session", "--client", account, "--client", "user", "--evidence", "ev"]);
         assert!(text(&out.stderr).contains(message), "{}", text(&out.stderr));
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn every_run_reads_the_schedule_in_the_machines_own_time_zone() {
-    // Runs share the machine's lock and its schedule: one started under another TZ (TZ=UTC, say) must read the window
-    // in the same zone as every other run, or it counts slots by another hour while the others wait on it.
-    let lab = Lab::new(&format!("{QUICK}[[schedule]]\nfrom = \"00:00\"\nto = \"12:00\"\nheavy_slots = 2\n"), 20.0);
-    let zone_under = |tz: Option<&str>| {
-        let mut c = lab.cmd();
-        c.env("STAGEHAND_MACHINE_CPUS", "8").arg("status");
-        if let Some(tz) = tz {
-            c.env("TZ", tz);
-        }
-        let out = c.output().unwrap();
-        let stdout = text(&out.stdout);
-        let line =
-            stdout.lines().find(|l| l.starts_with("now (")).unwrap_or_else(|| panic!("no clock line:\n{stdout}"));
-        // `now (HH:MM ZONE): ...`
-        line["now (HH:MM ".len()..].split_once(')').unwrap().0.to_string()
-    };
-    let machine = zone_under(None);
-    for tz in ["UTC", "Pacific/Kiritimati", "America/St_Johns", ":/nonexistent"] {
-        assert_eq!(zone_under(Some(tz)), machine, "under TZ={tz}");
     }
 }
