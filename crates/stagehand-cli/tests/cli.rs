@@ -710,7 +710,7 @@ fn every_run_reads_the_schedule_in_the_machines_own_time_zone() {
     )
     .unwrap();
     let run = |c: &mut Command, tz: Option<&str>| {
-        c.env("STAGEHAND_ZONE_FILE", lab.path("localtime")).env("STAGEHAND_MACHINE_CPUS", "8");
+        c.env("STAGEHAND_ZONE_FILE", lab.path("localtime"));
         if let Some(tz) = tz {
             c.env("TZ", tz);
         }
@@ -719,7 +719,8 @@ fn every_run_reads_the_schedule_in_the_machines_own_time_zone() {
     for tz in [None, Some("UTC"), Some("Pacific/Kiritimati"), Some(":/nonexistent")] {
         let mut c = lab.cmd();
         run(&mut c, tz);
-        let stdout = text(&c.arg("status").output().unwrap().stdout);
+        // (The machine's CPUs stand in for status only: a run is pinned to the CPUs the test itself may use.)
+        let stdout = text(&c.env("STAGEHAND_MACHINE_CPUS", "8").arg("status").output().unwrap().stdout);
         let line = stdout.lines().find(|l| l.starts_with("now (")).unwrap_or_else(|| panic!("{tz:?}: {stdout}"));
         let shown = &line["now (".len()..];
         assert!(
