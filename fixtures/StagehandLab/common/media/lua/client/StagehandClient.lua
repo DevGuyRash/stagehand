@@ -210,10 +210,26 @@ S.register("act", function(args)
         if not book then error("no book carried") end
         ISTimedActionQueue.add(ISReadABook:new(p, book))
     elseif args[1] == "eat" then
+        local observe = args[3] == "observe"
         local food = args[2] and inv:getFirstTypeRecurse(args[2])
-            or inv:getFirstTypeRecurse("Base.TinnedBeans_Open") or inv:getFirstTypeRecurse("Base.Apple")
+        if not food and not observe then
+            food = inv:getFirstTypeRecurse("Base.TinnedBeans_Open") or inv:getFirstTypeRecurse("Base.Apple")
+        end
         if not food then error("no food carried") end
-        ISTimedActionQueue.add(ISEatFoodAction:new(p, food, 1))
+        local action = ISEatFoodAction:new(p, food, 1)
+        if observe then
+            local seq, itemType, itemId = S.current, food:getFullType(), food:getID()
+            local function record(kind)
+                local fields = S.itemState(p, itemType)
+                fields.item_id = itemId
+                S.observation(kind, p, fields, seq)
+            end
+            local perform, stop = action.perform, action.stop
+            action.perform = function(self) perform(self); record("eat-performed") end
+            action.stop = function(self) stop(self); record("eat-stopped") end
+            record("eat-requested")
+        end
+        ISTimedActionQueue.add(action)
     else
         error("act <read|eat> [fullType]")
     end

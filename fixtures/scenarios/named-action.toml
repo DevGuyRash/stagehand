@@ -1,0 +1,93 @@
+name = "One player eats an apple"
+summary = "Two ordinary accounts with distinct names, a server-given item, and a completed stock action"
+
+[session]
+clients = [{ username = "Lab_[50%]_Friend" }, { username = "Lab [50%] Friend" }]
+
+[[step]]
+name = "the witness starts without the test item"
+send = 'server observe Base.Apple --to Lab_[50%]_Friend'
+expect = "count=0 "
+then_event = { kind = "player-state", field = "actor", equals = "Lab_[50%]_Friend" }
+
+[[step]]
+name = "the recipient starts without the test item"
+send = 'server observe Base.Apple --to Lab [50%] Friend'
+expect = "count=0 "
+then_event = { kind = "player-state", field = "actor", equals = "Lab [50%] Friend" }
+
+[[step]]
+name = "give the second player one apple"
+send = 'server give Base.Apple --to Lab [50%] Friend'
+then_event = { kind = "given", field = "count", equals = 1 }
+
+[[step]]
+name = "the witness still carries no apple"
+send = 'client0 observe Base.Apple --to Lab_[50%]_Friend'
+expect = "count=0 "
+then_event = { kind = "player-state", field = "actor", equals = "Lab_[50%]_Friend" }
+
+[[step]]
+name = "make the recipient hungry enough to eat the whole apple"
+send = "client1 lua getPlayer():getStats():set(CharacterStat.HUNGER, 0.6); return true"
+expect = "true"
+
+[[step]]
+send = 'server stat HUNGER 0.6 --to Lab [50%] Friend'
+expect = "HUNGER=0.6"
+
+[[step]]
+name = "record the server hunger immediately before the stock action"
+send = 'server lua local p=Stagehand.player(nil,"Lab [50%] Friend"); Stagehand.beforeApple=p:getStats():get(CharacterStat.HUNGER); return Stagehand.beforeApple > 0.5'
+expect = "true"
+
+[[step]]
+name = "the recipient sees one apple before eating"
+send = 'client1 observe Base.Apple --to Lab [50%] Friend'
+expect = "count=1 "
+then_event = { kind = "player-state", field = "hunger", at_least = 0.5 }
+
+[[step]]
+name = "the stock action reaches its completion callback"
+send = "client1 act eat Base.Apple observe"
+then_event = { kind = "eat-performed", field = "actor", equals = "Lab [50%] Friend" }
+timeout_s = 60
+
+[[step]]
+name = "the server sees the whole apple consumed"
+send = 'server observe Base.Apple --to Lab [50%] Friend'
+expect = "count=0 "
+then_event = { kind = "player-state", field = "actor", equals = "Lab [50%] Friend" }
+
+[[step]]
+name = "eating lowered the recipient's hunger on the server"
+send = 'server lua local p=Stagehand.player(nil,"Lab [50%] Friend"); return p:getStats():get(CharacterStat.HUNGER) < Stagehand.beforeApple'
+expect = "true"
+
+[[step]]
+name = "the recipient also sees the apple gone"
+send = 'client1 observe Base.Apple --to Lab [50%] Friend'
+expect = "count=0 "
+then_event = { kind = "player-state", field = "actor", equals = "Lab [50%] Friend" }
+
+[[step]]
+name = "the server still sees no apple on the other player"
+send = 'server observe Base.Apple --to Lab_[50%]_Friend'
+expect = "count=0 "
+then_event = { kind = "player-state", field = "actor", equals = "Lab_[50%]_Friend" }
+
+[[step]]
+name = "an unknown account cannot receive another player's item"
+send = 'server give Base.Apple --to Absent Friend'
+fails = true
+expect = "no player"
+
+[[step]]
+name = "a third-party fixture registers a world measurement"
+send = 'server lua Stagehand.register("count-connected", function() Stagehand.observation("connected", nil, {players=getOnlinePlayers():size()}); return "read" end); return "registered"'
+expect = "registered"
+
+[[step]]
+name = "the custom observation is correlated without a player"
+send = "server count-connected"
+then_event = { kind = "connected", field = "players", equals = 2 }

@@ -88,6 +88,7 @@ pub fn fields(text: &str) -> Map<String, Value> {
 pub enum Said {
     Ack { seq: u64, ok: bool, verb: String, result: String },
     Event { kind: String, text: String },
+    Observation { kind: String, fields: Map<String, Value> },
     Ready(String),
     Other(String),
 }
@@ -95,7 +96,8 @@ pub enum Said {
 /// The fixture's message in a console line (the game prefixes its own log fields), if the line holds one.
 pub fn parse(line: &str) -> Option<Said> {
     let at = line.find("[STAGEHAND] ")?;
-    let message = line[at + "[STAGEHAND] ".len()..].trim_end();
+    let message = line[at + "[STAGEHAND] ".len()..].trim_end_matches(['\r', '\n']);
+    let message = if message.starts_with("OBS ") { message } else { message.trim_end() };
     let mut words = message.splitn(2, ' ');
     let head = words.next().unwrap_or("");
     let rest = words.next().unwrap_or("");
@@ -115,6 +117,26 @@ pub fn parse(line: &str) -> Option<Said> {
         "EV" => {
             let mut p = rest.splitn(2, ' ');
             Said::Event { kind: p.next().unwrap_or("").to_string(), text: p.next().unwrap_or("").to_string() }
+        }
+        "OBS" => {
+            let (header, actor) = rest.split_once('\t').map_or((rest, None), |(header, actor)| (header, Some(actor)));
+            let mut p = header.splitn(5, ' ');
+            let seq: u64 = p.next()?.parse().ok()?;
+            let update: u64 = p.next()?.parse().ok()?;
+            let hours: f64 = p.next()?.parse().ok()?;
+            if !hours.is_finite() {
+                return None;
+            }
+            let kind = p.next()?.to_owned();
+            let mut fields = fields(p.next().unwrap_or_default());
+            fields.insert("seq".into(), json!(seq));
+            fields.insert("update".into(), json!(update));
+            fields.insert("world_age_hours".into(), json!(hours));
+            fields.remove("actor");
+            if let Some(actor) = actor {
+                fields.insert("actor".into(), json!(actor));
+            }
+            Said::Observation { kind, fields }
         }
         "READY" => Said::Ready(rest.to_string()),
         _ => Said::Other(message.to_string()),

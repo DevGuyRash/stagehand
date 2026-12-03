@@ -222,6 +222,31 @@ A session starts the game's own dedicated server on loopback with free ports and
   - every guard decision.
   Every process's whole console is also kept as `<source>-full.log`, though the game starts its console anew every few megabytes.
 - `stagehand scenario --evidence <dir> <file.toml>...` plays scenario files in one fresh session. Give the run a new evidence directory. If startup produces files and then fails, Stagehand keeps those files in a fresh sibling named `<dir>.failed-<n>` and skips occupied backup names. Each step is one of `send`, `console`, `speed`, `wait_s` or an `event` to wait for, judged by `expect` (and `fails`). The run writes `report.json` and `report.md`. See `crates/stagehand/src/scenario.rs` for the format.
+- A `send` step can include `then_event`. It watches from just before dispatch and matches the command's sequence number. By default it matches the sending side. Specify `source` when a mod forwards the sequence to a different process for its reply. To require an exact value, set `field` and `equals`. A separate `event` step still watches from the start of that step.
+- A mod fixture can call `Stagehand.observation(kind, player, fields)` while a registered verb runs. Pass `nil` for a world event without an actor. To report a later callback, capture `Stagehand.current` while handling the verb and pass it as the fourth argument. Mods choose their own event kinds and fields. The log records the originating process and command, local update number, world age, and the actor account when supplied. For example, a server fixture can expose the number of powered lights its mod tracks.
+
+  ```lua
+  Stagehand.register("lights", function()
+      local count = MyLighting.countPoweredLights()
+      Stagehand.observation("powered-lights", nil, { count = count })
+      return "read"
+  end)
+  ```
+
+  ```toml
+  [[step]]
+  send = "server lights"
+  then_event = { kind = "powered-lights", field = "count", equals = 2 }
+  ```
+
+- Server `give` and `stat` accept an optional `--to username` after their existing arguments. Everything after `--to ` is the exact account name, including interior spaces. In a shell, `stagehand send --evidence <dir> server give Base.Apple --to "Lab Friend"` passes that name as one argument. `observe <fullType> [--to username]` reports recursive item count and hunger on either side. A client observes its own survivor. A server with no selector observes its first living player. Each observation records the account verbatim, command sequence (`seq`), side (`source`), count of that side's `OnTick` deliveries (`update`), and the world's age in hours (`world_age_hours`). These counters are local to each game process.
+- `act eat <fullType> observe` records `eat-requested` before starting the stock action, then `eat-performed` or `eat-stopped` from that instance's client callback. The command acknowledgement still means that the action was queued. Use a subsequent server `observe` to check the resulting inventory and hunger. The [two-player stock action scenario](fixtures/scenarios/named-action.toml) exercises both accounts. This step waits for the consuming client's callback.
+
+  ```toml
+  [[step]]
+  send = "client1 act eat Base.Apple observe"
+  then_event = { kind = "eat-performed", field = "actor", equals = "Lab Friend" }
+  ```
 - `stagehand selftest --evidence <dir>` plays the lab's own scenario with at least one client. It exercises the fixtures on both sides, the world's clock at 1000x, and every render level.
 
 The fixture's verbs (`verbs` lists them on each side; a mod adds its own with `Stagehand.register("verb", fn)` from a fixture mod of its own):

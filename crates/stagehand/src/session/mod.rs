@@ -149,6 +149,7 @@ impl Side {
 /// A side's answer to a command.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ack {
+    pub seq: u64,
     pub ok: bool,
     pub verb: String,
     pub result: String,
@@ -341,7 +342,7 @@ fn follow(
             carry.push_str(&text);
             while let Some(end) = carry.find('\n') {
                 let line: String = carry.drain(..=end).collect();
-                read_line(&source, line.trim_end(), &log, &state);
+                read_line(&source, line.trim_end_matches(['\r', '\n']), &log, &state);
             }
         }
         if last {
@@ -386,6 +387,7 @@ fn read_line(source: &str, line: &str, log: &EventLog, state: &State) {
             signal.notify_all();
         }
         Said::Event { kind, text } => log.emit(source, &kind, Value::Object(fields(&text))),
+        Said::Observation { kind, fields } => log.emit(source, &kind, Value::Object(fields)),
         Said::Ready(status) => {
             log.emit(source, "ready", json!({ "status": status }));
             if let Ok(mut s) = lock.lock() {
@@ -864,7 +866,7 @@ impl Session {
             self.check_alive()?;
             let asked = line.split_whitespace().next().unwrap_or("");
             match wait_until(&state, Duration::from_secs(1), |s| s.acks.get(&key).filter(|a| a.1 == asked).cloned()) {
-                Ok((ok, verb, result)) => return Ok(Ack { ok, verb, result, round_trip: started.elapsed() }),
+                Ok((ok, verb, result)) => return Ok(Ack { seq, ok, verb, result, round_trip: started.elapsed() }),
                 Err(e) if !e.to_string().contains("timed out") => return Err(e),
                 Err(_) if Instant::now() > deadline => {
                     bail!("{source} did not answer `{line}` within {} s", timeout.as_secs())
@@ -1045,7 +1047,7 @@ impl Session {
                 }
                 let text = std::fs::read_to_string(&running).unwrap_or_default();
                 let _ = std::fs::remove_file(&running);
-                let (target, line) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
+                let (target, line) = request_parts(&text);
                 let answer = match (target, line) {
                     ("lab", "stop") => {
                         write_answer(&path, true, "stopping");
@@ -1264,6 +1266,12 @@ impl Drop for Session {
     }
 }
 
+fn request_parts(request: &str) -> (&str, &str) {
+    // The game permits Unicode whitespace at the end of an account. Its own trim stops at U+0020.
+    let text = request.trim_matches(|c: char| c <= ' ');
+    text.split_once(' ').unwrap_or((text, ""))
+}
+
 /// Ask the session that owns `dir` to carry out `target line` and wait for its answer.
 pub fn request(dir: &Path, target: &str, line: &str, timeout: Duration) -> Result<(bool, String)> {
     let control = dir.join("control");
@@ -1342,6 +1350,31 @@ pub fn stop_recorded(dir: &Path) -> Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_and_console_framing_preserve_significant_account_whitespace() {
+        let name = "Lab Friend\u{a0}";
+        let request = format!("server observe Base.Apple --to {name}\r\n");
+        let (target, line) = request_parts(&request);
+        assert_eq!(target, "server");
+        assert_eq!(line, "observe Base.Apple --to Lab Friend\u{a0}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let console = dir.path().join("console");
+        std::fs::write(&console, format!("[STAGEHAND] OBS 13 4 2.5 state count=1\t{name}\r\n")).unwrap();
+        follow(
+            console,
+            dir.path().join("full"),
+            dir.path().join("stdout"),
+            "server".into(),
+            Arc::new(EventLog::create(&path).unwrap()),
+            State::default(),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let row: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(row["actor"], "Lab Friend\u{a0}");
+    }
 
     #[test]
     fn a_request_to_a_closed_session_is_refused_at_once_not_left_to_time_out() {

@@ -18,6 +18,7 @@ use crate::verify::{Check, Status};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,8 @@ pub struct Scenario {
 pub struct Step {
     pub name: Option<String>,
     pub send: Option<String>,
+    /// An observation of this command, including one reported before its acknowledgement.
+    pub then_event: Option<EventWait>,
     pub expect: Option<String>,
     #[serde(default)]
     pub fails: bool,
@@ -61,6 +64,7 @@ pub struct EventWait {
     pub field: Option<String>,
     pub at_least: Option<f64>,
     pub contains: Option<String>,
+    pub equals: Option<Value>,
 }
 
 impl Scenario {
@@ -78,6 +82,14 @@ impl Scenario {
             if kinds.iter().filter(|k| **k).count() != 1 {
                 bail!("step {} must be exactly one of send, console, speed, wait_s or event", i + 1);
             }
+            for wait in s.event.iter().chain(s.then_event.iter()) {
+                if wait.equals.is_some() && wait.field.is_none() {
+                    bail!("step {}: equals requires a field", i + 1);
+                }
+            }
+            if s.then_event.is_some() && s.send.is_none() {
+                bail!("step {}: then_event requires send", i + 1);
+            }
         }
         Ok(())
     }
@@ -93,16 +105,16 @@ impl Scenario {
 
 impl Step {
     fn check_clients(&self, clients: u32) -> Result<()> {
-        let side = if let Some(send) = &self.send {
-            send.split_once(' ').and_then(|(target, _)| Side::parse(target))
-        } else if let Some(source) = self.event.as_ref().and_then(|wait| wait.source.as_deref()) {
-            // Event sources are literal labels. Only the game's canonical labels identify its processes.
-            Side::parse(source).filter(|side| side.source() == source)
-        } else {
-            None
-        };
-        if let Some(side) = side {
+        if let Some(side) =
+            self.send.as_deref().and_then(|s| s.split_once(' ')).and_then(|(target, _)| Side::parse(target))
+        {
             side.check_clients(clients)?;
+        }
+        for source in self.event.iter().chain(self.then_event.iter()).filter_map(|wait| wait.source.as_deref()) {
+            // Event sources are literal labels. Only the game's canonical labels identify its processes.
+            if let Some(side) = Side::parse(source).filter(|side| side.source() == source) {
+                side.check_clients(clients)?;
+            }
         }
         Ok(())
     }
@@ -128,6 +140,19 @@ impl Step {
     }
 }
 
+fn equal(actual: &Value, expected: &Value) -> bool {
+    if actual == expected {
+        return true;
+    }
+    // An integer and a float may name the same value. Converting the integer to f64 would lose high bits.
+    let (whole, decimal) = if actual.is_f64() { (expected, actual) } else { (actual, expected) };
+    whole
+        .as_number()
+        .and_then(|n| n.as_i128())
+        .zip(decimal.as_f64().filter(|_| decimal.is_f64()))
+        .is_some_and(|(n, f)| f.fract() == 0.0 && f as i128 == n)
+}
+
 fn matches(event: &Value, wait: &EventWait) -> bool {
     if event["kind"].as_str() != Some(wait.kind.as_str()) {
         return false;
@@ -139,6 +164,11 @@ fn matches(event: &Value, wait: &EventWait) -> bool {
     }
     let Some(field) = &wait.field else { return true };
     let value = &event[field.as_str()];
+    if let Some(expected) = &wait.equals
+        && !event.get(field).is_some_and(|actual| equal(actual, expected))
+    {
+        return false;
+    }
     if let Some(min) = wait.at_least
         && !value.as_f64().is_some_and(|v| v >= min)
     {
@@ -154,17 +184,30 @@ fn matches(event: &Value, wait: &EventWait) -> bool {
 }
 
 /// Wait until an event of the session's log written after byte `from` matches `wait`.
-fn await_event(log: &Path, from: u64, wait: &EventWait, timeout: Duration) -> Result<Value> {
+fn await_event(
+    log: &Path,
+    from: u64,
+    wait: &EventWait,
+    command: Option<(&str, u64)>,
+    timeout: Duration,
+) -> Result<Value> {
     let deadline = Instant::now() + timeout;
+    let mut reader = std::fs::File::open(log)?;
+    reader.seek(SeekFrom::Start(from))?;
+    let mut pending = Vec::new();
     loop {
-        let text = std::fs::read(log).unwrap_or_default();
-        let text = String::from_utf8_lossy(&text[(from as usize).min(text.len())..]).into_owned();
-        for line in text.lines() {
-            if let Ok(event) = serde_json::from_str::<Value>(line)
-                && matches(&event, wait)
-            {
-                return Ok(event);
+        reader.read_to_end(&mut pending)?;
+        if let Some(last) = pending.iter().rposition(|byte| *byte == b'\n') {
+            for line in pending[..last].split(|byte| *byte == b'\n') {
+                if let Ok(event) = serde_json::from_slice::<Value>(line)
+                    && command
+                        .is_none_or(|(source, seq)| event["source"] == source && event["seq"].as_u64() == Some(seq))
+                    && matches(&event, wait)
+                {
+                    return Ok(event);
+                }
             }
+            pending.drain(..=last);
         }
         if Instant::now() > deadline {
             bail!("no `{}` event within {} s", wait.kind, timeout.as_secs());
@@ -178,6 +221,9 @@ fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
     if let Some(send) = &s.send {
         let (target, line) = send.split_once(' ').context("send is `<target> <line>`")?;
         let side = Side::parse(target).with_context(|| format!("no target `{target}` (server, client<N>)"))?;
+        let log = session.dir.join("events.jsonl");
+        let from = if s.then_event.is_some() { Some(std::fs::metadata(&log)?.len()) } else { None };
+        let started = Instant::now();
         let ack = session.send(side, line, timeout)?;
         let shown =
             format!("{} {} ({} ms)", if ack.ok { "ok" } else { "fail" }, ack.result, ack.round_trip.as_millis());
@@ -188,6 +234,13 @@ fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
             && !ack.result.contains(expect.as_str())
         {
             return Ok((false, format!("no `{expect}` in: {shown}")));
+        }
+        if let (Some(from), Some(wait)) = (from, &s.then_event) {
+            let sender = side.source();
+            let source = wait.source.as_deref().unwrap_or(&sender);
+            let matched =
+                await_event(&log, from, wait, Some((source, ack.seq)), timeout.saturating_sub(started.elapsed()))?;
+            return Ok((true, format!("{shown}; {matched}")));
         }
         return Ok((true, shown));
     }
@@ -211,7 +264,7 @@ fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
         s.check_clients(session.clients)?;
         let log = session.dir.join("events.jsonl");
         let from = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-        let event = await_event(&log, from, wait, timeout)?;
+        let event = await_event(&log, from, wait, None, timeout)?;
         return Ok((true, event.to_string()));
     }
     bail!("an empty step")
@@ -290,6 +343,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_command_cannot_claim_an_earlier_or_unrelated_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.jsonl");
+        let earlier = "{\"kind\":\"stock\",\"source\":\"client1\",\"seq\":42,\"count\":1}\n";
+        let later = concat!(
+            "{\"kind\":\"stock\",\"source\":\"client1\",\"seq\":41,\"count\":1}\n",
+            "{\"kind\":\"stock\",\"source\":\"client0\",\"seq\":42,\"count\":1}\n",
+            "{\"kind\":\"stock\",\"source\":\"client1\",\"seq\":42,\"count\":2}\n",
+        );
+        std::fs::write(&log, format!("{earlier}{later}")).unwrap();
+        let wait = |count| EventWait {
+            kind: "stock".into(),
+            field: Some("count".into()),
+            equals: Some(Value::from(count)),
+            source: None,
+            contains: None,
+            at_least: None,
+        };
+        let read = |count| await_event(&log, earlier.len() as u64, &wait(count), Some(("client1", 42)), Duration::ZERO);
+        assert!(read(1_i64).is_err(), "the previous recording, preceding command and other client cannot match");
+        assert_eq!(read(2).unwrap()["count"], 2);
+    }
+
+    #[test]
+    fn exact_field_matches_preserve_numeric_precision_and_string_identity() {
+        let a = serde_json::json!(9_007_199_254_740_992_u64);
+        let b = serde_json::json!(9_007_199_254_740_993_u64);
+        assert!(!equal(&a, &b));
+        assert!(!equal(&b, &serde_json::json!(9_007_199_254_740_992.0)));
+        assert!(equal(&serde_json::json!(1.0), &serde_json::json!(1)));
+        assert!(!equal(&serde_json::json!("1"), &serde_json::json!(1)));
+    }
+
+    #[test]
     fn a_step_is_exactly_one_thing_and_events_match_by_kind_source_and_field() {
         assert!(!selftest().steps.is_empty());
         let bad: Scenario = toml::from_str("name = \"x\"\n[[step]]\nsend = \"server ping\"\nwait_s = 1\n").unwrap();
@@ -302,6 +389,7 @@ mod tests {
             field: Some(field.into()),
             at_least,
             contains: contains.map(str::to_string),
+            equals: None,
         };
         assert!(matches(&beat, &wait("multiplier", Some(100.0), None)));
         assert!(!matches(&beat, &wait("multiplier", Some(1000.0), None)));
