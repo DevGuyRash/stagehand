@@ -70,6 +70,8 @@ public final class Clock {
         long game = gameNanos + STEP_NANOS;
         gameNanos = game;
         frames++;
+        // The game's workers in step: whatever is due by now runs, and every worker finishes before the frame.
+        Lockstep.step();
         double r = rate;
         if (r <= 0) return;
         long now = System.nanoTime();

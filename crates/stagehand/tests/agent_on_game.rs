@@ -58,6 +58,14 @@ fn the_agent_fits_and_verifies_the_installed_games_classes() {
         "zombie/core/textures/TextureFBO",
         "zombie/core/SpriteRenderer$RingBuffer",
         "zombie/core/skinnedmodel/model/VertexBufferObject",
+        // The worker threads in step with the tick: paths, lighting, chunk streaming, regions.
+        "zombie/pathfind/Sync",
+        "zombie/pathfind/PolygonalMap2$PMThread",
+        "zombie/pathfind/nativeCode/PathfindNativeThread",
+        "zombie/iso/LightingThread",
+        "zombie/iso/WorldStreamer",
+        "zombie/iso/areas/isoregion/IsoRegionWorker",
+        "zombie/MainThread",
     ] {
         assert!(stdout.lines().any(|l| l == format!("fitted {class}")), "{class} was not fitted:\n{stdout}");
     }

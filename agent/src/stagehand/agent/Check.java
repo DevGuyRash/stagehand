@@ -48,6 +48,7 @@ public final class Check {
         List<String> needed = new ArrayList<>(List.of("zombie/FPSTracking", "zombie/GameWindow", Agent.SETTINGS, "zombie/Lua/LuaManager",
             Agent.LUA_GLOBALS, Agent.LOADING));
         needed.addAll(Agent.PIXEL_WRITERS);
+        needed.addAll(Agent.WORKERS.keySet());
         boolean whole = fitted.containsAll(needed) && failed.isEmpty();
         System.out.println((whole ? "verified " : "incomplete: ") + fitted.size() + " classes fitted, " + failed.size() + " failed");
         System.exit(whole ? 0 : 1);

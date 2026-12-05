@@ -210,13 +210,6 @@ Events.OnTick.Add(function()
         if beatWall and wall > beatWall then
             local achieved = (game - beatGame) / (wall - beatWall)
             fields.achieved = string.format("%.2f", achieved)
-            -- The game's worker threads (paths, chunks, lighting) still run on the wall clock: faster than real time,
-            -- what they hand the game arrives later in game time than in the stock game. Said once.
-            if achieved > 1.1 and not S.warnedFast then
-                S.warnedFast = true
-                S.event("tick-faster-than-real-time", { achieved = fields.achieved,
-                    note = "paths,chunks,lighting_run_on_the_wall_clock" })
-            end
         end
         beatGame, beatWall = game, wall
     end

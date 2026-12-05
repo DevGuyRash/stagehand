@@ -33,6 +33,7 @@ import java.util.regex.Pattern;
  *   frame, and its loop runs one frame each pass at the frame rate the game's code assumes (PerformanceSettings);
  * - its gameplay's reads of the wall clock read game time (the packages in GAMEPLAY, on every thread), so a
  *   cooldown, a timeout or a throttle lasts the same game time at any speed;
+ * - its worker threads (paths, lighting, chunk streaming, regions) keep in step with the fixed clock ({@link Lockstep});
  * - with no display, its loading screen's "click to start" is answered where the game reads it, on the game thread,
  *   and its OpenGL calls that only write pixels nobody sees (clears, draws, copies between framebuffers) are dropped,
  *   while every draw command of the game's own still runs;
@@ -56,6 +57,54 @@ public final class Agent {
     static final Map<String, Map<String, Integer>> FRAME_CLOCK = Map.of(
         "zombie/FPSTracking", Map.of("init()V", 1, "frameStep()J", 1),
         "zombie/GameWindow", Map.of("mainThreadStart()V", 1, "mainThreadStep()V", 1));
+
+    /**
+     * One call in a worker thread's loop, and the lab's stand-in for it (in Lockstep or Clock, static), or AROUND: the
+     * call is kept and counts as the worker waiting (Lockstep.idleBegin and idleEnd about it).
+     */
+    record Site(String method, String owner, String name, String type, String with, String withType, int count) {}
+
+    static Site nanos(String method, int count) {
+        return new Site(method, "java/lang/System", "nanoTime", "()J", "Clock.nanoTime", "()J", count);
+    }
+
+    static Site sleeps(String method, int count) {
+        return new Site(method, "java/lang/Thread", "sleep", "(J)V", "Lockstep.sleep", "(J)V", count);
+    }
+
+    static final String AROUND = "around";
+
+    static final List<Site> PATH_SYNC = List.of(nanos("<init>()V", 1), nanos("begin()V", 1), nanos("endFrame()V", 3),
+        sleeps("endFrame()V", 1));
+
+    static final List<Site> PATH_THREAD = List.of(
+        new Site("runInner()V", "java/lang/Object", "wait", "()V", "Lockstep.idleWait", "(Ljava/lang/Object;)V", 1),
+        new Site("wake()V", "java/lang/Object", "notify", "()V", "Lockstep.wake", "(Ljava/lang/Object;)V", 1));
+
+    /**
+     * The game's worker threads, each call that paces them or waits for work: the pathfinders' 50 ms cycle and their
+     * wait for requests, lighting's cadence and its wait for the game thread to take a result, chunk streaming's and
+     * the region worker's polls. With the fixed clock they keep in step with it ({@link Lockstep}).
+     */
+    static final Map<String, List<Site>> WORKERS = Map.of(
+        "zombie/pathfind/Sync", PATH_SYNC,
+        "zombie/pathfind/nativeCode/PathfindNativeThread$Sync", PATH_SYNC,
+        "zombie/pathfind/PolygonalMap2$PMThread", PATH_THREAD,
+        "zombie/pathfind/nativeCode/PathfindNativeThread", PATH_THREAD,
+        "zombie/iso/LightingThread", List.of(
+            new Site("runInner()V", "org/lwjglx/opengl/Display", "sync", "(I)V", "Lockstep.sync", "(I)V", 1),
+            nanos("runInner()V", 1),
+            new Site("runInner()V", "java/lang/Thread", "sleep", "(J)V", "Lockstep.idleSleep", "(J)V", 1)),
+        // Its saves of the players' and vehicles' databases (a commit to disk) are not the world's: frames do not wait
+        // for them, as in the stock game.
+        "zombie/iso/WorldStreamer", List.of(sleeps("threadLoop()V", 4),
+            new Site("threadLoop()V", "zombie/savefile/PlayerDB", "updateWorldStreamer", "()V", AROUND, "", 1),
+            new Site("threadLoop()V", "zombie/vehicles/VehiclesDB2", "updateWorldStreamer", "()V", AROUND, "", 1)),
+        "zombie/iso/areas/isoregion/IsoRegionWorker", List.of(sleeps("thread_main_loop()V", 2),
+            sleeps("thread_run_batched_jobs()V", 1)),
+        // A worker that hands the game thread a task and waits for it (chunk saving does) is waiting, not at work.
+        "zombie/MainThread", List.of(new Site("invokeOnMainThread(Ljava/lang/Runnable;)V", "zombie/MainThreadQueueItem",
+            "waitUntilFinished", "(Ljava/util/function/BooleanSupplier;)V", AROUND, "", 1)));
 
     /** Where the game keeps the frame rate its code assumes, read as a static int. */
     static final String SETTINGS = "zombie/core/PerformanceSettings";
@@ -160,6 +209,7 @@ public final class Agent {
     static byte[] fit(String name, byte[] bytes, boolean fixed, boolean headless) {
         if (!name.startsWith("zombie/")) return null;
         byte[] out = fitClock(name, bytes, fixed, headless);
+        if (fixed && WORKERS.containsKey(name)) out = lockstep(name, out == null ? bytes : out);
         if (!headless) return out;
         byte[] unseen;
         try {
@@ -288,6 +338,50 @@ public final class Agent {
             });
         byte[] out = cf.transformClass(model, ct);
         say("fitted " + SETTINGS + " to the fixed clock's frame rate");
+        return out;
+    }
+
+    static boolean matches(CodeElement e, Site s) {
+        return calls(e, s.owner(), s.name(), s.type());
+    }
+
+    /** A worker's pacing and waits become the lab's ({@link Lockstep}), each call counted first. */
+    static byte[] lockstep(String name, byte[] bytes) {
+        List<Site> sites = WORKERS.get(name);
+        ClassFile cf = ClassFile.of();
+        ClassModel model = cf.parse(bytes);
+        for (Site s : sites) {
+            long n = codeOf(model, s.method()).elementStream().filter(e -> matches(e, s)).count();
+            if (n != s.count()) {
+                throw new IllegalStateException(s.method() + " calls " + s.owner() + "." + s.name() + " " + n + " times, not " + s.count());
+            }
+        }
+        ClassTransform ct = ClassTransform.transformingMethods(
+            m -> sites.stream().anyMatch(s -> s.method().equals(key(m))),
+            (mb, me) -> {
+                if (me instanceof CodeModel code) {
+                    String k = key(code.parent().orElseThrow());
+                    List<Site> here = sites.stream().filter(s -> s.method().equals(k)).toList();
+                    mb.transformCode(code, (cob, ce) -> {
+                        Site s = here.stream().filter(x -> matches(ce, x)).findFirst().orElse(null);
+                        if (s == null) {
+                            cob.with(ce);
+                        } else if (s.with().equals(AROUND)) {
+                            ClassDesc lockstep = ClassDesc.of("stagehand.agent.Lockstep");
+                            cob.invokestatic(lockstep, "idleBegin", VOID);
+                            cob.with(ce);
+                            cob.invokestatic(lockstep, "idleEnd", VOID);
+                        } else {
+                            String[] with = s.with().split("\\.");
+                            cob.invokestatic(ClassDesc.of("stagehand.agent." + with[0]), with[1], MethodTypeDesc.ofDescriptor(s.withType()));
+                        }
+                    });
+                } else {
+                    mb.with(me);
+                }
+            });
+        byte[] out = cf.transformClass(model, ct);
+        say("in step with the fixed clock: " + name);
         return out;
     }
 

@@ -20,9 +20,12 @@ pub const CLASSES: &[(&str, &[u8])] = &[
     class!("Agent$1"),
     class!("Agent$2"),
     class!("Agent$Fitter"),
+    class!("Agent$Site"),
     class!("Check"),
     class!("Clock"),
     class!("Headless"),
+    class!("Lockstep"),
+    class!("Lockstep$Worker"),
     class!("LuaApi"),
     class!("LuaApi$Body"),
 ];
