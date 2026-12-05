@@ -889,11 +889,14 @@ impl Session {
             };
             // A fixed tick is 1/60 s a frame: the game's frame limiter then runs one frame a pass of its loop.
             let frame_rate = if spec.tick == Tick::Wall { "" } else { "frameRate=60\n" };
+            // With no display, software OpenGL keeps every texture in the machine's memory: the game's own texture
+            // compression (an option any player has) keeps them at a fraction of the size, for a slower load.
+            let textures = if spec.no_display { "textureCompression=true\n" } else { "" };
             std::fs::write(
                 cache.join("options.ini"),
                 format!(
                     "version=8\nwidth={}\nheight={}\nfullScreen=false\nborderless=false\ntutorialDone=true\n\
-                     doneNewSaveFolder=true\nshowFirstTimeSneakTutorial=false\nshowFirstTimeSearchTutorial=false\nshowSurvivalGuide=false\n{frame_rate}{LOW_GRAPHICS}{terms}",
+                     doneNewSaveFolder=true\nshowFirstTimeSneakTutorial=false\nshowFirstTimeSearchTutorial=false\nshowSurvivalGuide=false\n{frame_rate}{textures}{LOW_GRAPHICS}{terms}",
                     spec.window.0, spec.window.1
                 ),
             )?;
