@@ -29,7 +29,7 @@ public final class Check {
                 byte[] bytes = zip.getInputStream(entry).readAllBytes();
                 byte[] out;
                 try {
-                    out = Agent.fit(name, bytes, true, true);
+                    out = Agent.fit(name, bytes, true, true, true);
                 } catch (Throwable t) {
                     failed.add(name + ": refused: " + t);
                     continue;
@@ -40,6 +40,7 @@ public final class Check {
                 long writes = Agent.pixelWrites(model);
                 if (!errors.isEmpty()) failed.add(name + ": does not verify: " + errors.get(0).getMessage());
                 else if (writes > 0) failed.add(name + ": still writes pixels with no display (" + writes + (writes == 1 ? " call)" : " calls)"));
+                else if (Agent.rollsIn(model) > 0) failed.add(name + ": still rolls its own chance with dice on");
                 else fitted.add(name);
             }
         }
@@ -49,6 +50,8 @@ public final class Check {
             Agent.LUA_GLOBALS, Agent.LOADING));
         needed.addAll(Agent.PIXEL_WRITERS);
         needed.addAll(Agent.WORKERS.keySet());
+        needed.add(Agent.SEEDS);
+        needed.add(Agent.GENERATORS);
         boolean whole = fitted.containsAll(needed) && failed.isEmpty();
         System.out.println((whole ? "verified " : "incomplete: ") + fitted.size() + " classes fitted, " + failed.size() + " failed");
         System.exit(whole ? 0 : 1);

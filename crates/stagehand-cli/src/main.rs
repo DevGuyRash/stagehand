@@ -382,6 +382,10 @@ struct SessionArgs {
     /// The world's generation seed.
     #[arg(long, default_value = "stagehand")]
     seed: String,
+    /// The seed of the game's chance in a game the lab's agent runs (single-player, --no-display or a fixed tick): the
+    /// same seed plays out the same way. Default: made from --seed.
+    #[arg(long)]
+    dice: Option<u64>,
     /// A server setting laid over the lab's, KEY=VALUE; repeat for more.
     #[arg(long = "server-ini")]
     server_ini: Vec<String>,
@@ -1013,6 +1017,7 @@ fn session_spec(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) ->
         start: a.start.clone().unwrap_or_default(),
         no_display: a.no_display,
         tick: a.tick,
+        dice: a.dice,
         ..Default::default()
     };
     if let Some(path) = &a.sandbox {

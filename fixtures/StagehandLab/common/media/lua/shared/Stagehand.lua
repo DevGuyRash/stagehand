@@ -147,6 +147,15 @@ S.register("run", function(args)
     return tostring(chunk())
 end, "run a Lua file from this side's Lua folder")
 
+-- dice [seed]: the seed of the game's chance (the lab's agent puts StagehandDice in the game's Lua); with a seed, the
+-- game's chance starts again from it, so what follows plays out the same each time from the same moment.
+S.register("dice", function(a)
+    local d = StagehandDice
+    if not d then error("no dice here: the lab's agent is not in this game") end
+    if a[1] then d.reseed(S.number(a, 1, nil, "dice [seed]", true)) end
+    return "dice=" .. tostring(d.on()) .. " seed=" .. d.seed()
+end, "the seed of the game's chance; with a seed, start it again from there")
+
 -- clock: the game's clock and how fast it runs.
 -- The lab's fixed tick (the lab's agent puts StagehandClock in the game's Lua): nil on the wall clock.
 local function fixedClock()

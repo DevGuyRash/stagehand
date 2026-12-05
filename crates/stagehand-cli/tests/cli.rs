@@ -2694,6 +2694,7 @@ fn a_fixed_tick_and_a_single_player_game_are_refused_where_they_cannot_be_played
         (vec!["session", "--tick", "max"], "a fixed tick (max) needs a single-player session"),
         (vec!["scenario", "--tick", "10", "x.toml"], "a fixed tick (10x) needs a single-player session"),
         (vec!["session", "--single-player", "--clients", "2"], "a single-player session has one player, not 2 clients"),
+        (vec!["session", "--dice", "5"], "dice need the lab's agent in the game"),
     ] {
         let out = lab.cmd().args(&args).args(["--evidence", "ev"]).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{args:?}: {}", text(&out.stderr));

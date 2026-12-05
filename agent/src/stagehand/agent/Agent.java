@@ -33,6 +33,7 @@ import java.util.regex.Pattern;
  *   frame, and its loop runs one frame each pass at the frame rate the game's code assumes (PerformanceSettings);
  * - its gameplay's reads of the wall clock read game time (the packages in GAMEPLAY, on every thread), so a
  *   cooldown, a timeout or a throttle lasts the same game time at any speed;
+ * - with dice, its chance comes from the lab's seed ({@link Dice}), its own generators' and Kahlua's alike;
  * - its worker threads (paths, lighting, chunk streaming, regions) keep in step with the fixed clock ({@link Lockstep});
  * - with no display, its loading screen's "click to start" is answered where the game reads it, on the game thread,
  *   and its OpenGL calls that only write pixels nobody sees (clears, draws, copies between framebuffers) are dropped,
@@ -43,7 +44,8 @@ import java.util.regex.Pattern;
  * the console says so ("STAGEHAND agent refused"), which the lab treats as the session failing.
  *
  * Options (comma-separated): clock=fixed|wall, rate=R (game seconds per wall second; 0 for as fast as the machine
- * allows; default 0), display=none (the game was started by Headless, with no display).
+ * allows; default 0), display=none (the game was started by Headless, with no display), dice=N (the seed of the game's
+ * chance, an unsigned 64-bit number).
  */
 public final class Agent {
     static final ClassDesc CLOCK = ClassDesc.of("stagehand.agent.Clock");
@@ -154,6 +156,7 @@ public final class Agent {
     public static void premain(String args, Instrumentation inst) {
         boolean fixed = false;
         boolean headless = false;
+        boolean dice = false;
         double rate = 0;
         if (args != null && !args.isBlank()) {
             for (String part : args.split(",")) {
@@ -170,13 +173,18 @@ public final class Agent {
                         if (!value.equals("none")) throw new IllegalArgumentException("display is none, not " + value);
                         headless = true;
                     }
+                    case "dice" -> {
+                        Dice.configure(Long.parseUnsignedLong(value));
+                        dice = true;
+                    }
                     default -> throw new IllegalArgumentException("unknown stagehand agent option " + key);
                 }
             }
         }
         Clock.configure(fixed, rate);
-        say("clock=" + (fixed ? "fixed" : "wall") + " step_ns=" + Clock.STEP_NANOS + " rate=" + rate + (headless ? " display=none" : ""));
-        inst.addTransformer(new Fitter(fixed, headless));
+        say("clock=" + (fixed ? "fixed" : "wall") + " step_ns=" + Clock.STEP_NANOS + " rate=" + rate + (headless ? " display=none" : "")
+            + (dice ? " dice=" + Long.toUnsignedString(Dice.seed()) : ""));
+        inst.addTransformer(new Fitter(fixed, headless, dice));
     }
 
     static boolean gameplay(String name) {
@@ -186,17 +194,19 @@ public final class Agent {
     static final class Fitter implements ClassFileTransformer {
         private final boolean fixed;
         private final boolean headless;
+        private final boolean dice;
 
-        Fitter(boolean fixed, boolean headless) {
+        Fitter(boolean fixed, boolean headless, boolean dice) {
             this.fixed = fixed;
             this.headless = headless;
+            this.dice = dice;
         }
 
         @Override
         public byte[] transform(ClassLoader loader, String name, Class<?> redefining, ProtectionDomain domain, byte[] bytes) {
             if (name == null) return null;
             try {
-                return fit(name, bytes, fixed, headless);
+                return fit(name, bytes, fixed, headless, dice);
             } catch (Throwable t) {
                 if (fixed) Clock.turnOff();
                 say("refused " + name + ": " + t + (fixed ? "; the fixed clock is off" : ""));
@@ -206,9 +216,14 @@ public final class Agent {
     }
 
     /** The class as the lab runs it, or null to leave it as the game has it; throws where its code is not as expected. */
-    static byte[] fit(String name, byte[] bytes, boolean fixed, boolean headless) {
+    static byte[] fit(String name, byte[] bytes, boolean fixed, boolean headless, boolean dice) {
+        if (dice && name.startsWith(KAHLUA)) return rollDice(name, bytes);
         if (!name.startsWith("zombie/")) return null;
         byte[] out = fitClock(name, bytes, fixed, headless);
+        if (dice) {
+            byte[] rolled = rollDice(name, out == null ? bytes : out);
+            if (rolled != null) out = rolled;
+        }
         if (fixed && WORKERS.containsKey(name)) out = lockstep(name, out == null ? bytes : out);
         if (!headless) return out;
         byte[] unseen;
@@ -382,6 +397,100 @@ public final class Agent {
             });
         byte[] out = cf.transformClass(model, ct);
         say("in step with the fixed clock: " + name);
+        return out;
+    }
+
+    /** Where the game seeds its generators from entropy, and the Lua interpreter's classes (which roll their own). */
+    static final String SEEDS = "zombie/core/random/PZSeedGenerator";
+    /** The game's generators' base class, whose Next methods read the generator (five times). */
+    static final String GENERATORS = "zombie/core/random/RandAbstract";
+    static final String KAHLUA = "se/krka/kahlua/";
+    static final ClassDesc DICE = ClassDesc.of("stagehand.agent.Dice");
+
+    static boolean newRandom(CodeElement e) {
+        return e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKESPECIAL && calls(e, "java/util/Random", "<init>", "()V");
+    }
+
+    static boolean rolls(CodeElement e) {
+        return newRandom(e) || calls(e, "java/lang/Math", "random", "()D")
+            || calls(e, "java/util/concurrent/ThreadLocalRandom", "nextFloat", "()F")
+            || calls(e, "java/util/Collections", "shuffle", "(Ljava/util/List;)V");
+    }
+
+    static boolean readsGenerator(CodeElement e) {
+        return e instanceof java.lang.classfile.instruction.FieldInstruction f && f.opcode() == Opcode.GETFIELD
+            && f.owner().asInternalName().equals(GENERATORS) && f.name().equalsString("rand");
+    }
+
+    /** How many of the class's calls roll their own chance. */
+    static long rollsIn(ClassModel model) {
+        return model.methods().stream().flatMap(m -> m.code().stream())
+            .mapToLong(c -> c.elementStream().filter(Agent::rolls).count()).sum();
+    }
+
+    /**
+     * The game's chance from the lab's seed ({@link Dice}): PZSeedGenerator.generateSeed answers the seed's bytes, and
+     * every new Random(), Math.random(), ThreadLocalRandom's nextFloat() and Collections.shuffle(list) draws from it.
+     */
+    static byte[] rollDice(String name, byte[] bytes) {
+        ClassFile cf = ClassFile.of();
+        ClassModel model = cf.parse(bytes);
+        boolean seeds = name.equals(SEEDS);
+        if (seeds) codeOf(model, "generateSeed(I)[B");
+        boolean generators = name.equals(GENERATORS);
+        if (generators) {
+            long reads = model.methods().stream().flatMap(m -> m.code().stream())
+                .mapToLong(c -> c.elementStream().filter(Agent::readsGenerator).count()).sum();
+            if (reads != 5) throw new IllegalStateException(GENERATORS + " reads its generator " + reads + " times, not 5");
+        }
+        long rolls = rollsIn(model);
+        if (!seeds && !generators && rolls == 0) return null;
+        MethodTypeDesc seedBytes = MethodTypeDesc.of(ConstantDescs.CD_byte.arrayType(), ConstantDescs.CD_int);
+        ClassTransform ct = ClassTransform.transformingMethods(m -> true, (mb, me) -> {
+            if (!(me instanceof CodeModel code)) {
+                mb.with(me);
+                return;
+            }
+            boolean generate = seeds && key(code.parent().orElseThrow()).equals("generateSeed(I)[B");
+            mb.transformCode(code, new CodeTransform() {
+                @Override
+                public void atStart(CodeBuilder cob) {
+                    if (!generate) return;
+                    Label own = cob.newLabel();
+                    cob.iload(1);
+                    cob.invokestatic(DICE, "seedBytes", seedBytes);
+                    cob.dup();
+                    cob.ifnull(own);
+                    cob.areturn();
+                    cob.labelBinding(own);
+                    cob.pop();
+                }
+
+                @Override
+                public void accept(CodeBuilder cob, CodeElement ce) {
+                    if (generators && readsGenerator(ce)) {
+                        ClassDesc random = ClassDesc.of("java.util.Random");
+                        cob.dup();
+                        cob.with(ce);
+                        cob.invokestatic(DICE, "forThread", MethodTypeDesc.of(random, ConstantDescs.CD_Object, random));
+                    } else if (newRandom(ce)) {
+                        cob.invokestatic(DICE, "randomSeed", LONG);
+                        cob.invokespecial(ClassDesc.of("java.util.Random"), "<init>", MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_long));
+                    } else if (calls(ce, "java/lang/Math", "random", "()D")) {
+                        cob.invokestatic(DICE, "mathRandom", MethodTypeDesc.of(ConstantDescs.CD_double));
+                    } else if (calls(ce, "java/util/concurrent/ThreadLocalRandom", "nextFloat", "()F")) {
+                        cob.pop();
+                        cob.invokestatic(DICE, "nextFloat", MethodTypeDesc.of(ConstantDescs.CD_float));
+                    } else if (calls(ce, "java/util/Collections", "shuffle", "(Ljava/util/List;)V")) {
+                        cob.invokestatic(DICE, "shuffle", MethodTypeDesc.of(ConstantDescs.CD_void, ClassDesc.of("java.util.List")));
+                    } else {
+                        cob.with(ce);
+                    }
+                }
+            });
+        });
+        byte[] out = cf.transformClass(model, ct);
+        say("dice for " + name + (seeds ? " (its seeds)" : "") + (generators ? " (a stream per thread)" : "") + (rolls > 0 ? " (" + rolls + (rolls == 1 ? " roll)" : " rolls)") : ""));
         return out;
     }
 

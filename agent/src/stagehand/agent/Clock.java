@@ -119,6 +119,11 @@ public final class Clock {
         return fixed ? FRAME_RATE : 0;
     }
 
+    /** The game thread, once the fixed clock's first frame has run. */
+    static Thread gameThread() {
+        return gameThread;
+    }
+
     public static boolean fixed() {
         return fixed;
     }

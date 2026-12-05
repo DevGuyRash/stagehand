@@ -104,6 +104,8 @@ pub struct Spec {
     /// How the game's frames take their step of game time. A fixed tick needs a single-player session: in
     /// multiplayer the server owns the clock.
     pub tick: Tick,
+    /// The seed of the game's chance in a game the lab's agent runs (`dice_seed`): none, made from `seed`.
+    pub dice: Option<u64>,
 }
 
 /// A single-player world's map and the square its player starts on.
@@ -161,11 +163,22 @@ impl Default for Spec {
             start: Start::default(),
             no_display: false,
             tick: Tick::Wall,
+            dice: None,
         }
     }
 }
 
 impl Spec {
+    /// The seed of the game's chance where the lab's agent runs: `dice`, else made from the world's seed (FNV-1a, so
+    /// the same seed gives the same dice on every machine).
+    pub fn dice_seed(&self) -> u64 {
+        self.dice.unwrap_or_else(|| {
+            self.seed
+                .bytes()
+                .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
+        })
+    }
+
     /// Refuse what cannot be played: a single-player game has one player and no accounts, and a fixed tick needs a
     /// single-player game (in multiplayer the server owns the clock, and clients follow it).
     pub fn check(&self) -> Result<()> {
@@ -188,6 +201,9 @@ impl Spec {
                 "a fixed tick ({}) needs a single-player session: in multiplayer the server owns the clock and clients follow it",
                 self.tick
             );
+        }
+        if self.dice.is_some() && !self.uses_agent() {
+            bail!("dice need the lab's agent in the game: a single-player session, --no-display or a fixed tick");
         }
         Ok(())
     }
@@ -723,7 +739,8 @@ impl Session {
             "lab",
             "session-start",
             json!({ "clients": spec.clients, "mods": spec.mods, "seed": spec.seed, "window": [spec.window.0, spec.window.1],
-                    "single_player": spec.single_player, "display": !spec.no_display, "tick": spec.tick.to_string() }),
+                    "single_player": spec.single_player, "display": !spec.no_display, "tick": spec.tick.to_string(),
+                    "dice": spec.uses_agent().then(|| spec.dice_seed().to_string()) }),
         );
         let state: State = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
         let done = Arc::new(AtomicBool::new(false));
@@ -942,7 +959,12 @@ impl Session {
             if let Some(jar) = &agent_jar {
                 // The agent's jar joins the class path, so its no-display main class is found too.
                 let display = if spec.no_display { ",display=none" } else { "" };
-                java.arg(format!("-javaagent:{}={}{display}", jar.display(), spec.tick.agent_options()));
+                java.arg(format!(
+                    "-javaagent:{}={}{display},dice={}",
+                    jar.display(),
+                    spec.tick.agent_options(),
+                    spec.dice_seed()
+                ));
             }
             let main = if spec.no_display { agent::HEADLESS_MAIN } else { "zombie.gameStates.MainScreenState" };
             java.args(["-cp", ".:projectzomboid.jar", main]).arg(format!("-cachedir={}", cache.display())).args([
@@ -1650,6 +1672,15 @@ pub fn stop_recorded(dir: &Path) -> Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dice_come_from_the_worlds_seed_unless_given() {
+        // FNV-1a over the seed's bytes, worked out by hand for "stagehand"; the same seed gives the same dice anywhere.
+        let spec = Spec::default();
+        assert_eq!(spec.dice_seed(), 8_350_989_633_451_404_264);
+        assert_eq!(Spec { dice: Some(12345), ..Spec::default() }.dice_seed(), 12345);
+        assert_ne!(Spec { seed: "other".into(), ..Spec::default() }.dice_seed(), spec.dice_seed());
+    }
 
     #[test]
     fn a_game_gets_a_temporary_folder_of_its_own_in_its_cache() {
