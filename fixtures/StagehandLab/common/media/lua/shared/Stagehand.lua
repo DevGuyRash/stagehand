@@ -251,18 +251,108 @@ local function clockValue(value, label, nonnegative)
     return value
 end
 
+local function newClockSample(seq, ms, t, c)
+    local now = clockValue(S.wallMs(), "wall time", false)
+    local hours = clockValue(t:getWorldAgeHours(), "world age", false)
+    return { seq = seq, time = t, fixed = c ~= nil, initialFrames = c and c.frames(),
+        begin = now, last = now, duration = ms, initialAge = hours, age = hours,
+        worldMax = 0, physicsMax = 0, multipliedMax = 0, updates = 0 }
+end
+
 S.register("clock-sample", function(args)
     if clockSample then error("a clock sample is already running") end
     local ms = S.number(args, 1, 1000, "clock-sample [milliseconds]", true)
     if args[2] or ms < 250 or ms > 10000 then error("clock-sample needs 250 to 10000 wall milliseconds") end
-    local t, c = getGameTime(), fixedClock()
-    local now = clockValue(S.wallMs(), "wall time", false)
-    local hours = clockValue(t:getWorldAgeHours(), "world age", false)
-    clockSample = { seq = S.current, time = t, fixed = c ~= nil, initialFrames = c and c.frames(),
-        begin = now, last = now, duration = ms, initialAge = hours, age = hours,
-        worldMax = 0, physicsMax = 0, multipliedMax = 0, updates = 0 }
+    clockSample = newClockSample(S.current, ms, getGameTime(), fixedClock())
     return S.LATER
 end, "measure actual world time and the largest world and physics steps over a short wall window")
+
+-- The opt-in pilot is only an awake, idle, stock-world test of a day-length setter on a pinned game.
+-- A Lua callback can refuse/restore after observing an oversized update, not act as the native pre-update cap.
+local pilotPausedHook = Events.OnTickEvenPaused
+local checkPausedPilot, pilotPauseRegistered
+local function checkPilotContext(t, c)
+    if not c or c.rate() ~= 1 or isClient() or isServer() then
+        error("clock-pilot needs the lab's single-player --tick 1")
+    end
+    local p = getSpecificPlayer(0)
+    if not p or p:isDead() or p:isAsleep() or p:isMoving() or #ISTimedActionQueue.getTimedActionQueue(p).queue > 0 then
+        error("clock-pilot needs an awake, idle survivor with no queued actions")
+    end
+    if math.abs(clockValue(t:getTrueMultiplier(), "stock multiplier", true) - 1) > 0.0001 then
+        error("clock-pilot needs the stock multiplier 1; turn off other speed changes")
+    end
+end
+
+S.register("clock-pilot", function(args)
+    if clockSample then error("a clock sample is already running") end
+    local permit = S.readLines("stagehand-clock-pilot.txt")
+    if not permit or permit[1] ~= "enabled" then error("start the lab with --clock-pilot") end
+    if not pilotPausedHook then error("this game lacks the paused tick hook needed to restore a clock pilot") end
+    local usage = "clock-pilot <world seconds/wall second, 1..1000> [wall milliseconds, 250..5000]"
+    local target, duration = S.number(args, 1, nil, usage), S.number(args, 2, 1000, usage, true)
+    if args[3] or not (target >= 1 and target <= 1000 and duration >= 250 and duration <= 5000) then error(usage) end
+    local t, c = getGameTime(), fixedClock()
+    checkPilotContext(t, c)
+    local minutes = clockValue(t:getMinutesPerDay(), "day length", true)
+    if minutes <= 0 then error("the original day length is zero") end
+    local w = newClockSample(S.current, 1000, t, c)
+    if not pilotPauseRegistered then
+        pilotPausedHook.Add(checkPausedPilot)
+        pilotPauseRegistered = true
+    end
+    w.pilot = { target = target, duration = duration, original = minutes, multiplierMax = 0 }
+    clockSample = w
+    return S.LATER
+end, "measure and restore a bounded experimental world-clock speed for an idle private solo lab")
+
+local function checkedDayLength(t, minutes)
+    t:setMinutesPerDay(minutes)
+    local read = clockValue(t:getMinutesPerDay(), "day length readback", true)
+    if math.abs(read - minutes) > math.max(0.000001, minutes * 0.000001) then
+        error("the game's day-length setter did not take")
+    end
+    return read
+end
+
+local function startCompressedWindow(w, c)
+    local p = w.pilot
+    if w.rate <= 0 or w.physicsMax <= 0 or w.multipliedMax <= 0 or p.multiplierMax <= 0 then
+        error("the baseline clock did not advance")
+    end
+    if p.target <= w.rate then error("the requested world rate is not faster than the measured baseline") end
+    -- This Build 42 clock adds 30 * getMultiplier() / minutesPerDay world seconds per update. Use
+    -- the observed stable multiplier with a margin below 59, not a larger physics or catch-up step.
+    local wanted = math.max(p.original * w.rate / p.target, p.multiplierMax * 30 / 55)
+    if wanted >= p.original then error("the measured baseline leaves no room for this compression") end
+    local compressed = newClockSample(w.seq, p.duration, w.time, c)
+    p.baselineRate, p.baselinePhysics, p.baselineMultiplied = w.rate, w.physicsMax, w.multipliedMax
+    p.attempted = true
+    -- Test that the Lua setter is actually exposed, without first accelerating.
+    local supported, same = pcall(checkedDayLength, w.time, p.original)
+    if not supported then error("the Lua day-length setter preflight failed: " .. tostring(same)) end
+    if same ~= p.original then error("the same-value day-length preflight changed it") end
+    p.applied = checkedDayLength(w.time, wanted)
+    compressed.pilot = p
+    clockSample = compressed
+end
+
+local function checkPilotUpdate(w, c, now, step, physics, multiplied)
+    local p, t = w.pilot, w.time
+    checkPilotContext(t, c)
+    if now > w.begin + w.duration + 500 then error("the clock-pilot missed its wall deadline") end
+    if t:getMinutesPerDay() ~= (p.applied or p.original) then error("another action changed the day length") end
+    local m = clockValue(t:getMultiplier(), "game multiplier", true)
+    if not p.applied then
+        p.multiplierMax = math.max(p.multiplierMax, m)
+        return
+    end
+    if step > 59 or m * 30 / p.applied > 59 then error("clock-pilot observed an oversized world update") end
+    if math.abs(physics - p.baselinePhysics) > math.max(0.0002, p.baselinePhysics * 0.10)
+        or math.abs(multiplied - p.baselineMultiplied) > math.max(0.0002, p.baselineMultiplied * 0.10) then
+        error("clock-pilot observed a changed physics or multiplied step")
+    end
+end
 
 local function recordClockSample(w, c, now)
     if w.fixed ~= (c ~= nil) then error("the clock source changed during the sample") end
@@ -272,6 +362,7 @@ local function recordClockSample(w, c, now)
     local step = clockValue((hours - w.age) * 3600, "elapsed world step", true)
     local physics = clockValue(w.time:getPhysicsSecondsSinceLastUpdate(), "physics step", true)
     local multiplied = clockValue(w.time:getMultipliedSecondsSinceLastUpdate(), "multiplied step", true)
+    if w.pilot then checkPilotUpdate(w, c, now, step, physics, multiplied) end
     w.worldMax, w.physicsMax, w.multipliedMax = math.max(w.worldMax, step), math.max(w.physicsMax, physics),
         math.max(w.multipliedMax, multiplied)
     w.age, w.last, w.updates = hours, now, w.updates + 1
@@ -280,6 +371,7 @@ local function recordClockSample(w, c, now)
     local wall = (now - w.begin) / 1000
     local world = clockValue((hours - w.initialAge) * 3600, "elapsed world time", true)
     local rate = clockValue(world / wall, "observed world rate", true)
+    w.rate = rate
     local result = string.format(
         "wall_clock=%s wall_s=%.6f world_s=%.6f world_s_per_wall_s=%.6f world_step_max_s=%.6f"
         .. " physics_step_max_s=%.6f multiplied_step_max_s=%.6f updates=%d",
@@ -289,13 +381,61 @@ local function recordClockSample(w, c, now)
     return result
 end
 
+local function finishClockPilot(w, ok, result)
+    clockSample = nil
+    local p = w.pilot
+    if p.attempted then
+        local restored, why = pcall(function()
+            if w.time:getMinutesPerDay() ~= p.original and checkedDayLength(w.time, p.original) ~= p.original then
+                error("the previous day length did not restore exactly")
+            end
+        end)
+        if not restored then
+            result = "day-length restore failed: " .. tostring(why) .. "; original result: " .. tostring(result)
+            S.say("CLOCK-PILOT-RESTORE-FAILED", result)
+            ok = false
+        end
+    end
+    if ok then
+        result = result .. string.format(
+            " target_world_s_per_wall_s=%.6f baseline_world_s_per_wall_s=%.6f"
+            .. " minutes_per_day_before=%.6f minutes_per_day_during=%.6f restored=true",
+            p.target, p.baselineRate, p.original, p.applied)
+        -- A setting that did not produce the requested rate is useful evidence, not a passing pilot.
+        ok = w.rate >= p.target * 0.90 and w.rate <= p.target * 1.10
+        result = result .. " target_met=" .. tostring(ok)
+        S.say("EV", "clock-pilot", "seq=" .. w.seq, result)
+        if not ok then result = "target not achieved: " .. result end
+    end
+    S.answer(w.seq, ok, "clock-pilot", result)
+end
+
 local function finishClockSample(c, now)
     local w = clockSample
     local ok, result = pcall(recordClockSample, w, c, now)
     if ok and not result then return end
+    if w.pilot then
+        if ok and not w.pilot.applied then
+            ok, result = pcall(startCompressedWindow, w, c)
+            if ok then return end
+        end
+        finishClockPilot(w, ok, result)
+        return
+    end
     clockSample = nil
     if ok then S.say("EV", "clock-sample", "seq=" .. w.seq, result) end
     S.answer(w.seq, ok, "clock-sample", result)
+end
+
+-- Normal OnTick completes the pilot; a stopped/paused world still gets its day length back if the paused hook runs.
+checkPausedPilot = function()
+    local w = clockSample
+    if not w or not w.pilot then return end
+    local ok, ended = pcall(function()
+        local c = fixedClock()
+        return not c or c.rate() ~= 1 or c.wallSeconds() * 1000 >= w.begin + w.duration + 500
+    end)
+    if not ok or ended then finishClockPilot(w, false, "clock-pilot ended without a complete window") end
 end
 
 -- A heartbeat for the lab's log: the clock and frame rate every five seconds of real time, and on a fixed tick the

@@ -8,6 +8,7 @@
 //! process owns a session: other stagehand processes reach it through request files in `<evidence>/control`.
 
 pub mod agent;
+mod clock_pilot;
 pub mod events;
 mod evidence;
 mod roster;
@@ -127,6 +128,8 @@ pub struct Spec {
     /// How the game's frames take their step of game time. A fixed tick needs a single-player session: in
     /// multiplayer the server owns the clock.
     pub tick: Tick,
+    /// Permit only the pinned stock single-player world-clock pilot.
+    pub clock_pilot: bool,
     /// The seed of the game's chance in a game the lab's agent runs (`dice_seed`): none, made from `seed`.
     pub dice: Option<u64>,
 }
@@ -187,6 +190,7 @@ impl Default for Spec {
             no_display: false,
             screenshots: false,
             tick: Tick::Wall,
+            clock_pilot: false,
             dice: None,
         }
     }
@@ -207,6 +211,16 @@ impl Spec {
     /// single-player game (in multiplayer the server owns the clock, and clients follow it).
     pub fn check(&self) -> Result<()> {
         self.roster.validate(self.clients)?;
+        if self.clock_pilot
+            && !(self.single_player
+                && self.no_display
+                && self.clients == 1
+                && matches!(self.tick, Tick::Fixed { rate } if rate == 1.0)
+                && self.mods.is_empty()
+                && !self.debug)
+        {
+            bail!("--clock-pilot needs --single-player --no-display --tick 1 with one client, no mods, and no --debug");
+        }
         if self.screenshots && (self.no_display || self.clients == 0) {
             bail!("--screenshots needs a client on a private X display, not --no-display or --clients 0");
         }
@@ -314,7 +328,8 @@ struct Shared {
 /// The game's own words for a load it has given up on: once one is in a side's console, it will not come up.
 /// The fatal lines that are the configuration's or the game's code's doing, not the machine's: a run that says one is
 /// failed at once and not tried again.
-const REFUSALS: &[&str] = &["STAGEHAND agent refused", "[STAGEHAND] SOLO-FAILED"];
+const CLOCK_RESTORE_FAILED: &str = "[STAGEHAND] CLOCK-PILOT-RESTORE-FAILED";
+const REFUSALS: &[&str] = &["STAGEHAND agent refused", "[STAGEHAND] SOLO-FAILED", CLOCK_RESTORE_FAILED];
 
 /// A side's fatal line as the error it is: the configuration's (`Refused`) or the machine's, maybe passing.
 fn fatal_error(what: &str, line: &str) -> anyhow::Error {
@@ -332,6 +347,7 @@ const FATAL: &[&str] = &[
     "STAGEHAND agent refused",
     // The fixture could not start a single-player world.
     "[STAGEHAND] SOLO-FAILED",
+    CLOCK_RESTORE_FAILED,
 ];
 
 type State = Arc<(Mutex<Shared>, Condvar)>;
@@ -811,6 +827,9 @@ impl Session {
         if !cfg!(target_os = "linux") {
             bail!("game sessions need Linux for now");
         }
+        if spec.clock_pilot {
+            clock_pilot::check_game(&game.jar).map_err(|error| Refused(format!("clock pilot: {error:#}")))?;
+        }
         if spec.clients > 0 && !spec.no_display {
             for tool in ["Xvfb", "xdotool"] {
                 if Command::new("sh")
@@ -1023,6 +1042,9 @@ impl Session {
             let cache = dir.join(format!("{source}-cache"));
             let ids = install_mods(&cache.join("mods"), spec)?;
             std::fs::create_dir_all(cache.join("Lua"))?;
+            if spec.clock_pilot {
+                std::fs::write(cache.join("Lua/stagehand-clock-pilot.txt"), "enabled\n")?;
+            }
             let user = if spec.single_player {
                 // The fixture starts this world from the main menu, the way the menu's own quick start does.
                 let at = &spec.start;

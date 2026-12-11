@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "cli/clock_pilot.rs"]
+mod clock_pilot;
 #[path = "../../stagehand/tests/support/fake_game.rs"]
 mod fake_game;
 #[cfg(target_os = "linux")]
