@@ -76,6 +76,17 @@ impl Scenario {
         for (i, s) in self.steps.iter().enumerate() {
             let kinds =
                 [s.send.is_some(), s.console.is_some(), s.speed.is_some(), s.wait_s.is_some(), s.event.is_some()];
+            // Predicates without a field would be silently ignored by matching only the kind and source.
+            if let Some(event) = &s.event
+                && event.field.as_deref().is_none_or(|field| field.trim().is_empty())
+            {
+                if event.at_least.is_some() {
+                    bail!("step {}: event.at_least requires a non-empty event.field", i + 1);
+                }
+                if event.contains.is_some() {
+                    bail!("step {}: event.contains requires a non-empty event.field", i + 1);
+                }
+            }
             if kinds.iter().filter(|k| **k).count() != 1 {
                 bail!("step {} must be exactly one of send, console, speed, wait_s or event", i + 1);
             }
@@ -151,8 +162,10 @@ fn matches(event: &Value, wait: &EventWait) -> bool {
     {
         return false;
     }
-    let Some(field) = &wait.field else { return true };
-    let value = &event[field.as_str()];
+    let value = wait.field.as_deref().filter(|field| !field.trim().is_empty()).and_then(|field| event.get(field));
+    let Some(value) = value else {
+        return wait.at_least.is_none() && wait.contains.is_none();
+    };
     if let Some(min) = wait.at_least
         && !value.as_f64().is_some_and(|v| v >= min)
     {
@@ -314,6 +327,30 @@ pub fn selftest() -> Scenario {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contains_null_needs_an_explicit_field_value() {
+        let wait = EventWait {
+            kind: "beat".into(),
+            source: Some("client0".into()),
+            field: Some("actor".into()),
+            at_least: None,
+            contains: Some("null".into()),
+        };
+        let missing = serde_json::json!({ "kind": "beat", "source": "client0" });
+        let null = serde_json::json!({ "kind": "beat", "source": "client0", "actor": null });
+        let text = serde_json::json!({ "kind": "beat", "source": "client0", "actor": "actor is null" });
+        assert!(!matches(&missing, &wait), "an absent field is not a JSON null");
+        assert!(matches(&null, &wait), "explicit JSON null still has its text representation");
+        assert!(matches(&text, &wait), "text values still use substring matching");
+        assert!(!matches(&null, &EventWait { field: None, ..wait.clone() }));
+        let empty = serde_json::json!({ "kind": "beat", "source": "client0", "": null });
+        assert!(!matches(&empty, &EventWait { field: Some(String::new()), ..wait.clone() }));
+        assert!(
+            matches(&missing, &EventWait { contains: None, ..wait }),
+            "an unused field does not affect the selector"
+        );
+    }
 
     #[test]
     fn a_step_is_exactly_one_thing_and_events_match_by_kind_source_and_field() {

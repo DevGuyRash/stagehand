@@ -1286,6 +1286,34 @@ fn every_scenario_must_address_clients_in_the_resolved_session_before_startup() 
 }
 
 #[test]
+fn an_event_filter_without_a_field_is_refused_before_session_setup() {
+    let lab = Lab::quick(20.0);
+    // Reaching this already occupied folder proves a valid scenario passed preflight, without starting any game.
+    std::fs::create_dir(lab.path("reserved")).unwrap();
+    let cases = [
+        ("kind = 'beat', at_least = 50", "step 2: event.at_least requires a non-empty event.field"),
+        ("kind = 'beat', contains = 'expected'", "step 2: event.contains requires a non-empty event.field"),
+        ("kind = 'beat', field = '', contains = 'null'", "step 2: event.contains requires a non-empty event.field"),
+        ("kind = 'beat', field = '  ', at_least = 50", "step 2: event.at_least requires a non-empty event.field"),
+        ("kind = 'beat', source = 'client0'", "evidence folder already exists"),
+        ("kind = 'beat', field = 'fps', at_least = 50", "evidence folder already exists"),
+        ("kind = 'beat', field = 'state', contains = 'ready'", "evidence folder already exists"),
+    ];
+    for (event, expected) in cases {
+        std::fs::write(
+            lab.path("event.toml"),
+            format!("name = 'event probe'\n[[step]]\nwait_s = 0\n[[step]]\nevent = {{{event}}}\n"),
+        )
+        .unwrap();
+        let out =
+            lab.cmd().args(["scenario", "event.toml", "--game", "missing", "--evidence", "reserved"]).output().unwrap();
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{event}: {stderr}");
+        assert!(stderr.contains(expected), "{event}: {stderr}");
+    }
+}
+
+#[test]
 fn valid_client_targets_and_literal_event_sources_reach_game_discovery() {
     let lab = Lab::quick(20.0);
     let named = concat!(
