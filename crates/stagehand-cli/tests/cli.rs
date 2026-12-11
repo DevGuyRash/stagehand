@@ -1071,6 +1071,80 @@ fn the_log_is_read_by_kind_and_source() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_agent_refusal_before_the_console_is_fatal_without_retry() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let lab = Lab::new(&format!("enforce = \"soft\"\n{QUICK}"), 32.0);
+    let home = lab.path("home");
+    let bin = lab.path("bin");
+    fs::create_dir_all(home.join("Zomboid")).unwrap();
+    fs::create_dir(&bin).unwrap();
+    fs::write(home.join("Zomboid/options.ini"), "termsOfServiceVersion=synthetic-fixture-only\n").unwrap();
+    symlink("/bin/sh", bin.join("sh")).unwrap();
+    symlink("/bin/true", bin.join("xdotool")).unwrap();
+    let executable = |path: &Path, script: &str| {
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // Supply a display number over Stagehand's own pipe without opening a display or running a real X server.
+    executable(&bin.join("Xvfb"), "#!/bin/sh\nprintf '93\\n' > \"/proc/self/fd/$2\"\nexec /bin/sleep 60\n");
+    let game = fake_game(&lab.path("game"));
+    fs::write(lab.path("scenario.toml"), "name = 'early agent'\n[[step]]\nsend = 'client0 ping'\n").unwrap();
+
+    let refusal = "STAGEHAND agent refused zombie/Lua/LuaManager: synthetic incompatible engine";
+    for (name, line, code, attempts) in [("refused", refusal, 1, 1), ("generic", "synthetic generic JVM exit", 75, 2)] {
+        executable(&game.join("jre64/bin/java"), &format!("#!/bin/sh\nprintf '%s\\n' '{line}'\nexit 86\n"));
+        let out = lab
+            .cmd()
+            .env("HOME", &home)
+            .env("PATH", &bin)
+            .args([
+                "scenario",
+                "scenario.toml",
+                "--single-player",
+                "--no-wait",
+                "--attempts",
+                "2",
+                "--client-heap",
+                "1024",
+                "--game",
+            ])
+            .arg(&game)
+            .args(["--evidence", name])
+            .output()
+            .unwrap();
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{stderr}");
+        let report = report_of(&lab, name);
+        let checks = report["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), attempts, "{report}");
+        let path = if code == 1 {
+            assert_eq!(checks[0]["status"], "FAILED");
+            assert!(checks[0]["detail"].as_str().unwrap().contains(refusal), "{report}");
+            assert!(!lab.path("refused.failed-1").exists());
+            let ev = lab.path("refused");
+            let data = fs::read_to_string(ev.join("events.jsonl")).unwrap();
+            assert!(
+                data.lines().any(|line| {
+                    let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                    event["source"] == "client0" && event["kind"] == "fatal" && event["line"].as_str() == Some(refusal)
+                }),
+                "{data}"
+            );
+            ev
+        } else {
+            assert!(checks.iter().all(|c| c["status"] == "NOT RUN"), "{report}");
+            assert!(lab.path("generic.failed-2/client0.log").is_file());
+            lab.path("generic.failed-1")
+        };
+        assert!(!path.join("client0-cache/console.txt").exists());
+        assert_eq!(fs::read_to_string(path.join("client0.log")).unwrap().trim(), line);
+    }
+}
+
 #[test]
 fn a_malformed_scenario_is_refused_before_any_game_starts() {
     let lab = Lab::quick(20.0);

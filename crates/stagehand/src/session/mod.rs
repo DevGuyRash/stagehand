@@ -1134,6 +1134,14 @@ impl Session {
         }
         for (what, child) in &mut self.others {
             if let Some(status) = child.try_wait()? {
+                // A client that exited before READY may have refused the game from the JVM's output,
+                // before its game console existed. Preserve that diagnosis instead of retrying a refusal.
+                if what.starts_with("client") {
+                    early_fatal(&self.dir.join(format!("{what}.log")), what, &self.log, &self.state);
+                    if let Some(line) = self.state.0.lock().ok().and_then(|s| s.fatal.get(what).cloned()) {
+                        return Err(fatal_error(what, &line));
+                    }
+                }
                 bail!("{what} exited: {status}");
             }
         }
