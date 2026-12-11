@@ -1313,6 +1313,80 @@ fn an_event_filter_without_a_field_is_refused_before_session_setup() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_send_reply_can_be_checked_exactly_without_changing_substring_expectations() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let lab = Lab::new(&format!("enforce = \"soft\"\n{QUICK}"), 32.0);
+    let home = lab.path("home");
+    fs::create_dir_all(home.join("Zomboid")).unwrap();
+    fs::write(home.join("Zomboid/options.ini"), "termsOfServiceVersion=synthetic-fixture-only\n").unwrap();
+    let game = fake_game(&lab.path("game"));
+    let java = game.join("jre64/bin/java");
+    // Rehearse only the disposable server's ready and command/ACK files, never Lua or a real game.
+    fs::write(
+        &java,
+        r#"#!/bin/bash
+set -eu
+cache=
+for arg; do
+    case "$arg" in
+        -cachedir=*) cache=${arg#-cachedir=} ;;
+    esac
+done
+[[ -n "$cache" ]] || exit 90
+log="$cache/server-console.txt"
+cmd="$cache/Lua/stagehand-cmd.txt"
+printf 'SERVER STARTED\n' > "$log"
+last=
+while :; do
+    if IFS= read -r -t 0.02 control && [[ "$control" == quit ]]; then
+        exit 0
+    fi
+    if [[ -f "$cmd" ]] && read -r seq verb < "$cmd" && [[ "$seq" != "$last" ]]; then
+        [[ "$verb" == probe-reset-value ]] || exit 91
+        last=$seq
+        printf '[STAGEHAND] ACK %s ok %s 10\n' "$seq" "$verb" >> "$log"
+    fi
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        lab.path("expect.toml"),
+        "name = 'reset value'\nkeep_going = true\n\
+         [[step]]\nname = 'legacy accepts 10'\nsend = 'server probe-reset-value'\nexpect = '0'\n\
+         [[step]]\nname = 'exact rejects 10'\nsend = 'server probe-reset-value'\nexpect_exact = '0'\n\
+         [[step]]\nname = 'exact accepts 10'\nsend = 'server probe-reset-value'\nexpect_exact = '10'\n",
+    )
+    .unwrap();
+    let child = lab
+        .cmd()
+        .env("HOME", &home)
+        .args(["scenario", "expect.toml", "--clients", "0", "--no-wait", "--attempts", "1", "--server-heap", "512"])
+        .arg("--game")
+        .arg(&game)
+        .args(["--evidence", "ev"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (out, _) = finish(child, Duration::from_secs(20));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+
+    let report = report_of(&lab, "ev");
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 5, "{report}");
+    assert_eq!(checks[2]["status"], "PASSED");
+    assert_eq!(checks[3]["status"], "FAILED");
+    assert_eq!(checks[4]["status"], "PASSED");
+    assert!(checks[3]["detail"].as_str().unwrap().contains("expected exactly \"0\", got ok 10"), "{report}");
+}
+
 #[test]
 fn valid_client_targets_and_literal_event_sources_reach_game_discovery() {
     let lab = Lab::quick(20.0);

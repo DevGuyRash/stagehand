@@ -43,6 +43,8 @@ pub struct Step {
     pub name: Option<String>,
     pub send: Option<String>,
     pub expect: Option<String>,
+    /// Match the full recorded reply, rather than a substring.
+    pub expect_exact: Option<String>,
     #[serde(default)]
     pub fails: bool,
     pub console: Option<String>,
@@ -89,6 +91,14 @@ impl Scenario {
             }
             if kinds.iter().filter(|k| **k).count() != 1 {
                 bail!("step {} must be exactly one of send, console, speed, wait_s or event", i + 1);
+            }
+            if s.expect_exact.is_some() {
+                if s.expect.is_some() {
+                    bail!("step {}: expect and expect_exact are mutually exclusive", i + 1);
+                }
+                if s.send.is_none() {
+                    bail!("step {}: expect_exact requires send", i + 1);
+                }
             }
             for (field, seconds) in [("wait_s", s.wait_s), ("timeout_s", s.timeout_s)] {
                 if let Some(seconds) = seconds
@@ -212,6 +222,11 @@ fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
             format!("{} {} ({} ms)", if ack.ok { "ok" } else { "fail" }, ack.result, ack.round_trip.as_millis());
         if ack.ok == s.fails {
             return Ok((false, format!("expected {}: {shown}", if s.fails { "a failure" } else { "ok" })));
+        }
+        if let Some(expect) = &s.expect_exact
+            && ack.result.as_str() != expect.as_str()
+        {
+            return Ok((false, format!("expected exactly {expect:?}, got {shown}")));
         }
         if let Some(expect) = &s.expect
             && !ack.result.contains(expect.as_str())
@@ -371,5 +386,16 @@ mod tests {
         assert!(matches(&beat, &wait("side", None, Some("cli"))));
         assert!(!matches(&beat, &EventWait { source: Some("server".into()), ..wait("side", None, None) }));
         assert!(selftest().keep_going, "the selftest reports every step");
+    }
+
+    #[test]
+    fn an_exact_expectation_requires_send_and_excludes_substring_mode() {
+        let parse =
+            |step: &str| -> Scenario { toml::from_str(&format!("name = 'exact mode'\n[[step]]\n{step}")).unwrap() };
+        let both = parse("send = 'server ping'\nexpect = '0'\nexpect_exact = '10'");
+        assert!(both.check().unwrap_err().to_string().contains("mutually exclusive"));
+        let no_send = parse("wait_s = 0\nexpect_exact = '0'");
+        assert!(no_send.check().unwrap_err().to_string().contains("expect_exact requires send"));
+        assert!(parse("send = 'server ping'\nexpect_exact = ''").check().is_ok());
     }
 }
