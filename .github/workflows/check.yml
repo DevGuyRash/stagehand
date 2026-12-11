@@ -47,6 +47,11 @@ jobs:
       - run: |
           javac --release 25 -Xlint:all -Werror -d "$RUNNER_TEMP/agent" $(find agent/src -name '*.java' | sort)
           diff -r "$RUNNER_TEMP/agent" agent/classes
+      - name: Verify that existing workers start the new dice epoch
+        timeout-minutes: 2
+        run: |
+          javac --release 25 -Xlint:all -Werror -d "$RUNNER_TEMP/dice-test" agent/src/stagehand/agent/Dice.java $(find agent/tests -name '*.java' | sort)
+          java -cp "$RUNNER_TEMP/dice-test" stagehand.agent.DiceEpochTest
   other:
     strategy:
       matrix:
