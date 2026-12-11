@@ -64,23 +64,47 @@ pub fn number(v: &Value) -> Option<f64> {
 /// The fields of a fixture's unquoted `key=value` text. Boolean tokens and finite numbers take precedence
 /// over strings because the text protocol gives them the same spelling.
 pub fn fields(text: &str) -> Map<String, Value> {
+    parse_fields(text, false).expect("legacy fields never fail to parse")
+}
+
+fn observation_string(text: &str) -> Option<Value> {
+    let mut bytes = text.bytes();
+    let mut decoded = Vec::with_capacity(text.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)? as u8;
+            let low = char::from(bytes.next()?).to_digit(16)? as u8;
+            decoded.push(high * 16 + low);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8(decoded).ok().map(Value::String)
+}
+
+fn parse_fields(text: &str, typed: bool) -> Option<Map<String, Value>> {
     let mut out = Map::new();
-    for word in text.split_whitespace() {
+    // The typed wire escapes ASCII separators, not Unicode text like a non-breaking space.
+    for word in text.split(|ch: char| if typed { ch.is_ascii_whitespace() } else { ch.is_whitespace() }) {
         if let Some((k, v)) = word.split_once('=')
             && !k.is_empty()
         {
             let value = match v {
                 "true" => Value::Bool(true),
                 "false" => Value::Bool(false),
-                _ => match v.parse::<f64>() {
-                    Ok(n) if n.is_finite() => json!(n),
-                    _ => json!(v),
-                },
+                _ if typed && v.starts_with("s:") => observation_string(&v[2..])?,
+                _ => typed
+                    .then(|| {
+                        v.parse::<i64>().ok().map(|n| json!(n)).or_else(|| v.parse::<u64>().ok().map(|n| json!(n)))
+                    })
+                    .flatten()
+                    .or_else(|| v.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| json!(n)))
+                    .unwrap_or_else(|| json!(v)),
             };
             out.insert(k.to_string(), value);
         }
     }
-    out
+    Some(out)
 }
 
 /// What one `[STAGEHAND]` console line says.
@@ -88,6 +112,7 @@ pub fn fields(text: &str) -> Map<String, Value> {
 pub enum Said {
     Ack { seq: u64, ok: bool, verb: String, result: String },
     Event { kind: String, text: String },
+    Observation { kind: String, fields: Map<String, Value> },
     Ready(String),
     Other(String),
 }
@@ -95,7 +120,8 @@ pub enum Said {
 /// The fixture's message in a console line (the game prefixes its own log fields), if the line holds one.
 pub fn parse(line: &str) -> Option<Said> {
     let at = line.find("[STAGEHAND] ")?;
-    let message = line[at + "[STAGEHAND] ".len()..].trim_end();
+    let message = line[at + "[STAGEHAND] ".len()..].trim_end_matches(['\r', '\n']);
+    let message = if message.starts_with("OBS ") { message } else { message.trim_end() };
     let mut words = message.splitn(2, ' ');
     let head = words.next().unwrap_or("");
     let rest = words.next().unwrap_or("");
@@ -116,6 +142,30 @@ pub fn parse(line: &str) -> Option<Said> {
             let mut p = rest.splitn(2, ' ');
             Said::Event { kind: p.next().unwrap_or("").to_string(), text: p.next().unwrap_or("").to_string() }
         }
+        "OBS" => {
+            let (header, actor) = rest.split_once('\t').map_or((rest, None), |(header, actor)| (header, Some(actor)));
+            let mut parts = header.splitn(5, ' ');
+            let seq: u64 = parts.next()?.parse().ok()?;
+            let update: u64 = parts.next()?.parse().ok()?;
+            let hours: f64 = parts.next()?.parse().ok()?;
+            if seq == 0 || !hours.is_finite() {
+                return None;
+            }
+            let kind = parts.next()?.to_owned();
+            if kind.is_empty() || kind.chars().any(char::is_whitespace) {
+                return None;
+            }
+            let mut fields = parse_fields(parts.next().unwrap_or_default(), true)?;
+            fields.insert("command_observation".into(), json!(true));
+            fields.insert("seq".into(), json!(seq));
+            fields.insert("update".into(), json!(update));
+            fields.insert("world_age_hours".into(), json!(hours));
+            fields.remove("actor");
+            if let Some(actor) = actor {
+                fields.insert("actor".into(), json!(actor));
+            }
+            Said::Observation { kind, fields }
+        }
         "READY" => Said::Ready(rest.to_string()),
         _ => Said::Other(message.to_string()),
     })
@@ -124,6 +174,44 @@ pub fn parse(line: &str) -> Option<Said> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observations_keep_integer_precision_and_verbatim_optional_actor() {
+        let line = "LOG f:0> [STAGEHAND] OBS 17 42 12.25 probe count=9007199254740993 actor=fake\tScout\u{a0}\r\n";
+        let Some(Said::Observation { kind, fields }) = parse(line) else { panic!("no observation") };
+        assert_eq!(kind, "probe");
+        assert_eq!(fields["seq"].as_u64(), Some(17));
+        assert_eq!(fields["update"].as_u64(), Some(42));
+        assert_eq!(fields["count"].as_u64(), Some(9_007_199_254_740_993));
+        assert_eq!(fields["world_age_hours"].as_f64(), Some(12.25));
+        assert_eq!(fields["actor"], "Scout\u{a0}");
+        let Some(Said::Observation { fields, .. }) = parse("[STAGEHAND] OBS 19 0 0 clock actor=fake") else {
+            panic!("no actorless observation")
+        };
+        assert!(!fields.contains_key("actor"));
+        assert_eq!(parse("[STAGEHAND] OBS 0 0 0 zero"), None);
+        assert_eq!(parse("[STAGEHAND] OBS 19 0 NaN invalid"), None);
+    }
+
+    #[test]
+    fn typed_string_fields_are_not_numbers_booleans_or_normalized_values() {
+        let Some(Said::Observation { fields, .. }) = parse(
+            "[STAGEHAND] OBS 17 8 1 probe literal=s:true numeric=s:42 phrase=s:a%20b%25\u{a0} real=true count=42 empty=s:",
+        ) else {
+            panic!("no observation")
+        };
+        assert_eq!(fields["literal"], "true");
+        assert_eq!(fields["numeric"], "42");
+        assert_eq!(fields["phrase"], "a b%\u{a0}");
+        assert_eq!(fields["real"], true);
+        assert_eq!(fields["count"].as_u64(), Some(42));
+        assert_eq!(fields["empty"], "");
+        assert!(parse("[STAGEHAND] OBS 17 8 1 probe literal=s:bad%X").is_none());
+        assert!(parse("[STAGEHAND] OBS 17 8 1 probe literal=s:bad%FF").is_none());
+        let old = super::fields("literal=true numeric=42 phrase=a_b");
+        assert_eq!(old["literal"], true);
+        assert_eq!(old["numeric"].as_f64(), Some(42.0));
+    }
 
     #[test]
     fn fixture_lines_are_read_through_the_games_own_prefix() {
