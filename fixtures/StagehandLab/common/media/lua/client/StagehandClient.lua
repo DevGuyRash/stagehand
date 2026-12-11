@@ -177,23 +177,77 @@ Events.OnTick.Add(function()
     end
 end)
 
--- equip <fullType> / wear <fullType>: a carried item equipped or worn the vanilla way (inventories are the server's:
--- `give` it there first).
-S.register("equip", function(args)
-    local p = player()
-    local item = p:getInventory():getFirstTypeRecurse(args[1])
-    if not item then error("not carried") end
-    ISTimedActionQueue.add(ISEquipWeaponAction:new(p, item, 20, true, item:isTwoHandWeapon()))
-    return item:getFullType()
-end, "equip a carried item")
+-- equip <fullType> / wear <fullType>: inventory is the server's; give the item there first.
+-- The queue can finish on the client before the resulting hand or worn slot is replicated.
+local dressing = {}
 
-S.register("wear", function(args)
+local function matchesItem(item, request)
+    return item ~= nil and item:getID() == request.id and item:getFullType() == request.fullType
+end
+
+local function inPlace(request)
+    local p = request.player
+    if request.verb == "wear" then
+        return matchesItem(p:getWornItems():getItemById(request.id), request)
+    end
+    return matchesItem(p:getPrimaryHandItem(), request)
+        and matchesItem(p:getSecondaryHandItem(), request) == request.twoHands
+end
+
+local function watchCancel(action, name, request)
+    -- Only this action, and still call its vanilla handler (including its own queue cleanup).
+    local original = action[name]
+    action[name] = function(self, ...)
+        request.cancelled = true
+        return original(self, ...)
+    end
+end
+
+local function dress(verb, args)
+    if not args[1] or args[2] then error(verb .. " <fullType>") end
     local p = player()
+    if not p or p:isDead() then error("no living survivor") end
     local item = p:getInventory():getFirstTypeRecurse(args[1])
-    if not item then error("not carried") end
-    ISTimedActionQueue.add(ISWearClothing:new(p, item))
-    return item:getFullType()
-end, "wear a carried garment or bag")
+    if not item then error("not carried: " .. args[1]) end
+    local action
+    if verb == "equip" then
+        action = ISEquipWeaponAction:new(p, item, 20, true, item:isTwoHandWeapon())
+    else
+        action = ISWearClothing:new(p, item)
+    end
+    local request = { seq = S.current, verb = verb, player = p, id = item:getID(), fullType = item:getFullType(),
+        twoHands = action.twoHands == true, deadline = S.wallMs() + 30000 }
+    if inPlace(request) then return request.fullType end
+    watchCancel(action, "stop", request)
+    watchCancel(action, "forceCancel", request)
+    if not ISTimedActionQueue.add(action) then error("queue refused " .. request.fullType) end
+    dressing[#dressing + 1] = request
+    return S.LATER
+end
+
+S.register("equip", function(args) return dress("equip", args) end, "equip a carried item and confirm it is in hand")
+S.register("wear", function(args) return dress("wear", args) end, "wear a carried garment or bag and confirm it is worn")
+
+local function dressingResult(r)
+    if player() ~= r.player or r.player:isDead() then return false, "survivor changed or died" end
+    if r.cancelled then return false, "action interrupted for " .. r.fullType end
+    if inPlace(r) then return true, r.fullType end
+    if S.wallMs() >= r.deadline then return false, "timed out waiting to confirm " .. r.fullType end
+end
+
+local function checkDressing()
+    for i = #dressing, 1, -1 do
+        local r = dressing[i]
+        local ran, ok, result = pcall(dressingResult, r)
+        if not ran or ok ~= nil then
+            table.remove(dressing, i)
+            if not ran then result, ok = ok, false end
+            S.answer(r.seq, ok, r.verb, result)
+        end
+    end
+end
+Events.OnTick.Add(checkDressing)
+if Events.OnTickEvenPaused then Events.OnTickEvenPaused.Add(checkDressing) end
 
 S.register("unequip", function()
     local p = player()
