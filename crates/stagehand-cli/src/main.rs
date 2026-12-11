@@ -456,6 +456,7 @@ fn run(cli: Cli) -> Result<i32> {
                 s.dir.display(),
                 s.dir.display()
             );
+            show_client_readiness(&s);
             let served = s.serve()?;
             if served.stopped {
                 eprintln!("stagehand: STOPPED ({})", served.why);
@@ -1039,6 +1040,17 @@ fn parse_start(s: &str) -> Result<stagehand::session::Start> {
     stagehand::session::Start::parse(s)
 }
 
+fn show_client_readiness(session: &stagehand::session::Session) {
+    for ready in session.client_readiness() {
+        let client = ready.client;
+        let seconds = ready.after_ms as f64 / 1000.0;
+        match ready.fps {
+            Some(fps) => eprintln!("stagehand: client{client} ready in {seconds:.3} s ({fps} FPS)"),
+            None => eprintln!("stagehand: client{client} ready in {seconds:.3} s (FPS unavailable)"),
+        }
+    }
+}
+
 /// Start the session the arguments describe, or the exit code of why it did not start (75: NOT RUN).
 fn start_session(
     a: &SessionArgs,
@@ -1139,6 +1151,7 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<
             }
         }
     };
+    show_client_readiness(&session);
     report.checks.push(stagehand::verify::Check {
         name: "session".into(),
         status: Status::Passed,

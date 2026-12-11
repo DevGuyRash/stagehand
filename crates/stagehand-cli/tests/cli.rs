@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 
 #[path = "../../stagehand/tests/support/fake_game.rs"]
 mod fake_game;
+#[cfg(target_os = "linux")]
+#[path = "cli/session_ready.rs"]
+mod session_ready;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
