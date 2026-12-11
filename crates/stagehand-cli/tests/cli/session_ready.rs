@@ -257,7 +257,8 @@ fn a_zero_heap_for_an_active_role_is_refused_before_any_evidence_or_game_lookup(
 #[test]
 fn the_soft_session_cap_adds_processes_but_not_their_threads() {
     // Each fake client owns 32 MiB plus its interpreter. This is a process/cap test, not a game benchmark.
-    let portable_python = Command::new("sh").args(["-c", "command -v python3"]).output().unwrap();
+    // The child's isolated PATH cannot resolve an interpreter through a toolchain shim.
+    let portable_python = Command::new("python3").args(["-c", "import sys; print(sys.executable)"]).output().unwrap();
     let python = PathBuf::from(text(&portable_python.stdout).trim());
     assert!(portable_python.status.success() && python.is_absolute(), "the CLI tests need Python 3");
     for (clients, threads, cap, expected_exit) in [(1, 0, 0.06, 0), (2, 0, 0.06, 75), (2, 0, 0.14, 0), (1, 3, 0.06, 0)]
