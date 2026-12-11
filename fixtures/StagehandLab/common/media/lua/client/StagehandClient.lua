@@ -36,8 +36,30 @@ end)
 -- the session's sandbox read the way the game's own server reads its file (older versions migrated), the session's
 -- seed, a new survivor with no traits, and the player put on the session's start square (the world reads
 -- selectedDebugScenario.startLoc as it places the player). A start that fails says SOLO-FAILED, which ends the session.
+-- starting belongs to this Lua environment. The host arms a separate file in this private cache for the whole boot.
 local starting = false
+local soloPhaseFile = "stagehand-solo-phase.txt"
+
+local function readSoloPhase()
+    local lines = S.readLines(soloPhaseFile)
+    local phase = lines and #lines == 1 and lines[1]
+    if phase ~= "armed" and phase ~= "reload-requested" and phase ~= "claimed" then
+        error("missing or invalid solo bootstrap phase; not starting another world")
+    end
+    return phase
+end
+
+local function writeSoloPhase(phase)
+    local marker = assert(getFileWriter(soloPhaseFile, false, false), "could not open the solo bootstrap phase")
+    marker:write(phase .. "\n")
+    marker:close()
+    -- The game's writer may not report a write error. Read back before requesting a reload or touching the world.
+    if readSoloPhase() ~= phase then error("could not persist solo bootstrap phase " .. phase) end
+end
+
 local function startSolo(lines)
+    local phase = readSoloPhase()
+    if phase == "claimed" then return end
     local map, x, y, z, seed = lines[1], tonumber(lines[2]), tonumber(lines[3]), tonumber(lines[4]), lines[5]
     if not (x and y and z) then error("stagehand-solo.txt holds no start square") end
     local defaultMods = ActiveMods.getById("default")
@@ -45,14 +67,14 @@ local function startSolo(lines)
     if ActiveMods.requiresResetLua(defaultMods) then
         -- The Lua loaded is not these mods': the game reloads it for them (after this event, through its own deferred
         -- reset) and the fixture starts again from the menu. Once only: a second mismatch is a failure, not a loop.
-        if S.readLines("stagehand-solo-reloaded.txt") then error("the session's mods still differ from the loaded Lua after one reload") end
-        local marker = getFileWriter("stagehand-solo-reloaded.txt", true, false)
-        marker:write("reloaded\n")
-        marker:close()
+        if phase ~= "armed" then error("the session's mods still differ from the loaded Lua after one reload") end
+        writeSoloPhase("reload-requested")
         S.say("SOLO reloading Lua for the session's mods")
         getCore():DelayResetLua("default", "modsChanged")
         return
     end
+    -- Claim the attempt, not success. A failure after this must not create another save on a later menu entry.
+    writeSoloPhase("claimed")
     local options = getSandboxOptions()
     options:resetToDefault()
     if not options:loadServerLuaFile("stagehand") then error("the session's sandbox file did not load") end
@@ -177,23 +199,77 @@ Events.OnTick.Add(function()
     end
 end)
 
--- equip <fullType> / wear <fullType>: a carried item equipped or worn the vanilla way (inventories are the server's:
--- `give` it there first).
-S.register("equip", function(args)
-    local p = player()
-    local item = p:getInventory():getFirstTypeRecurse(args[1])
-    if not item then error("not carried") end
-    ISTimedActionQueue.add(ISEquipWeaponAction:new(p, item, 20, true, item:isTwoHandWeapon()))
-    return item:getFullType()
-end, "equip a carried item")
+-- equip <fullType> / wear <fullType>: inventory is the server's; give the item there first.
+-- The queue can finish on the client before the resulting hand or worn slot is replicated.
+local dressing = {}
 
-S.register("wear", function(args)
+local function matchesItem(item, request)
+    return item ~= nil and item:getID() == request.id and item:getFullType() == request.fullType
+end
+
+local function inPlace(request)
+    local p = request.player
+    if request.verb == "wear" then
+        return matchesItem(p:getWornItems():getItemById(request.id), request)
+    end
+    return matchesItem(p:getPrimaryHandItem(), request)
+        and matchesItem(p:getSecondaryHandItem(), request) == request.twoHands
+end
+
+local function watchCancel(action, name, request)
+    -- Only this action, and still call its vanilla handler (including its own queue cleanup).
+    local original = action[name]
+    action[name] = function(self, ...)
+        request.cancelled = true
+        return original(self, ...)
+    end
+end
+
+local function dress(verb, args)
+    if not args[1] or args[2] then error(verb .. " <fullType>") end
     local p = player()
+    if not p or p:isDead() then error("no living survivor") end
     local item = p:getInventory():getFirstTypeRecurse(args[1])
-    if not item then error("not carried") end
-    ISTimedActionQueue.add(ISWearClothing:new(p, item))
-    return item:getFullType()
-end, "wear a carried garment or bag")
+    if not item then error("not carried: " .. args[1]) end
+    local action
+    if verb == "equip" then
+        action = ISEquipWeaponAction:new(p, item, 20, true, item:isTwoHandWeapon())
+    else
+        action = ISWearClothing:new(p, item)
+    end
+    local request = { seq = S.current, verb = verb, player = p, id = item:getID(), fullType = item:getFullType(),
+        twoHands = action.twoHands == true, deadline = S.wallMs() + 30000 }
+    if inPlace(request) then return request.fullType end
+    watchCancel(action, "stop", request)
+    watchCancel(action, "forceCancel", request)
+    if not ISTimedActionQueue.add(action) then error("queue refused " .. request.fullType) end
+    dressing[#dressing + 1] = request
+    return S.LATER
+end
+
+S.register("equip", function(args) return dress("equip", args) end, "equip a carried item and confirm it is in hand")
+S.register("wear", function(args) return dress("wear", args) end, "wear a carried garment or bag and confirm it is worn")
+
+local function dressingResult(r)
+    if player() ~= r.player or r.player:isDead() then return false, "survivor changed or died" end
+    if r.cancelled then return false, "action interrupted for " .. r.fullType end
+    if S.wallMs() >= r.deadline then return false, "timed out waiting to confirm " .. r.fullType end
+    if inPlace(r) then return true, r.fullType end
+end
+
+local function checkDressing()
+    for i = #dressing, 1, -1 do
+        local r = dressing[i]
+        local ran, ok, result = pcall(dressingResult, r)
+        if not ran or ok ~= nil then
+            table.remove(dressing, i)
+            if not ran then result, ok = ok, false end
+            S.answer(r.seq, ok, r.verb, result)
+        end
+    end
+end
+Events.OnTick.Add(checkDressing)
+if Events.OnTickEvenPaused then Events.OnTickEvenPaused.Add(checkDressing) end
 
 S.register("unequip", function()
     local p = player()
@@ -224,12 +300,63 @@ S.register("busy", function(args)
     return "busy"
 end, "start a long stationary action")
 
+-- The stock sit action only requests an animation at start, and can finish even if the survivor never sat.
+local sitting
 S.register("sit", function()
     local p = player()
+    if not p or p:isDead() then error("no living survivor") end
+    if sitting then error("a sit request is already pending") end
+    if p:isSitOnGround() then return "sitting" end
+
+    local action = ISSitOnGround:new(p)
+    local request = { seq = S.current, player = p, action = action, deadline = S.wallMs() + 30000 }
+    local start, perform = action.start, action.perform
+    local function owns(self)
+        return self == action and ISTimedActionQueue.getTimedActionQueue(p).current == action
+    end
+    action.start = function(self, ...)
+        local beganStanding = owns(self) and not p:isSitOnGround()
+        local result = start(self, ...)
+        if self == action then request.beganStanding = beganStanding end
+        return result
+    end
+    action.perform = function(self, ...)
+        local sat = owns(self) and request.beganStanding and p:isSitOnGround()
+            and p:getVariableBoolean("SitGroundStarted")
+        local result = perform(self, ...)
+        if self == action then request.finished, request.sat = true, sat end
+        return result
+    end
+    watchCancel(action, "stop", request)
+    watchCancel(action, "forceCancel", request)
     ISTimedActionQueue.clear(p)
-    ISTimedActionQueue.add(ISSitOnGround:new(p))
-    return "sitting"
-end, "sit on the ground")
+    if not ISTimedActionQueue.add(action) then error("queue refused the sit action") end
+    sitting = request
+    return S.LATER
+end, "sit on the ground and confirm the survivor is seated")
+
+local function sittingResult(r)
+    if player() ~= r.player or r.player:isDead() then return false, "survivor changed or died" end
+    if r.cancelled then return false, "sit action interrupted" end
+    if S.wallMs() >= r.deadline then return false, "timed out waiting to sit" end
+    if r.finished then
+        if r.sat and r.player:isSitOnGround() then return true, "sitting" end
+        return false, "sit action finished without seating the survivor"
+    end
+    if not ISTimedActionQueue.hasAction(r.action) then return false, "sit action left its queue before finishing" end
+end
+
+local function checkSitting()
+    if not sitting then return end
+    local r = sitting
+    local ran, ok, result = pcall(sittingResult, r)
+    if ran and ok == nil then return end
+    sitting = nil
+    if not ran then result, ok = ok, false end
+    S.answer(r.seq, ok, "sit", result)
+end
+Events.OnTick.Add(checkSitting)
+if Events.OnTickEvenPaused then Events.OnTickEvenPaused.Add(checkSitting) end
 
 S.register("idle", function()
     local p = player()
@@ -255,19 +382,25 @@ end, "hold aim on or off")
 S.register("act", function(args)
     local p = player()
     local inv = p:getInventory()
-    ISTimedActionQueue.clear(p)
+    local action
     if args[1] == "read" then
         local book = inv:getFirstTypeRecurse(args[2] or "Base.Book")
         if not book then error("no book carried") end
-        ISTimedActionQueue.add(ISReadABook:new(p, book))
+        action = ISReadABook:new(p, book)
     elseif args[1] == "eat" then
-        local food = args[2] and inv:getFirstTypeRecurse(args[2])
-            or inv:getFirstTypeRecurse("Base.TinnedBeans_Open") or inv:getFirstTypeRecurse("Base.Apple")
-        if not food then error("no food carried") end
-        ISTimedActionQueue.add(ISEatFoodAction:new(p, food, 1))
+        local food
+        if args[2] then
+            food = inv:getFirstTypeRecurse(args[2])
+        else
+            food = inv:getFirstTypeRecurse("Base.TinnedBeans_Open") or inv:getFirstTypeRecurse("Base.Apple")
+        end
+        if not food then error("no food carried" .. (args[2] and ": " .. args[2] or "")) end
+        action = ISEatFoodAction:new(p, food, 1)
     else
         error("act <read|eat> [fullType]")
     end
+    ISTimedActionQueue.clear(p)
+    ISTimedActionQueue.add(action)
     return "acting " .. args[1]
 end, "start one of the game's own long actions")
 

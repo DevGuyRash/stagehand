@@ -1,0 +1,184 @@
+# Run only in a new Stagehand-owned stock loopback session (two clients plus the real dedicated server):
+# stagehand scenario --no-display --no-wait --attempts 1 --evidence .lab/named-action-mp docs/scenarios/named-action-mp.toml
+# This uses a fresh evidence directory and no saved character. "acting eat" is only an enqueue acknowledgement.
+name = "named-action-mp"
+summary = "One exact live account receives and eats an apple; the other account remains unchanged on both sides."
+
+[session]
+clients = [
+  { username = "Lab_[50%]_Friend", role = "user" },
+  { username = "Lab [50%]  Friend", role = "user" },
+]
+
+[[step]]
+name = "the authority sees a live bystander with no apple"
+send = "server observe Base.Apple --to Lab_[50%]_Friend"
+expect = "count=0 "
+then_event = { kind = "player-state", field = "actor", equals = "Lab_[50%]_Friend" }
+
+[[step]]
+name = "the authority sees a different live recipient with no apple"
+send = "server observe Base.Apple --to Lab [50%]  Friend"
+expect = "count=0 "
+then_event = { kind = "player-state", field = "actor", equals = "Lab [50%]  Friend" }
+
+[[step]]
+name = "one space does not name the two-space account or fall back to the first player"
+send = "server give Base.Apple 1 --to Lab [50%] Friend"
+fails = true
+expect = "no matching live player"
+
+[[step]]
+name = "client0 cannot observe another account as its local survivor"
+send = "client0 observe Base.Apple --to Lab [50%]  Friend"
+fails = true
+expect = "no matching live player"
+
+[[step]]
+name = "the authority gives exactly one apple to the named recipient"
+send = "server give Base.Apple 1 --to Lab [50%]  Friend"
+expect = "Base.Apple x1 "
+then_event = { kind = "given", field = "actor", equals = "Lab [50%]  Friend" }
+
+[[step]]
+name = "the authority confirms one apple for the recipient"
+send = "server observe Base.Apple --to Lab [50%]  Friend"
+expect = "count=1 "
+then_event = { kind = "player-state", field = "actor", equals = "Lab [50%]  Friend" }
+
+[[step]]
+name = "the authority sets the recipient's hunger"
+send = "server stat HUNGER 0.6 --to Lab [50%]  Friend"
+expect = "HUNGER=0.6"
+
+[[step]]
+name = "arm a recipient-side observer and set local hunger"
+send = '''
+client1 lua
+local S, name, item = Stagehand, "Lab [50%]  Friend", "Base.Apple"
+local p = S.livePlayer(name)
+p:getStats():set(CharacterStat.HUNGER, 0.6)
+local request, before
+local function sample()
+    assert(S.livePlayer(name) == p, "recipient changed")
+    return S.itemState(p, item)
+end
+S.register("named-apple-ready", function()
+    assert(not request and not before, "recipient readiness already requested")
+    request = { seq = S.current, untilMs = S.wallMs() + 30000 }
+    return S.LATER
+end)
+Events.OnTick.Add(function()
+    if not request then return end
+    local r = request
+    local ok, fields = pcall(sample)
+    if not ok or S.wallMs() >= r.untilMs then
+        request = nil
+        S.answer(r.seq, false, "named-apple-ready", ok and "recipient never saw one apple and hunger >= 0.5" or fields)
+    elseif fields.count == 1 and fields.hunger >= 0.5 then
+        request, before = nil, fields.hunger
+        S.observation("named-apple-ready", p, fields, r.seq)
+        S.answer(r.seq, true, "named-apple-ready", "received")
+    end
+end)
+S.register("named-apple-local-result", function()
+    local fields = sample()
+    assert(before and fields.count == 0 and fields.hunger < before - 0.01,
+        "the local recipient did not lose the apple and lower hunger")
+    fields.hunger_before = before
+    S.observation("named-apple-local-result", p, fields)
+    return "consumed"
+end)
+return "recipient observer armed"
+'''
+expect_exact = "recipient observer armed"
+
+[[step]]
+name = "client1 has received one apple and is hungry before the action"
+send = "client1 named-apple-ready"
+expect_exact = "received"
+then_event = { kind = "named-apple-ready", field = "actor", equals = "Lab [50%]  Friend" }
+timeout_s = 45
+
+[[step]]
+name = "record authority baseline and arm a bounded post-action observation"
+send = '''
+server lua
+local S, name, item = Stagehand, "Lab [50%]  Friend", "Base.Apple"
+local p = S.livePlayer(name)
+local witness = "Lab_[50%]_Friend"
+local b = S.livePlayer(witness)
+local before = S.itemState(p, item)
+assert(before.count == 1 and before.hunger >= 0.5, "bad authority baseline")
+assert(S.itemState(b, item).count == 0, "bystander received an apple")
+local request, used
+local function sample()
+    assert(S.livePlayer(name) == p and S.livePlayer(witness) == b, "live accounts changed")
+    local fields = S.itemState(p, item)
+    assert(S.itemState(b, item).count == 0, "bystander received an apple")
+    return fields
+end
+S.register("named-apple-authority-result", function()
+    assert(not request and not used, "authority result already requested")
+    used = true
+    request = { seq = S.current, untilMs = S.wallMs() + 45000 }
+    return S.LATER
+end)
+Events.OnTick.Add(function()
+    if not request then return end
+    local r = request
+    local ok, fields = pcall(sample)
+    if not ok or S.wallMs() >= r.untilMs then
+        request = nil
+        S.answer(r.seq, false, "named-apple-authority-result",
+            ok and "authority never saw both consumption and lower hunger" or fields)
+    elseif fields.count == 0 and fields.hunger < before.hunger - 0.01 then
+        request = nil
+        fields.hunger_before = before.hunger
+        S.observation("named-apple-authority-result", p, fields, r.seq)
+        S.answer(r.seq, true, "named-apple-authority-result", "consumed")
+    end
+end)
+S.register("named-connected", function()
+    S.observation("named-connected", nil, { players = getOnlinePlayers():size() })
+    return "observed"
+end)
+return "authority observer armed"
+'''
+expect_exact = "authority observer armed"
+
+[[step]]
+name = "client1 queues the stock eat action"
+send = "client1 act eat Base.Apple"
+expect_exact = "acting eat"
+
+[[step]]
+name = "the authority observes both consumption and the recipient's lower hunger"
+send = "server named-apple-authority-result"
+expect_exact = "consumed"
+then_event = { kind = "named-apple-authority-result", field = "actor", equals = "Lab [50%]  Friend" }
+timeout_s = 60
+
+[[step]]
+name = "client1 independently observes consumption and its lower hunger"
+send = "client1 named-apple-local-result"
+expect_exact = "consumed"
+then_event = { kind = "named-apple-local-result", field = "actor", equals = "Lab [50%]  Friend" }
+
+[[step]]
+name = "the bystander's inventory is still empty on the authority"
+send = "server observe Base.Apple --to Lab_[50%]_Friend"
+expect = "count=0 "
+then_event = { kind = "player-state", field = "actor", equals = "Lab_[50%]_Friend" }
+
+[[step]]
+name = "client0 independently confirms no apple"
+send = "client0 observe Base.Apple --to Lab_[50%]_Friend"
+expect = "count=0 "
+then_event = { kind = "player-state", field = "actor", equals = "Lab_[50%]_Friend" }
+
+[[step]]
+name = "the separately registered actorless command sees both clients on the authority"
+send = "server named-connected"
+expect_exact = "observed"
+then_event = { kind = "named-connected", source = "server", field = "players", equals = 2 }

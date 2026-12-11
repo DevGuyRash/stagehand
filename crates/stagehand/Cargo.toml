@@ -24,6 +24,7 @@ serde_yaml = "0.9.16"
 sha2 = "0.11.2"
 stylua = { version = "2.6.0", default-features = false }
 sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
+tempfile = "3.27.0"
 toml = "1.2.3"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 roxmltree = { version = "0.21.2", default-features = false, features = ["std"] }
@@ -36,4 +37,3 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Syste
 
 [dev-dependencies]
 kahlua-java = { git = "https://github.com/DevGuyRash/kahlua-rs", rev = "ed9b978a0a1664c90c5f30fed1c72aee47c3253c" }
-tempfile = "3.27.0"

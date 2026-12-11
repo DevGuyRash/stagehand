@@ -108,7 +108,7 @@ pub fn matches(pattern: &str, path: &str) -> bool {
     parts(&p, &s)
 }
 
-/// Every file under `root`, sorted, refusing symbolic links (a package holds real bytes).
+/// Every regular file under `root`, sorted, refusing links and special files (a package holds real bytes).
 fn files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -119,7 +119,12 @@ fn files(root: &Path) -> Result<Vec<PathBuf>> {
             if meta.file_type().is_symlink() {
                 bail!("a symbolic link in the mod: {}", path.display());
             }
-            if meta.is_dir() { stack.push(path) } else { out.push(path) }
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                crate::game::require_regular_mod_leaf(&path, meta.file_type())?;
+                out.push(path);
+            }
         }
     }
     out.sort();
@@ -148,7 +153,7 @@ pub struct Manifest {
 
 /// The `modversion=` of the mod's `42/mod.info`.
 fn mod_version(mod_root: &Path) -> Result<String> {
-    let info = std::fs::read_to_string(mod_root.join("42/mod.info"))?;
+    let info = crate::game::read_mod_info(&mod_root.join("42/mod.info"))?;
     Ok(info
         .lines()
         .find_map(|l| l.strip_prefix("modversion=").map(|v| v.trim().to_string()))

@@ -8,8 +8,19 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "cli/clock_pilot.rs"]
+mod clock_pilot;
 #[path = "../../stagehand/tests/support/fake_game.rs"]
 mod fake_game;
+#[cfg(target_os = "linux")]
+#[path = "cli/fresh_rounds.rs"]
+mod fresh_rounds;
+#[cfg(target_os = "linux")]
+#[path = "cli/session_ready.rs"]
+mod session_ready;
+#[cfg(target_os = "linux")]
+#[path = "cli/warm_reset.rs"]
+mod warm_reset;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -1043,6 +1054,23 @@ fn send_and_stop_say_so_when_there_is_no_session() {
 }
 
 #[test]
+fn a_sender_who_cannot_admit_leaves_no_command_behind() {
+    let lab = Lab::quick(20.0);
+    let control = lab.path("ev/control");
+    std::fs::create_dir_all(&control).unwrap();
+    let gate = std::fs::File::create(control.join("admission.lock")).unwrap();
+    gate.lock().unwrap();
+    // A zero timeout makes this deterministic: admission gets one try and publishes no request.
+    let child = lab.spawn(&["send", "--evidence", "ev", "--timeout", "0", "server", "ping"]);
+    let (out, _) = finish(child, Duration::from_secs(15));
+    assert_eq!(out.status.code(), Some(1));
+    let error = text(&out.stderr);
+    assert!(error.contains("the session's request admission is busy; the request was not sent"), "{error}");
+    assert_eq!(std::fs::read_dir(&control).unwrap().count(), 1, "only the lock file remains");
+    drop(gate);
+}
+
+#[test]
 fn the_log_is_read_by_kind_and_source() {
     let lab = Lab::quick(20.0);
     let dir = lab.path("run");
@@ -1071,6 +1099,108 @@ fn the_log_is_read_by_kind_and_source() {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn try_fake_client(name: &str, script: &str, attempts: &str) -> (Lab, Output) {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let lab = Lab::new(&format!("enforce = \"soft\"\n{QUICK}"), 32.0);
+    let home = lab.path("home");
+    let bin = lab.path("bin");
+    fs::create_dir_all(home.join("Zomboid")).unwrap();
+    fs::create_dir(&bin).unwrap();
+    fs::write(home.join("Zomboid/options.ini"), "termsOfServiceVersion=synthetic-fixture-only\n").unwrap();
+    symlink("/bin/sh", bin.join("sh")).unwrap();
+    symlink("/bin/true", bin.join("xdotool")).unwrap();
+    let executable = |path: &Path, script: &str| {
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // Supply a display number over Stagehand's own pipe without opening a display or running a real X server.
+    executable(&bin.join("Xvfb"), "#!/bin/sh\nprintf '93\\n' > \"/proc/self/fd/$2\"\nexec /bin/sleep 60\n");
+    let game = fake_game(&lab.path("game"));
+    fs::write(lab.path("scenario.toml"), "name = 'early agent'\n[[step]]\nsend = 'client0 ping'\n").unwrap();
+
+    executable(&game.join("jre64/bin/java"), script);
+    let out = lab
+        .cmd()
+        .env("HOME", &home)
+        .env("PATH", &bin)
+        .args([
+            "scenario",
+            "scenario.toml",
+            "--single-player",
+            "--no-wait",
+            "--attempts",
+            attempts,
+            "--client-heap",
+            "1024",
+            "--game",
+        ])
+        .arg(&game)
+        .args(["--evidence", name])
+        .output()
+        .unwrap();
+    (lab, out)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_log_preserves_both_jvm_streams_in_order() {
+    let (lab, out) = try_fake_client(
+        "interleaved",
+        r#"#!/bin/sh
+printf '%s\n' 'OUT: before'
+printf '%s\n' 'ERR: EARLY!' >&2
+printf '%s\n' 'OUT: after!'
+printf '%s\n' 'ERR: later!' >&2
+exit 86
+"#,
+        "1",
+    );
+    assert_eq!(out.status.code(), Some(75), "{}", text(&out.stderr));
+    let log = std::fs::read_to_string(lab.path("interleaved.failed-1/client0.log")).unwrap();
+    assert_eq!(log, "OUT: before\nERR: EARLY!\nOUT: after!\nERR: later!\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_agent_refusal_before_the_console_is_fatal_without_retry() {
+    use std::fs;
+
+    let refusal = "STAGEHAND agent refused zombie/Lua/LuaManager: synthetic incompatible engine";
+    for (name, line, code, attempts) in [("refused", refusal, 1, 1), ("generic", "synthetic generic JVM exit", 75, 2)] {
+        let script = format!("#!/bin/sh\nprintf '%s\\n' '{line}'\nexit 86\n");
+        let (lab, out) = try_fake_client(name, &script, "2");
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{stderr}");
+        let report = report_of(&lab, name);
+        let checks = report["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), attempts, "{report}");
+        let path = if code == 1 {
+            assert_eq!(checks[0]["status"], "FAILED");
+            assert!(checks[0]["detail"].as_str().unwrap().contains(refusal), "{report}");
+            assert!(!lab.path("refused.failed-1").exists());
+            let ev = lab.path("refused");
+            let data = fs::read_to_string(ev.join("events.jsonl")).unwrap();
+            assert!(
+                data.lines().any(|line| {
+                    let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                    event["source"] == "client0" && event["kind"] == "fatal" && event["line"].as_str() == Some(refusal)
+                }),
+                "{data}"
+            );
+            ev
+        } else {
+            assert!(checks.iter().all(|c| c["status"] == "NOT RUN"), "{report}");
+            assert!(lab.path("generic.failed-2/client0.log").is_file());
+            lab.path("generic.failed-1")
+        };
+        assert!(!path.join("client0-cache/console.txt").exists());
+        assert_eq!(fs::read_to_string(path.join("client0.log")).unwrap().trim(), line);
+    }
+}
+
 #[test]
 fn a_malformed_scenario_is_refused_before_any_game_starts() {
     let lab = Lab::quick(20.0);
@@ -1084,6 +1214,73 @@ fn a_malformed_scenario_is_refused_before_any_game_starts() {
         text(&out.stderr)
     );
     assert!(!lab.path("ev").exists(), "nothing was started");
+}
+
+#[test]
+fn scenario_durations_are_checked_before_session_setup() {
+    let lab = Lab::quick(20.0);
+    // A valid input should get as far as the next prerequisite, without starting a game or writing evidence.
+    let evidence = lab.path("reserved");
+    std::fs::create_dir(&evidence).unwrap();
+    std::fs::write(evidence.join("marker"), "keep me").unwrap();
+    let cases = [
+        ("-1.0", false),
+        ("nan", false),
+        ("+inf", false),
+        ("-inf", false),
+        ("1e40", false),
+        ("1e19", false),
+        ("0", true),
+        ("-0.0", true),
+        ("0.25", true),
+        ("30", true),
+    ];
+    for field in ["wait_s", "timeout_s"] {
+        let operation = if field == "timeout_s" { "send = 'server ping'\n" } else { "" };
+        for (seconds, valid) in cases {
+            // On Linux, 1e19 fits a Duration but not the signed seconds of a monotonic deadline.
+            if seconds == "1e19" && !cfg!(target_os = "linux") {
+                continue;
+            }
+            std::fs::write(
+                lab.path("duration.toml"),
+                format!("name = 'duration probe'\n[[step]]\nwait_s = 0\n[[step]]\n{operation}{field} = {seconds}\n"),
+            )
+            .unwrap();
+            let out = lab
+                .cmd()
+                .args(["scenario", "duration.toml", "--game", "missing", "--evidence", "reserved"])
+                .output()
+                .unwrap();
+            let stderr = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{field}={seconds}: {stderr}");
+            let expected =
+                if valid { "evidence folder already exists".into() } else { format!("step 2 {field} must be finite") };
+            assert!(stderr.contains(&expected), "{field}={seconds}: {stderr}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(evidence.join("marker")).unwrap(), "keep me");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn screenshots_require_a_private_display_and_a_bounded_window_before_game_discovery() {
+    let lab = Lab::quick(20.0);
+    for (args, expected) in [
+        (&["--no-display"][..], "needs a client on a private X display"),
+        (&["--clients", "0"][..], "needs a client on a private X display"),
+        (&["--window", "65535x65535"][..], "fits the 64 MiB capture limit"),
+    ] {
+        let out = lab
+            .cmd()
+            .args(["session", "--screenshots", "--game", "missing", "--evidence", "ev"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains(expected), "{}", text(&out.stderr));
+        assert!(!lab.path("ev").exists());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1146,6 +1343,212 @@ fn every_scenario_must_address_clients_in_the_resolved_session_before_startup() 
         assert!(text(&out.stderr).contains(diagnostic), "{}", text(&out.stderr));
         assert!(!lab.path("ev").exists());
     }
+}
+
+#[test]
+fn reply_assertions_cannot_silently_pass_on_steps_that_do_not_send() {
+    let lab = Lab::quick(20.0);
+    // Only the valid send should reach the occupied evidence folder.
+    std::fs::create_dir(lab.path("reserved")).unwrap();
+    for (step, expected) in [
+        ("wait_s=0\nexpect='never sent'", "step 1: expect requires send"),
+        ("event={ kind='beat' }\nfails=true", "step 1: fails requires send"),
+        ("speed=1000\nexpect='never sent'", "step 1: expect requires send"),
+        ("console='help'\nfails=true", "step 1: fails requires send"),
+        ("send='server probe'\nfails=true\nexpect='unknown'", "evidence folder already exists"),
+    ] {
+        std::fs::write(lab.path("case.toml"), format!("name='check'\n[[step]]\n{step}\n")).unwrap();
+        let out = lab.run(&["scenario", "case.toml", "--game", "missing", "--evidence", "reserved"]);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains(expected), "{step}: {}", text(&out.stderr));
+    }
+}
+
+#[test]
+fn an_event_filter_without_a_field_is_refused_before_session_setup() {
+    let lab = Lab::quick(20.0);
+    // Reaching this already occupied folder proves a valid scenario passed preflight, without starting any game.
+    std::fs::create_dir(lab.path("reserved")).unwrap();
+    let cases = [
+        ("kind = 'beat', at_least = 50", "step 2: event.at_least requires a non-empty event.field"),
+        ("kind = 'beat', contains = 'expected'", "step 2: event.contains requires a non-empty event.field"),
+        ("kind = 'beat', field = '', contains = 'null'", "step 2: event.contains requires a non-empty event.field"),
+        ("kind = 'beat', field = '  ', at_least = 50", "step 2: event.at_least requires a non-empty event.field"),
+        ("kind = 'beat', source = 'client0'", "evidence folder already exists"),
+        ("kind = 'beat', field = 'fps', at_least = 50", "evidence folder already exists"),
+        ("kind = 'beat', field = 'state', contains = 'ready'", "evidence folder already exists"),
+    ];
+    for (event, expected) in cases {
+        std::fs::write(
+            lab.path("event.toml"),
+            format!("name = 'event probe'\n[[step]]\nwait_s = 0\n[[step]]\nevent = {{{event}}}\n"),
+        )
+        .unwrap();
+        let out =
+            lab.cmd().args(["scenario", "event.toml", "--game", "missing", "--evidence", "reserved"]).output().unwrap();
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{event}: {stderr}");
+        assert!(stderr.contains(expected), "{event}: {stderr}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_send_reply_can_be_checked_exactly_without_changing_substring_expectations() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let lab = Lab::new(&format!("enforce = \"soft\"\n{QUICK}"), 32.0);
+    let home = lab.path("home");
+    fs::create_dir_all(home.join("Zomboid")).unwrap();
+    fs::write(home.join("Zomboid/options.ini"), "termsOfServiceVersion=synthetic-fixture-only\n").unwrap();
+    let game = fake_game(&lab.path("game"));
+    let java = game.join("jre64/bin/java");
+    // Rehearse only the disposable server's ready and command/ACK files, never Lua or a real game.
+    fs::write(
+        &java,
+        r#"#!/bin/bash
+set -eu
+cache=
+for arg; do
+    case "$arg" in
+        -cachedir=*) cache=${arg#-cachedir=} ;;
+    esac
+done
+[[ -n "$cache" ]] || exit 90
+log="$cache/server-console.txt"
+cmd="$cache/Lua/stagehand-cmd.txt"
+printf 'SERVER STARTED\n' > "$log"
+last=
+while :; do
+    if IFS= read -r -t 0.02 control && [[ "$control" == quit ]]; then
+        exit 0
+    fi
+    if [[ -f "$cmd" ]] && read -r seq verb < "$cmd" && [[ "$seq" != "$last" ]]; then
+        [[ "$verb" == probe-reset-value ]] || exit 91
+        last=$seq
+        printf '[STAGEHAND] ACK %s ok %s 10\n' "$seq" "$verb" >> "$log"
+    fi
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        lab.path("expect.toml"),
+        "name = 'reset value'\nkeep_going = true\n\
+         [[step]]\nname = 'legacy accepts 10'\nsend = 'server probe-reset-value'\nexpect = '0'\n\
+         [[step]]\nname = 'exact rejects 10'\nsend = 'server probe-reset-value'\nexpect_exact = '0'\n\
+         [[step]]\nname = 'exact accepts 10'\nsend = 'server probe-reset-value'\nexpect_exact = '10'\n",
+    )
+    .unwrap();
+    let child = lab
+        .cmd()
+        .env("HOME", &home)
+        .args(["scenario", "expect.toml", "--clients", "0", "--no-wait", "--attempts", "1", "--server-heap", "512"])
+        .arg("--game")
+        .arg(&game)
+        .args(["--evidence", "ev"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (out, _) = finish(child, Duration::from_secs(20));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+
+    let report = report_of(&lab, "ev");
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 5, "{report}");
+    assert_eq!(checks[2]["status"], "PASSED");
+    assert_eq!(checks[3]["status"], "FAILED");
+    assert_eq!(checks[4]["status"], "PASSED");
+    assert!(checks[3]["detail"].as_str().unwrap().contains("expected exactly \"0\", got ok 10"), "{report}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scenario_needs_an_exact_observation_of_the_same_command() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::new(&format!("enforce = \"soft\"\n{QUICK}"), 32.0);
+    let home = lab.path("home");
+    fs::create_dir_all(home.join("Zomboid")).unwrap();
+    fs::write(home.join("Zomboid/options.ini"), "termsOfServiceVersion=synthetic-fixture-only\n").unwrap();
+    let game = fake_game(&lab.path("game"));
+    let java = game.join("jre64/bin/java");
+    // This is the protocol around a disposable server, not a substitute for game/fixture verification.
+    fs::write(
+        &java,
+        r#"#!/bin/bash
+set -eu
+cache=
+for arg; do case "$arg" in -cachedir=*) cache=${arg#-cachedir=};; esac; done
+[[ -n "$cache" ]] || exit 90
+log="$cache/server-console.txt"
+cmd="$cache/Lua/stagehand-cmd.txt"
+printf 'SERVER STARTED\n' > "$log"
+last=
+while :; do
+    if IFS= read -r -t 0.02 control && [[ "$control" == quit ]]; then exit 0; fi
+    if [[ -f "$cmd" ]] && read -r seq verb < "$cmd" && [[ "$seq" != "$last" ]]; then
+        last=$seq
+        case "$verb" in
+          wrong-sequence) printf '[STAGEHAND] OBS %s 3 0.5 probe count=9007199254740993\n' "$((seq-1))" >> "$log" ;;
+          wrong-value) printf '[STAGEHAND] OBS %s 4 0.5 probe count=9007199254740992\n' "$seq" >> "$log" ;;
+          generic-event) printf '[STAGEHAND] EV probe seq=%s count=9007199254740993\n' "$seq" >> "$log" ;;
+          exact-observation) printf '[STAGEHAND] OBS %s 6 0.5 probe count=9007199254740993\tLab Friend\302\240\n' "$seq" >> "$log" ;;
+          *) exit 91 ;;
+        esac
+        printf '[STAGEHAND] ACK %s ok %s done\n' "$seq" "$verb" >> "$log"
+    fi
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
+    let cases = ["wrong-sequence", "wrong-value", "generic-event", "exact-observation"];
+    let mut scenario = String::from("name='correlated receipts'\nkeep_going=true\n");
+    for verb in cases {
+        scenario.push_str(&format!(
+            "[[step]]\nsend='server {verb}'\nexpect_exact='done'\ntimeout_s=0.7\n\
+             then_event={{kind='probe', field='count', equals=9007199254740993}}\n"
+        ));
+    }
+    fs::write(lab.path("observation.toml"), scenario).unwrap();
+    let child = lab
+        .cmd()
+        .env("HOME", &home)
+        .args([
+            "scenario",
+            "observation.toml",
+            "--clients",
+            "0",
+            "--no-wait",
+            "--attempts",
+            "1",
+            "--server-heap",
+            "512",
+        ])
+        .arg("--game")
+        .arg(game)
+        .args(["--evidence", "ev"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (out, _) = finish(child, Duration::from_secs(20));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(lab.path("ev/report.json").is_file(), "{}", text(&out.stderr));
+    let report = report_of(&lab, "ev");
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 6, "{report}");
+    for check in &checks[2..5] {
+        assert_eq!(check["status"], "FAILED", "{report}");
+        assert!(check["detail"].as_str().unwrap().contains("no correlated"), "{report}");
+    }
+    assert_eq!(checks[5]["status"], "PASSED", "{report}");
+    assert!(checks[5]["detail"].as_str().unwrap().contains("Lab Friend\u{a0}"), "{report}");
 }
 
 #[test]
@@ -2569,6 +2972,10 @@ mod calibration;
 #[path = "cli/replay.rs"]
 mod replay;
 
+#[cfg(target_os = "linux")]
+#[path = "cli/session_interrupt.rs"]
+mod session_interrupt;
+
 #[test]
 fn the_client_fixture_sets_the_chat_identity_before_each_initialization() {
     let lab = Lab::quick(20.0);
@@ -2693,6 +3100,10 @@ fn a_fixed_tick_and_a_single_player_game_are_refused_where_they_cannot_be_played
     for (args, message) in [
         (vec!["session", "--tick", "max"], "a fixed tick (max) needs a single-player session"),
         (vec!["scenario", "--tick", "10", "x.toml"], "a fixed tick (10x) needs a single-player session"),
+        (
+            vec!["scenario", "--single-player", "--require-lockstep", "x.toml"],
+            "--require-lockstep needs --single-player and a fixed --tick",
+        ),
         (vec!["session", "--single-player", "--clients", "2"], "a single-player session has one player, not 2 clients"),
         (vec!["session", "--dice", "5"], "dice need the lab's agent in the game"),
     ] {

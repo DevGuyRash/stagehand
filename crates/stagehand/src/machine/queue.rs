@@ -32,6 +32,8 @@ pub struct Project {
 pub enum Blocked {
     /// No heavy slot was free.
     Slots,
+    /// Another session is still starting.
+    Starting,
     /// Runs ahead of it in turn could start.
     Line,
     /// Too little memory was available for it.
@@ -55,6 +57,9 @@ pub struct Waiter {
     /// The profile it is held to and the memory it says it needs: with the limits of the moment, its gate.
     pub profile: Option<String>,
     pub need_gib: f64,
+    /// A real game starting up needs the single boot permit as well as a heavy slot.
+    #[serde(default)]
+    pub session_boot: bool,
     /// When it last tried, its gate then, and what held it back.
     pub tried_unix: u64,
     pub wants_gib: f64,
@@ -152,8 +157,22 @@ impl Line {
         now_unix: u64,
         me: Option<u64>,
     ) -> Vec<Waiter> {
+        self.eligible_for_boot(served, gate, available_gib, now_unix, me, None)
+    }
+
+    /// As `eligible`, with the actual startup capacity when planning admissions: at most one session can be
+    /// started, and queued sessions that cannot start do not spend their project's turn or block other work.
+    pub(super) fn eligible_for_boot(
+        &self,
+        served: &BTreeMap<String, u64>,
+        gate: impl Fn(&Waiter) -> f64,
+        available_gib: f64,
+        now_unix: u64,
+        me: Option<u64>,
+        boot_free: Option<bool>,
+    ) -> Vec<Waiter> {
         let keep = |w: &Waiter| Some(w.seq) == me || w.could_start(gate(w), available_gib, now_unix);
-        in_turn_among(self.waiting.clone(), served, keep)
+        in_turn_among(self.waiting.clone(), served, keep, boot_free)
     }
 }
 
@@ -315,7 +334,7 @@ pub(super) fn join(
     run: &Path,
     counters: &mut Counters,
     live: &[Waiter],
-    label: &str,
+    launch: super::Launch<'_>,
     profile: Option<String>,
     need_gib: f64,
 ) -> Result<Ticket> {
@@ -330,12 +349,13 @@ pub(super) fn join(
     let waiter = Waiter {
         seq,
         pid: std::process::id(),
-        program: label.to_string(),
+        program: launch.label().to_string(),
         project: this_project(),
         joined_turn: counters.turn,
         since_unix: now,
         profile,
         need_gib,
+        session_boot: matches!(launch, super::Launch::Session),
         tried_unix: now,
         wants_gib: 0.0,
         blocked: Blocked::Line,
@@ -365,11 +385,16 @@ pub(super) fn line_of(live: Vec<Waiter>, counters: &Counters, paused: &[Paused])
 /// oldest waiting run joined (so a project that began waiting long ago goes before one that began just now, and one just
 /// served goes behind the others); a project takes one turn at a time, and its own runs go in the order they came.
 pub fn in_turn(waiters: Vec<Waiter>, served: &BTreeMap<String, u64>) -> Vec<Waiter> {
-    in_turn_among(waiters, served, |_| true)
+    in_turn_among(waiters, served, |_| true, None)
 }
 
 /// [`in_turn`] over the waiters `keep` keeps, each project placed by the age of all its waiting runs.
-fn in_turn_among(waiters: Vec<Waiter>, served: &BTreeMap<String, u64>, keep: impl Fn(&Waiter) -> bool) -> Vec<Waiter> {
+fn in_turn_among(
+    waiters: Vec<Waiter>,
+    served: &BTreeMap<String, u64>,
+    keep: impl Fn(&Waiter) -> bool,
+    boot_free: Option<bool>,
+) -> Vec<Waiter> {
     let mut place: BTreeMap<String, u64> = BTreeMap::new();
     for w in &waiters {
         let joined = place.entry(w.project.id.clone()).or_insert(u64::MAX);
@@ -379,7 +404,7 @@ fn in_turn_among(waiters: Vec<Waiter>, served: &BTreeMap<String, u64>, keep: imp
         *at = served.get(p).copied().unwrap_or(0).max(*at);
     }
     let mut by_project: BTreeMap<String, Vec<Waiter>> = BTreeMap::new();
-    for w in waiters.into_iter().filter(|w| keep(w)) {
+    for w in waiters.into_iter().filter(|w| keep(w) && (!w.session_boot || boot_free != Some(false))) {
         by_project.entry(w.project.id.clone()).or_default().push(w);
     }
     for runs in by_project.values_mut() {
@@ -394,7 +419,13 @@ fn in_turn_among(waiters: Vec<Waiter>, served: &BTreeMap<String, u64>, keep: imp
         .map(|(_, _, p)| p)
     {
         let runs = by_project.get_mut(&project).expect("a project just found");
-        order.push(runs.pop().expect("a project with a run"));
+        let next = runs.pop().expect("a project with a run");
+        if next.session_boot && boot_free == Some(true) {
+            for remaining in by_project.values_mut() {
+                remaining.retain(|w| !w.session_boot);
+            }
+        }
+        order.push(next);
         turn += 1;
         place.insert(project, turn);
     }
@@ -463,6 +494,7 @@ mod tests {
             since_unix: 0,
             profile: None,
             need_gib: 0.0,
+            session_boot: false,
             tried_unix: 100,
             wants_gib: 10.0,
             blocked: Blocked::Slots,
@@ -524,6 +556,20 @@ mod tests {
         e.wants_gib = 99.0;
         let line = Line { waiting: vec![e, waiter(7, "F", 0)], passed_over: vec![] };
         assert_eq!(line.eligible(&BTreeMap::new(), |_| 16.0, 20.0, 100, Some(7)).first().map(|w| w.seq), Some(6));
+    }
+
+    #[test]
+    fn session_boot_waiters_neither_overtake_nor_spend_turns_they_cannot_take() {
+        let mut a = waiter(1, "A", 0);
+        let mut b = waiter(2, "B", 0);
+        a.session_boot = true;
+        b.session_boot = true;
+        let line = Line { waiting: vec![a, b, waiter(3, "B", 0), waiter(4, "C", 0)], passed_over: vec![] };
+        let order = |free| line.eligible_for_boot(&BTreeMap::new(), |_| 10.0, 18.0, 100, None, Some(free));
+        // A gets the only potential boot; B's ordinary run can then use a different free slot.
+        assert_eq!(seqs(&order(true)), [1, 3, 4]);
+        // A live boot leaves the slots, and B's earned turn, available to non-session jobs.
+        assert_eq!(seqs(&order(false)), [3, 4]);
     }
 
     #[test]

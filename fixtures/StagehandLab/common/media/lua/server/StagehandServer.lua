@@ -6,26 +6,43 @@ if isClient() then return end
 
 local S = Stagehand
 
--- The first living online player (after a death and respawn the list can still hold the dead one), or player N; in a
--- single-player game, the local player N.
-local function player(n)
-    if not isServer() then return getSpecificPlayer(n or 0) end
+-- The first living online player (after a death and respawn the list can still hold the dead one), player N, or one
+-- exact living account. In single-player the unnamed lookup keeps using the local player N.
+local function player(n, name)
+    if not isServer() then
+        local p = getSpecificPlayer(n or 0)
+        if name and (not p or p:isDead() or p:getUsername() ~= name) then return nil end
+        return p
+    end
     local players = getOnlinePlayers()
     if not players then return nil end
-    local alive = 0
+    local alive, match = 0, nil
     for i = 0, players:size() - 1 do
         local p = players:get(i)
         if p and not p:isDead() then
-            if alive == (n or 0) then return p end
-            alive = alive + 1
+            if name then
+                if p:getUsername() == name then
+                    if match then error("ambiguous live player") end
+                    match = p
+                end
+            else
+                if alive == (n or 0) then return p end
+                alive = alive + 1
+            end
         end
     end
+    return match
 end
 S.player = player
 
 local function need(p)
     if not p then error("no player") end
     return p
+end
+
+local function selectedPlayer(name)
+    if name then return S.livePlayer(name) end
+    return need(player())
 end
 
 S.register("check-account", function(_, rest)
@@ -120,22 +137,31 @@ S.register("spawn", function(a)
     return placed
 end, "zombies at an offset from the first player")
 
--- clear [radius]: every zombie within radius of the first player (every zombie, with no player).
+-- clear [radius]: zombies within horizontal radius of the first living player; clear all: the resident list.
 S.register("clear", function(a)
-    local p = player()
-    local radius = S.number(a, 1, 200, "clear [radius]")
+    local usage = "clear [radius|all]"
+    if #a > 1 then error(usage) end
+    local all = a[1] == "all"
+    local p, radius
+    if not all then
+        radius = S.number(a, 1, 200, usage)
+        -- Non-finite numbers do not subtract to zero; even an infinite radius is not an explicit all.
+        if not (radius >= 0 and radius - radius == 0) then error(usage .. " (radius must be finite and nonnegative)") end
+        p = player()
+        if not p or p:isDead() then error("clear [radius] needs a living player; use clear all for every resident zombie") end
+    end
     local list = getCell():getZombieList()
     local removed = 0
     for i = list:size() - 1, 0, -1 do
         local z = list:get(i)
-        if not p or IsoUtils.DistanceTo(z:getX(), z:getY(), p:getX(), p:getY()) <= radius then
+        if all or IsoUtils.DistanceTo(z:getX(), z:getY(), p:getX(), p:getY()) <= radius then
             z:removeFromWorld()
             z:removeFromSquare()
             removed = removed + 1
         end
     end
     return removed
-end, "remove zombies near the first player")
+end, "remove zombies within a radius of the first living player, or all resident zombies with all")
 
 -- The survivor's body and stats -------------------------------------------------------------------
 
@@ -149,14 +175,16 @@ S.register("heal", function()
     return string.format("hp=%.1f", body:getOverallBodyHealth())
 end, "heal the first player fully")
 
--- stat <NAME> [value]: read or set one of the game's character stats (CharacterStat: HUNGER, THIRST, FATIGUE,
--- ENDURANCE, BOREDOM, STRESS, PANIC, ...), which the server owns.
-S.register("stat", function(a)
-    local p = need(player())
+-- stat <NAME> [value] [--to account]: a server-owned character stat (HUNGER, THIRST, FATIGUE, ENDURANCE, ...).
+S.register("stat", function(args, rest)
+    local a, account = S.playerArgs(args, rest)
+    local p = selectedPlayer(account)
     local name = tostring(a[1] or ""):upper()
     local stat = CharacterStat[name]
     if not stat then error("no CharacterStat " .. name) end
-    if a[2] then p:getStats():set(stat, S.number(a, 2, nil, "stat <NAME> [value]")) end
+    local usage = "stat <NAME> [value]" .. (account and " [--to account]" or "")
+    if account and a[3] then error(usage) end
+    if a[2] then p:getStats():set(stat, S.number(a, 2, nil, usage)) end
     return name .. "=" .. tostring(p:getStats():get(stat))
 end, "read or set a character stat")
 
@@ -182,21 +210,31 @@ end, "hurt a body part")
 
 -- Items --------------------------------------------------------------------------------------------
 
--- give <fullType> [count] [condition]: items made on the server (inventories are its) and sent to the client.
-S.register("give", function(a)
-    local p = need(player())
-    local usage = "give <fullType> [count] [condition]"
+-- give <fullType> [count] [condition] [--to account]: make items on the authority and send them to the client.
+S.register("give", function(args, rest)
+    local a, account = S.playerArgs(args, rest)
+    local p = selectedPlayer(account)
+    local usage = "give <fullType> [count] [condition]" .. (account and " [--to account]" or "")
     local count = S.number(a, 2, 1, usage, true)
     local condition = a[3] and S.number(a, 3, nil, usage, true)
+    if account and (not a[1] or a[4] or count < 1) then error(usage) end
+    local inv, itemId = p:getInventory(), nil
     for _ = 1, count do
         local item = instanceItem(a[1])
         if not item then error("no item " .. tostring(a[1])) end
         if condition then item:setCondition(condition) end
-        p:getInventory():AddItem(item)
-        sendAddItemToContainer(p:getInventory(), item)
+        inv:AddItem(item)
+        if account and not inv:contains(item) then error("named player's inventory refused " .. a[1]) end
+        sendAddItemToContainer(inv, item)
+        if account and count == 1 then itemId = item:getID() end
+    end
+    if account then
+        local fields = S.itemState(p, a[1])
+        fields.item_id = itemId
+        S.observation("given", p, fields)
     end
     return string.format("%s x%d weight=%.1f", a[1], count, p:getInventoryWeight())
-end, "give the first player items")
+end, "give items to the first player or an exact live account")
 
 -- drop <fullType>: an item laid on the floor at the first player's feet, as the game lays one down.
 S.register("drop", function(a)
@@ -223,6 +261,116 @@ end
 local function square(a, usage)
     return S.number(a, 1, nil, usage, true), S.number(a, 2, nil, usage, true), S.number(a, 3, nil, usage, true)
 end
+
+-- A read of one resident square on the authority. Never substitute a nearby square, stream chunks or move a survivor.
+S.register("observe-square", function(a)
+    local usage = "observe-square <x> <y> <z>"
+    if #a ~= 3 then error(usage) end
+    local x, y, z = square(a, usage)
+    for _, coord in ipairs({ x, y, z }) do
+        if coord < -2147483648 or coord > 2147483647 then error(usage .. " (expected Java int coordinates)") end
+    end
+    local cell = getCell()
+    if not cell then error("world cell unavailable") end
+    local sq = cell:getGridSquare(x, y, z)
+    if not sq then error(string.format("square unavailable at %d,%d,%d", x, y, z)) end
+    if sq:getX() ~= x or sq:getY() ~= y or sq:getZ() ~= z then error("engine returned a different square") end
+
+    local movers = sq:getMovingObjects()
+    local moving, zombies, animals, players = movers:size(), 0, 0, 0
+    for i = 0, moving - 1 do
+        local o = movers:get(i)
+        if instanceof(o, "IsoZombie") then zombies = zombies + 1
+        elseif instanceof(o, "IsoAnimal") then animals = animals + 1
+        elseif instanceof(o, "IsoPlayer") then players = players + 1 end
+    end
+    return string.format("side=%s x=%d y=%d z=%d objects=%d moving=%d zombies=%d animals=%d players=%d",
+        isServer() and "server" or "single-player", x, y, z, sq:getObjects():size(), moving, zombies, animals, players)
+end, "read one already-resident tile on the world authority; unproved residency returns no counts")
+
+-- One bounded coordinate sample, not a camera or a terrain census. A nil from the lookup stays unknown.
+local minJavaInt, maxJavaInt = -2147483648, 2147483647
+
+local function regionInt(word)
+    if #word > 11 or not word:match("^[+-]?%d+$") then return nil end
+    local n = tonumber(word)
+    if n and n >= minJavaInt and n <= maxJavaInt then return n end
+end
+
+local function regionCount(n)
+    return type(n) == "number" and n >= 0 and n <= maxJavaInt and n == math.floor(n)
+end
+
+local function regionTile(cell, x, y, z)
+    local sq = cell:getGridSquare(x, y, z)
+    if sq == nil then return "?" end
+    if sq:getX() ~= x or sq:getY() ~= y or sq:getZ() ~= z then
+        return nil, "square-coordinate-mismatch"
+    end
+    local objects, moving = sq:getObjects():size(), sq:getMovingObjects():size()
+    if not (regionCount(objects) and regionCount(moving)) then return nil, "square-count-unavailable" end
+    return string.format("%d:%d", objects, moving)
+end
+
+S.register("observe-region", function(a)
+    local usage = "observe-region <x> <y> <z> <w> <h>"
+    local clientOk, client = pcall(function() return isClient() end)
+    if not clientOk or client ~= false then error("not-world-authority", 0) end
+    local structured = #a == 6 and a[6] == "--structured"
+    if #a ~= 5 and not structured then error(usage, 0) end
+    local x, y, z, w, h = regionInt(a[1]), regionInt(a[2]), regionInt(a[3]), regionInt(a[4]), regionInt(a[5])
+    if not (x and y and z and w and h and w >= 1 and w <= 8 and h >= 1 and h <= 8
+        and x + w - 1 <= maxJavaInt and y + h - 1 <= maxJavaInt) then
+        error(usage, 0)
+    end
+
+    local serverOk, server = pcall(function() return isServer() end)
+    if not serverOk or type(server) ~= "boolean" then error("not-world-authority", 0) end
+    local authority = server and "server" or "single-player"
+    local ok, cell = pcall(function() return getCell() end)
+    if not ok or not cell then error("world-cell-unavailable", 0) end
+
+    local grid, observed = {}, 0
+    for dy = 0, h - 1 do
+        for dx = 0, w - 1 do
+            local read, value, why = pcall(regionTile, cell, x + dx, y + dy, z)
+            if not read then error("square-read-unavailable", 0) end
+            if not value then error(why, 0) end
+            grid[#grid + 1] = value
+            if value ~= "?" then observed = observed + 1 end
+        end
+    end
+    local unknown = #grid - observed
+    local coverage = unknown == 0 and "complete" or (observed == 0 and "no-resident-tiles" or "partial")
+    local rowMajor = table.concat(grid, ",")
+    local result = string.format("v=1 authority=%s x=%d y=%d z=%d w=%d h=%d coverage=%s observed=%d unknown=%d grid=%s",
+        authority, x, y, z, w, h, coverage, observed, unknown, rowMajor)
+    if #result > 2048 or result:find("[^ -~]") then error("region-reply-unavailable", 0) end
+    if structured then
+        local fields = {
+            v = 1, authority = authority, x = x, y = y, z = z, w = w, h = h,
+            coverage = coverage, observed = observed, unknown = unknown, total = #grid, grid = rowMajor,
+            scope_coverage = string.format("%s %d,%d,%d %dx%d %s %d/%d observed %d unknown",
+                authority, x, y, z, w, h, coverage, observed, #grid, unknown),
+        }
+        -- Lack of coverage says nothing about the unobserved tiles. No aggregate zero verdict goes on that wire.
+        if unknown == 0 then
+            fields.all_sampled_lists_zero = true
+            for _, value in ipairs(grid) do
+                if value ~= "0:0" then
+                    fields.all_sampled_lists_zero = false
+                    break
+                end
+            end
+        end
+        -- The shared emitter binds the active command and reads one finite world-age header. Do not substitute a
+        -- timestamp, player or zero when there is no finite game-time value available from the authority.
+        if not pcall(S.observation, "region-readback", nil, fields) then
+            error("region-observation-unavailable", 0)
+        end
+    end
+    return result
+end, "read up to 8x8 resident authority tiles; a missing tile is unknown; --structured also records a command observation")
 
 local function isDoor(o) return instanceof(o, "IsoDoor") or (instanceof(o, "IsoThumpable") and o:isDoor()) end
 local function isWindow(o) return instanceof(o, "IsoWindow") end

@@ -1,0 +1,70 @@
+# In a fresh Build 42 single-player lab using the standard game items:
+# stagehand scenario --single-player --no-display --evidence .lab/equip-wear-sp docs/scenarios/equip-wear-sp.toml
+# Use a fresh evidence directory for each run.
+name = "equip-wear-sp"
+summary = "The exact hatchet and backpack must be in place when the fixture acknowledges each command."
+
+[[step]]
+send = "client0 give Base.HandAxe 1"
+expect = "Base.HandAxe x1"
+
+[[step]]
+send = "client0 give Base.Bag_Schoolbag 1"
+expect = "Base.Bag_Schoolbag x1"
+
+[[step]]
+name = "arm an observer that does not change the fixture's ACKs"
+send = '''
+client0 lua
+local S = Stagehand
+local player = assert(getSpecificPlayer(0), "no survivor")
+local inv = player:getInventory()
+local axe = assert(inv:getFirstTypeRecurse("Base.HandAxe"), "no hatchet carried")
+local bag = assert(inv:getFirstTypeRecurse("Base.Bag_Schoolbag"), "no backpack carried")
+local function sameItem(item, expected)
+    return item ~= nil and item:getID() == expected:getID() and item:getFullType() == expected:getFullType()
+end
+
+local checks = {
+    equip = function()
+        return sameItem(player:getPrimaryHandItem(), axe) and not sameItem(player:getSecondaryHandItem(), axe)
+    end,
+    wear = function()
+        return sameItem(player:getWornItems():getItemById(bag:getID()), bag)
+    end,
+}
+assert(not sameItem(player:getPrimaryHandItem(), axe) and not sameItem(player:getSecondaryHandItem(), axe)
+    and not checks.wear(), "the items must start unequipped")
+local answer, proof = S.answer, {}
+local function observe(seq, ok, verb, result)
+    if checks[verb] then
+        local read, present = pcall(function()
+            return getSpecificPlayer(0) == player and not player:isDead() and checks[verb]()
+        end)
+        proof[verb] = ok and read and present
+    end
+    return answer(seq, ok, verb, result)
+end
+S.answer = observe
+S.register("equip-wear-at-ack", function()
+    if S.answer == observe then S.answer = answer end
+    assert(proof.equip and proof.wear, "expected the exact items at ACK: equip=" .. tostring(proof.equip)
+        .. " wear=" .. tostring(proof.wear))
+    return "equip_at_ack=true wear_at_ack=true"
+end)
+return "armed ACK observer"
+'''
+expect = "armed ACK observer"
+
+[[step]]
+send = "client0 equip Base.HandAxe"
+expect = "Base.HandAxe"
+
+[[step]]
+send = "client0 wear Base.Bag_Schoolbag"
+expect = "Base.Bag_Schoolbag"
+
+[[step]]
+name = "both exact items were in place at their respective ACK"
+send = "client0 equip-wear-at-ack"
+expect = "equip_at_ack=true wear_at_ack=true"

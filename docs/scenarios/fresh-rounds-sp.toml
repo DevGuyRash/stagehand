@@ -1,0 +1,35 @@
+# One real-engine smoke case for the cold-start baseline. Run only with a disposable Stagehand session:
+# stagehand scenario --single-player --no-display --fresh-rounds 2 --attempts 1 --no-wait \
+#   --seed stagehand-fresh-rounds --dice 40269 --evidence .lab/fresh-rounds \
+#   docs/scenarios/fresh-rounds-sp.toml
+# Each copy tests its own starting state, then dirties it for the next round to detect reuse.
+
+name = "Fresh single-player survivor and fixture state"
+
+[[step]]
+name = "Observe an untouched survivor and mutate only this round"
+send = '''client0 lua
+local p = assert(getSpecificPlayer(0), "no lab survivor")
+assert(not p:isDead() and p:getCurrentSquare(), "lab survivor not ready")
+assert(StagehandRoundSmokeMarker == nil, "old Lua fixture marker leaked into this round")
+local inventory = p:getInventory()
+assert(inventory:getFirstTypeRecurse("Base.Torch") == nil, "old Torch leaked into this round")
+assert(StagehandDice and StagehandDice.on() and tonumber(StagehandDice.seed()) == 40269, "not the initial lab dice seed")
+assert(inventory:AddItem("Base.Torch"), "could not add a real Torch")
+StagehandRoundSmokeMarker = "round marker"
+StagehandDice.reseed(29117)
+return "fresh survivor observed"
+'''
+expect_exact = "fresh survivor observed"
+timeout_s = 20
+
+[[step]]
+name = "Verify the deliberate mutation was real and remained within this round"
+send = '''client0 lua
+assert(StagehandRoundSmokeMarker == "round marker", "fixture marker did not persist in its own round")
+assert(getSpecificPlayer(0):getInventory():getFirstTypeRecurse("Base.Torch"), "Torch did not appear")
+assert(tonumber(StagehandDice.seed()) == 29117, "dice did not change")
+return "round mutation observed"
+'''
+expect_exact = "round mutation observed"
+timeout_s = 20
