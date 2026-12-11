@@ -275,11 +275,24 @@ pub fn signal_group(pid: u32, kill: bool) {
     os::signal_tree(pid, &tree, kill, &mut probe);
 }
 
+/// The process's start time and whether it can still run, from the same Linux /proc sample.
+fn process_identity(pid: u32) -> Option<(u64, bool)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let state = fields.next()?; // field 3
+    let start = fields.nth(18)?.parse().ok()?; // field 22
+    Some((start, !matches!(state, "Z" | "X" | "x")))
+}
+
 /// When the kernel started `pid` (Linux: field 22 of `/proc/<pid>/stat`): what tells a process apart from a later one
 /// given the same number. `None` where there is no such process (or no `/proc`).
 pub fn start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+    process_identity(pid).map(|(start, _)| start)
+}
+
+/// This exact process is still alive. An exited process can keep its number and start time until its parent reaps it.
+pub fn process_is_live(pid: u32, start: u64) -> bool {
+    process_identity(pid).is_some_and(|(seen, alive)| seen == start && alive)
 }
 
 /// The processor time `pid` and the children it waited for have used so far, in clock ticks (Linux: fields 14 to 17

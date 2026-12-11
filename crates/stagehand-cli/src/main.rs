@@ -493,14 +493,11 @@ fn run(cli: Cli) -> Result<i32> {
                 std::fs::read_to_string(evidence.join("session.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
             let owner =
                 recorded.as_ref().and_then(|v| Some((v["owner_pid"].as_u64()? as u32, v["owner_start"].as_u64()?)));
-            let owner_alive = |o: Option<(u32, u64)>| o.is_some_and(|(p, s)| guard::start_time(p) == Some(s));
-            if owner_alive(owner) {
+            if let Some((pid, start)) = owner.filter(|&(pid, start)| guard::process_is_live(pid, start)) {
                 // Through the owner, which stops its processes the gentle way; it may be busy with a command first.
-                stagehand::session::request(&evidence, "lab", "stop", Duration::from_secs(300))?;
-                let deadline = std::time::Instant::now() + Duration::from_secs(180);
-                while owner_alive(owner) && std::time::Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(250));
-                }
+                let (ok, answer) = stagehand::session::request(&evidence, "lab", "stop", Duration::from_secs(300))?;
+                anyhow::ensure!(ok, "the session refused to stop: {answer}");
+                wait_for_owner_exit(pid, start, Duration::from_secs(180))?;
                 println!("stopped");
             } else {
                 let pids = stagehand::session::stop_recorded(&evidence)?;
@@ -640,6 +637,20 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
     }
+}
+
+fn wait_for_owner_exit(pid: u32, start: u64, timeout: Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    while guard::process_is_live(pid, start) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        anyhow::ensure!(
+            !left.is_zero(),
+            "session owner pid {pid} is still running {} s after accepting the stop request",
+            timeout.as_secs()
+        );
+        std::thread::sleep(left.min(Duration::from_millis(250)));
+    }
+    Ok(())
 }
 
 fn hold(
@@ -1225,4 +1236,17 @@ fn log(evidence: &std::path::Path, kinds: &[String], source: Option<&str>, follo
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_stop_timeout_reports_a_live_owner_but_not_a_reused_pid() {
+    let pid = std::process::id();
+    let start = guard::start_time(pid).unwrap();
+    let error = wait_for_owner_exit(pid, start, Duration::ZERO).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("session owner pid {pid} is still running 0 s after accepting the stop request")
+    );
+    wait_for_owner_exit(pid, start + 1, Duration::ZERO).unwrap();
 }
