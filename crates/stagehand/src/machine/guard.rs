@@ -424,7 +424,8 @@ impl Guarded {
                     }
                     Verdict::Fine if stopping.is_none() => {
                         if let Some(max) = self.limits.run_max_gib {
-                            let used = self.probe.tree(self.child.id()).values().sum::<u64>() as f64 / GIB;
+                            let used =
+                                self.probe.process_residents([self.child.id()]).values().sum::<u64>() as f64 / GIB;
                             if used > max {
                                 found = Some((Stop::Cap { used_gib: used, max_gib: max }, false));
                             }

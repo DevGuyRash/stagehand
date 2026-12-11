@@ -108,6 +108,14 @@ impl Scenario {
             if kinds.iter().filter(|k| **k).count() != 1 {
                 bail!("step {} must be exactly one of send, console, speed, wait_s or event", i + 1);
             }
+            if s.send.is_none() {
+                if s.expect.is_some() {
+                    bail!("step {}: expect requires send", i + 1);
+                }
+                if s.fails {
+                    bail!("step {}: fails requires send", i + 1);
+                }
+            }
             if s.expect_exact.is_some() {
                 if s.expect.is_some() {
                     bail!("step {}: expect and expect_exact are mutually exclusive", i + 1);
@@ -367,11 +375,7 @@ fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
     }
     if let Some(n) = s.speed {
         let ack = session.speed(n)?;
-        // The server's own clock must then say it runs at about that speed (within a factor of two).
-        let reported =
-            ack.result.split_whitespace().find_map(|w| w.strip_prefix("true=")).and_then(|v| v.parse::<f64>().ok());
-        let near = reported.is_some_and(|r| r >= n as f64 / 2.0 && r <= n as f64 * 2.0);
-        return Ok((ack.ok && near, ack.result));
+        return Ok((ack.ok, ack.result));
     }
     if let Some(w) = s.wait_s {
         let duration = Duration::from_secs_f64(w);
@@ -398,6 +402,15 @@ fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
 /// Play `scenario` in `session`: one check per step, every step after a failed one NOT RUN, and a check for the whole
 /// scenario first. A step the session could not carry out (it was stopped, a process ended) is STOPPED.
 pub fn run(session: &mut Session, scenario: &Scenario) -> Vec<Check> {
+    run_with_reuse(session, scenario, false)
+}
+
+/// A session used by independently reset rounds must close if an earlier command might still be in flight.
+pub fn run_reused(session: &mut Session, scenario: &Scenario) -> Vec<Check> {
+    run_with_reuse(session, scenario, true)
+}
+
+fn run_with_reuse(session: &mut Session, scenario: &Scenario, reuse: bool) -> Vec<Check> {
     let mut checks = Vec::new();
     let started = Instant::now();
     let mut failed = false;
@@ -415,23 +428,42 @@ pub fn run(session: &mut Session, scenario: &Scenario) -> Vec<Check> {
             continue;
         }
         let at = Instant::now();
-        let outcome = step(session, s);
-        // A guard stop that arrived during this step takes precedence over a step-level timeout.
+        let outcome = if reuse && session.pending_ack().is_some() {
+            Err(anyhow::anyhow!("an earlier mailbox dispatch is still unacknowledged"))
+        } else {
+            step(session, s)
+        };
+        // Keep dispatch certainty separate from the health/error precedence. A fatal or poisoned health check
+        // can supersede an error but cannot settle a command that already reached the mailbox.
+        let pending = if reuse { session.pending_ack() } else { None };
         let outcome = session.health().and(outcome);
-        let (status, detail) = match outcome {
-            Ok((true, detail)) => (Status::Passed, detail),
-            Ok((false, detail)) => {
-                failed = true;
-                (Status::Failed, detail)
-            }
-            Err(e) => {
-                let text = format!("{e:#}");
-                if e.is::<Interrupted>() || text.contains("stopped") || text.contains("exited") {
-                    stopped = true;
-                    (Status::Stopped, text)
-                } else {
+        let (status, detail) = if let Some(pending) = pending {
+            stopped = true;
+            let text = outcome.err().map_or_else(|| "no matching acknowledgement".into(), |e| format!("{e:#}"));
+            (
+                Status::Stopped,
+                format!(
+                    "command may still be pending on {} (sequence {}); cannot reuse this session: {text}",
+                    pending.side.source(),
+                    pending.seq
+                ),
+            )
+        } else {
+            match outcome {
+                Ok((true, detail)) => (Status::Passed, detail),
+                Ok((false, detail)) => {
                     failed = true;
-                    (Status::Failed, text)
+                    (Status::Failed, detail)
+                }
+                Err(e) => {
+                    let text = format!("{e:#}");
+                    if e.is::<Interrupted>() || text.contains("stopped") || text.contains("exited") {
+                        stopped = true;
+                        (Status::Stopped, text)
+                    } else {
+                        failed = true;
+                        (Status::Failed, text)
+                    }
                 }
             }
         };

@@ -1,0 +1,58 @@
+# Run in a new disposable stock Build 42 session. A→B→A means one actor and one owned Torch across all three cases:
+# stagehand scenario --single-player --no-display --no-wait --attempts 1 \
+#   --reset docs/scenarios/warm-inventory-reset-sp.toml --evidence .lab/warm-inventory \
+#   docs/scenarios/warm-inventory-a-sp.toml docs/scenarios/warm-inventory-b-sp.toml docs/scenarios/warm-inventory-a-sp.toml
+# This verifies only the identity and condition of the fixture's own carried item, not a whole-world reset.
+
+name = "restore owned Torch"
+
+[[step]]
+name = "restore the exact item in this disposable survivor's inventory"
+send = '''client0 lua
+local S = Stagehand
+local p = assert(getSpecificPlayer(0), "no lab survivor")
+if not S.warmStockSample then
+    local item = assert(p:getInventory():AddItem("Base.Torch"), "could not create stock Torch")
+    local id = item:getID()
+    local function owned()
+        assert(getSpecificPlayer(0) == p and not p:isDead(), "the scoped survivor changed")
+        local items = p:getInventory():getItems()
+        for i = 0, items:size() - 1 do
+            local candidate = items:get(i)
+            if candidate:getID() == id and candidate:getFullType() == "Base.Torch" then return candidate end
+        end
+        error("the exact scoped Torch is no longer carried")
+    end
+    S.warmStockSample = owned
+    S.register("warm-stock-read", function()
+        local carried = owned()
+        S.observation("warm-stock", p, {
+            item_id = carried:getID(),
+            condition = carried:getCondition(),
+            wear = carried:getConditionMax() - carried:getCondition(),
+        })
+        return "carried item observed"
+    end)
+    S.register("warm-stock-wear", function(args)
+        local delta = S.number(args, 1, nil, "warm-stock-wear <1|2>", true)
+        assert(delta == 1 or delta == 2, "unexpected sample variant")
+        local carried = owned()
+        local max = carried:getConditionMax()
+        assert(max > delta and carried:getCondition() == max, "owned Torch was not reset")
+        carried:setCondition(max - delta)
+        return "condition changed"
+    end)
+end
+local carried = S.warmStockSample()
+carried:setCondition(carried:getConditionMax())
+return "condition restored"
+'''
+expect_exact = "condition restored"
+timeout_s = 10
+
+[[step]]
+name = "read actual inventory state after mutation"
+send = "client0 warm-stock-read"
+expect_exact = "carried item observed"
+then_event = { kind = "warm-stock", field = "wear", equals = 0 }
+timeout_s = 10

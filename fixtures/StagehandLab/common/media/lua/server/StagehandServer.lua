@@ -286,7 +286,91 @@ S.register("observe-square", function(a)
     end
     return string.format("side=%s x=%d y=%d z=%d objects=%d moving=%d zombies=%d animals=%d players=%d",
         isServer() and "server" or "single-player", x, y, z, sq:getObjects():size(), moving, zombies, animals, players)
-end, "read the objects and moving occupants of one resident world square; no player required")
+end, "read one already-resident tile on the world authority; unproved residency returns no counts")
+
+-- One bounded coordinate sample, not a camera or a terrain census. A nil from the lookup stays unknown.
+local minJavaInt, maxJavaInt = -2147483648, 2147483647
+
+local function regionInt(word)
+    if #word > 11 or not word:match("^[+-]?%d+$") then return nil end
+    local n = tonumber(word)
+    if n and n >= minJavaInt and n <= maxJavaInt then return n end
+end
+
+local function regionCount(n)
+    return type(n) == "number" and n >= 0 and n <= maxJavaInt and n == math.floor(n)
+end
+
+local function regionTile(cell, x, y, z)
+    local sq = cell:getGridSquare(x, y, z)
+    if sq == nil then return "?" end
+    if sq:getX() ~= x or sq:getY() ~= y or sq:getZ() ~= z then
+        return nil, "square-coordinate-mismatch"
+    end
+    local objects, moving = sq:getObjects():size(), sq:getMovingObjects():size()
+    if not (regionCount(objects) and regionCount(moving)) then return nil, "square-count-unavailable" end
+    return string.format("%d:%d", objects, moving)
+end
+
+S.register("observe-region", function(a)
+    local usage = "observe-region <x> <y> <z> <w> <h>"
+    local clientOk, client = pcall(function() return isClient() end)
+    if not clientOk or client ~= false then error("not-world-authority", 0) end
+    local structured = #a == 6 and a[6] == "--structured"
+    if #a ~= 5 and not structured then error(usage, 0) end
+    local x, y, z, w, h = regionInt(a[1]), regionInt(a[2]), regionInt(a[3]), regionInt(a[4]), regionInt(a[5])
+    if not (x and y and z and w and h and w >= 1 and w <= 8 and h >= 1 and h <= 8
+        and x + w - 1 <= maxJavaInt and y + h - 1 <= maxJavaInt) then
+        error(usage, 0)
+    end
+
+    local serverOk, server = pcall(function() return isServer() end)
+    if not serverOk or type(server) ~= "boolean" then error("not-world-authority", 0) end
+    local authority = server and "server" or "single-player"
+    local ok, cell = pcall(function() return getCell() end)
+    if not ok or not cell then error("world-cell-unavailable", 0) end
+
+    local grid, observed = {}, 0
+    for dy = 0, h - 1 do
+        for dx = 0, w - 1 do
+            local read, value, why = pcall(regionTile, cell, x + dx, y + dy, z)
+            if not read then error("square-read-unavailable", 0) end
+            if not value then error(why, 0) end
+            grid[#grid + 1] = value
+            if value ~= "?" then observed = observed + 1 end
+        end
+    end
+    local unknown = #grid - observed
+    local coverage = unknown == 0 and "complete" or (observed == 0 and "no-resident-tiles" or "partial")
+    local rowMajor = table.concat(grid, ",")
+    local result = string.format("v=1 authority=%s x=%d y=%d z=%d w=%d h=%d coverage=%s observed=%d unknown=%d grid=%s",
+        authority, x, y, z, w, h, coverage, observed, unknown, rowMajor)
+    if #result > 2048 or result:find("[^ -~]") then error("region-reply-unavailable", 0) end
+    if structured then
+        local fields = {
+            v = 1, authority = authority, x = x, y = y, z = z, w = w, h = h,
+            coverage = coverage, observed = observed, unknown = unknown, total = #grid, grid = rowMajor,
+            scope_coverage = string.format("%s %d,%d,%d %dx%d %s %d/%d observed %d unknown",
+                authority, x, y, z, w, h, coverage, observed, #grid, unknown),
+        }
+        -- Lack of coverage says nothing about the unobserved tiles. No aggregate zero verdict goes on that wire.
+        if unknown == 0 then
+            fields.all_sampled_lists_zero = true
+            for _, value in ipairs(grid) do
+                if value ~= "0:0" then
+                    fields.all_sampled_lists_zero = false
+                    break
+                end
+            end
+        end
+        -- The shared emitter binds the active command and reads one finite world-age header. Do not substitute a
+        -- timestamp, player or zero when there is no finite game-time value available from the authority.
+        if not pcall(S.observation, "region-readback", nil, fields) then
+            error("region-observation-unavailable", 0)
+        end
+    end
+    return result
+end, "read up to 8x8 resident authority tiles; a missing tile is unknown; --structured also records a command observation")
 
 local function isDoor(o) return instanceof(o, "IsoDoor") or (instanceof(o, "IsoThumpable") and o:isDoor()) end
 local function isWindow(o) return instanceof(o, "IsoWindow") end

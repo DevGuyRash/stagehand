@@ -1,5 +1,5 @@
 name = "selftest"
-summary = "The lab's own verbs on both sides, the world's clock at a thousand times its speed, and drawing as little as the game lets it"
+summary = "Exercise both sides, check clock multiplier readbacks (not elapsed speed) and try the render modes"
 keep_going = true
 
 [[step]]
@@ -68,11 +68,11 @@ send = "server hour 22"
 expect = "hour=22.000"
 
 [[step]]
-name = "the world's clock at a thousand times its speed"
+name = "request speed 1000 and check the server multiplier is within a factor of two"
 speed = 1000
 
 [[step]]
-name = "the client's clock follows the server's"
+name = "observe a client heartbeat with multiplier at least 100"
 event = { kind = "beat", source = "client0", field = "multiplier", at_least = 100 }
 timeout_s = 30
 

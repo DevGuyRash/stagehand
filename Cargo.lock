@@ -1119,6 +1119,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap 4.6.10",
+ "same-file",
  "serde_json",
  "stagehand",
  "tempfile",

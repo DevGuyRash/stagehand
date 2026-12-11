@@ -1,8 +1,10 @@
 //! `stagehand`: the shared Project Zomboid lab's command.
 
+mod fresh_rounds;
 mod lockstep_report;
 mod replay;
 mod tune;
+mod warm_reset;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -186,7 +188,7 @@ enum Cmd {
         /// Only from this source (lab, server, client0, ...).
         #[arg(long)]
         source: Option<String>,
-        /// Keep following the log as the session writes it.
+        /// Follow the same append-only log. Stop if it is replaced or shrinks.
         #[arg(long)]
         follow: bool,
         /// Print the events as JSON lines.
@@ -200,10 +202,16 @@ enum Cmd {
         /// Require a fixed tick and fail if the finished client's logs record a worker bypass.
         #[arg(long)]
         require_lockstep: bool,
+        /// Repeat the complete suite in this many fresh sessions, and report end-to-end throughput.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=32))]
+        fresh_rounds: Option<u32>,
+        /// Restore and independently observe scoped state before each listed case in one reused session.
+        #[arg(long, value_name = "FILE", conflicts_with = "fresh_rounds")]
+        reset: Option<PathBuf>,
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
-    /// Play the lab's own scenario with at least one client, including the clock at 1000x and the render levels.
+    /// Test fixtures and render modes with at least one client. Check a requested 1000x multiplier, not elapsed speed.
     Selftest {
         #[command(flatten)]
         session: SessionArgs,
@@ -380,18 +388,26 @@ struct SessionArgs {
     #[arg(long, requires = "single_player", value_parser = parse_start)]
     start: Option<stagehand::session::Start>,
     /// Start the clients with no display at all: GLFW's null platform and software OpenGL (OSMesa), through the lab's
-    /// agent, with no X server and no input tool.
+    /// agent, with no X server and no input tool. No effect with --clients 0.
     #[arg(long)]
     no_display: bool,
+    /// Stock no-display solo (--attempts 1, wall clock) under an external verifier: check staged Steam OSMesa
+    /// without loading it, then wait up to five seconds for a fresh verified-view receipt before Java starts.
+    #[arg(long, value_name = "SHA256")]
+    osmesa_witness: Option<String>,
     /// How the game's frames take their step: `wall` (the game's own way), or a fixed tick of 1/60 s a frame at `max`
-    /// speed or N game seconds per wall second (single-player only: in multiplayer the server owns the clock).
+    /// speed or a target of N game seconds per wall second. Fixed ticks require single-player. Query tick for the
+    /// achieved rate.
     #[arg(long, default_value = "wall", value_parser = parse_tick)]
     tick: stagehand::session::Tick,
+    /// Permit the temporary experimental world-clock pilot in a stock no-display solo at --tick 1.
+    #[arg(long)]
+    clock_pilot: bool,
     /// The world's generation seed.
     #[arg(long, default_value = "stagehand")]
     seed: String,
-    /// The seed of the game's chance in a game the lab's agent runs (single-player, --no-display or a fixed tick): the
-    /// same seed plays out the same way. Default: made from --seed.
+    /// Seed the client agent's random streams (single-player or --no-display with a client). Defaults to a value
+    /// derived from --seed. Draw order can vary, so equal seeds do not guarantee identical runs.
     #[arg(long)]
     dice: Option<u64>,
     /// A server setting laid over the lab's, KEY=VALUE; repeat for more.
@@ -453,13 +469,13 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Session { session, screenshots } => {
-            let mut spec = session_spec(&session, &[])?;
+            let mut spec = session_spec(&session, &[], None)?;
             spec.screenshots = screenshots;
             spec.check()?;
-            let mut evidence = stagehand::session::Evidence::new(&session.evidence)?;
-            let mut s = match start_session(&session, &spec, &mut evidence)? {
+            let mut evidence = stagehand::session::Evidence::for_mods(&session.evidence, &spec.mods)?;
+            let mut s = match start_session(&session, &spec, &mut evidence, None)? {
                 Ok(s) => s,
-                Err(code) => return Ok(code),
+                Err(_) => return Ok(TEMPFAIL),
             };
             eprintln!(
                 "stagehand: session ready in {}; `stagehand send --evidence {} ...`",
@@ -510,11 +526,19 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Log { evidence, kind, source, follow, json } => log(&evidence, &kind, source.as_deref(), follow, json),
-        Cmd::Scenario { session, require_lockstep, files } => {
+        Cmd::Scenario { session, require_lockstep, fresh_rounds, reset, files } => {
+            if session.osmesa_witness.is_some() && (files.len() != 1 || fresh_rounds.is_some() || reset.is_some()) {
+                anyhow::bail!("--osmesa-witness accepts only one scenario, no resets or rounds");
+            }
             let scenarios = files.iter().map(|f| stagehand::scenario::Scenario::read(f)).collect::<Result<Vec<_>>>()?;
-            play(&session, &scenarios, require_lockstep)
+            let reset = reset.as_deref().map(stagehand::scenario::Scenario::read).transpose()?;
+            if let Some(rounds) = fresh_rounds {
+                fresh_rounds::play(&session, &scenarios, rounds, require_lockstep)
+            } else {
+                play(&session, &scenarios, require_lockstep, reset.as_ref())
+            }
         }
-        Cmd::Selftest { session } => play(&session, &[stagehand::scenario::selftest()], false),
+        Cmd::Selftest { session } => play(&session, &[stagehand::scenario::selftest()], false, None),
         Cmd::Tune(args) => tune::run(args),
         Cmd::Sim { sim: args } => sim(&args),
         Cmd::Replay(args) => replay::run(args),
@@ -937,6 +961,9 @@ fn status(profile: Option<&str>) -> Result<i32> {
         }
     }
     println!("heavy run now (from {}): {}", machine::queue::this_project().name, look.verdict);
+    if look.session_booting {
+        println!("game session startup: one in progress; the next session waits for it");
+    }
     let waited = |since: u64| {
         let s = look.now_unix.saturating_sub(since);
         if s >= 120 { format!("{} min", s / 60) } else { format!("{s} s") }
@@ -948,6 +975,8 @@ fn status(profile: Option<&str>) -> Result<i32> {
         let w = &shown.waiter;
         let state = if !w.fresh(look.now_unix) {
             " (not trying: stopped or hung?)".to_string()
+        } else if shown.waits_for_boot {
+            " (waiting for a game session startup turn)".to_string()
         } else if !shown.could_start {
             format!(" (needs {:.1} GiB)", shown.gate_gib)
         } else {
@@ -994,7 +1023,11 @@ fn parse_client(s: &str) -> Result<stagehand::session::Client> {
     Ok(stagehand::session::Client { role: role.to_owned(), username })
 }
 
-fn session_spec(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<stagehand::session::Spec> {
+fn session_spec(
+    a: &SessionArgs,
+    scenarios: &[stagehand::scenario::Scenario],
+    reset: Option<&stagehand::scenario::Scenario>,
+) -> Result<stagehand::session::Spec> {
     let (w, h) = a.window.split_once('x').ok_or_else(|| anyhow::anyhow!("--window is WIDTHxHEIGHT"))?;
     let mut server_ini = Vec::new();
     for kv in &a.server_ini {
@@ -1014,7 +1047,8 @@ fn session_spec(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) ->
         let accounts = |r: &stagehand::session::Roster| {
             r.clients.iter().enumerate().map(|(n, c)| (c.username(n), c.role.clone())).collect::<Vec<_>>()
         };
-        let mut requested = scenarios.iter().filter_map(|s| s.session.as_ref()).filter(|r| !r.clients.is_empty());
+        let mut requested =
+            reset.into_iter().chain(scenarios).filter_map(|s| s.session.as_ref()).filter(|r| !r.clients.is_empty());
         let scenario = requested.next();
         if let Some(first) = scenario
             && requested.any(|other| accounts(other) != accounts(first))
@@ -1028,6 +1062,9 @@ fn session_spec(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) ->
     };
     let clients = a.clients.unwrap_or(u32::try_from(roster.clients.len())?.max(1));
     roster.validate(clients)?;
+    if a.osmesa_witness.is_some() && a.attempts != 1 {
+        anyhow::bail!("--osmesa-witness needs --attempts 1; the verifier owns each new attempt");
+    }
     let mut spec = stagehand::session::Spec {
         mods: a.mods.clone(),
         clients,
@@ -1042,7 +1079,9 @@ fn session_spec(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) ->
         single_player: a.single_player,
         start: a.start.clone().unwrap_or_default(),
         no_display: a.no_display,
+        osmesa_witness: a.osmesa_witness.clone(),
         tick: a.tick,
+        clock_pilot: a.clock_pilot,
         dice: a.dice,
         ..Default::default()
     };
@@ -1072,12 +1111,13 @@ fn show_client_readiness(session: &stagehand::session::Session) {
     }
 }
 
-/// Start the session the arguments describe, or the exit code of why it did not start (75: NOT RUN).
+/// Start the session the arguments describe, or return the governor's reason it did not admit the session.
 fn start_session(
     a: &SessionArgs,
     spec: &stagehand::session::Spec,
     evidence: &mut stagehand::session::Evidence,
-) -> Result<std::result::Result<stagehand::session::Session, i32>> {
+    fresh_mod_inputs: Option<&mut stagehand::session::FreshModInputs>,
+) -> Result<std::result::Result<stagehand::session::Session, machine::NotRun>> {
     let (config, _) = Config::load()?;
     let config = match &a.profile {
         Some(name) => config.with_profile(name)?,
@@ -1092,38 +1132,186 @@ fn start_session(
     } else {
         Wait::from_config(&config)
     };
-    match stagehand::session::Session::start_attempt(&game, evidence, spec, &config, wait, |note| {
-        eprintln!("stagehand: {note}")
-    })? {
-        Ok(session) => Ok(Ok(session)),
-        Err(not_run) => {
-            eprintln!("stagehand: NOT RUN ({not_run})");
-            Ok(Err(TEMPFAIL))
-        }
+    let result = stagehand::session::Session::start_attempt_with_mod_inputs(
+        &game,
+        evidence,
+        spec,
+        &config,
+        wait,
+        |note| eprintln!("stagehand: {note}"),
+        fresh_mod_inputs,
+    )?;
+    if let Err(not_run) = &result {
+        eprintln!("stagehand: NOT RUN ({not_run})");
     }
+    Ok(result)
 }
 
-/// Play scenarios in one fresh session and write the report beside its log: 0 all passed, 1 one failed, 75 the
-/// machine had no room or its guard stopped the run, or 130 when interrupted while starting or running.
-fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario], require_lockstep: bool) -> Result<i32> {
-    use stagehand::verify::{Report, Status};
-    let mut report = Report::new();
-    let started = std::time::Instant::now();
-    let attempts = a.attempts.max(1);
-    let mut attempt = 1;
-    let spec = session_spec(a, scenarios)?;
+fn scenario_spec(
+    a: &SessionArgs,
+    scenarios: &[stagehand::scenario::Scenario],
+    require_lockstep: bool,
+    reset: Option<&stagehand::scenario::Scenario>,
+) -> Result<stagehand::session::Spec> {
+    let spec = session_spec(a, scenarios, reset)?;
     anyhow::ensure!(
         !require_lockstep || (spec.single_player && spec.tick != stagehand::session::Tick::Wall),
         "--require-lockstep needs --single-player and a fixed --tick (1, max, or a numeric rate)"
     );
-    for scenario in scenarios {
+    for scenario in reset.into_iter().chain(scenarios) {
         scenario.check_clients(spec.clients)?;
     }
-    let mut evidence = stagehand::session::Evidence::new(&a.evidence)?;
+    Ok(spec)
+}
+
+fn play(
+    a: &SessionArgs,
+    scenarios: &[stagehand::scenario::Scenario],
+    require_lockstep: bool,
+    reset: Option<&stagehand::scenario::Scenario>,
+) -> Result<i32> {
+    if let Some(reset) = reset {
+        warm_reset::check(reset, scenarios, a.attempts)?;
+    }
+    let spec = scenario_spec(a, scenarios, require_lockstep, reset)?;
+    Ok(play_at(a, scenarios, &spec, &a.evidence, require_lockstep, reset, None)?.code)
+}
+
+fn record_scenario(
+    session: &mut stagehand::session::Session,
+    report: &mut stagehand::verify::Report,
+    scenario: &stagehand::scenario::Scenario,
+    reuse: bool,
+) -> Result<stagehand::verify::Status> {
+    let checks = if reuse {
+        stagehand::scenario::run_reused(session, scenario)
+    } else {
+        stagehand::scenario::run(session, scenario)
+    };
+    checkpoint_scenario(report, checks, |report| report.write(&session.dir))
+}
+
+/// The scenario executor returns only after all its checks are decided; publish one complete checkpoint.
+fn checkpoint_scenario(
+    report: &mut stagehand::verify::Report,
+    checks: Vec<stagehand::verify::Check>,
+    checkpoint: impl FnOnce(&stagehand::verify::Report) -> Result<()>,
+) -> Result<stagehand::verify::Status> {
+    let status = checks.first().ok_or_else(|| anyhow::anyhow!("a scenario must report its outcome"))?.status;
+    for check in checks {
+        eprintln!("{:<8} {} {}", check.status.word(), check.name, check.detail);
+        report.checks.push(check);
+    }
+    if report.passed() {
+        // A failed final write can leave this checkpoint as the only report. Do not certify the session
+        // until the console workers have drained and the archive is known to be complete.
+        report.checks.push(stagehand::verify::Check {
+            name: "session close".into(),
+            status: stagehand::verify::Status::NotRun,
+            detail: "waiting for final console and archive checks".into(),
+            seconds: 0.0,
+            log: None,
+        });
+        let result = checkpoint(report);
+        report.checks.pop();
+        result?;
+    } else {
+        checkpoint(report)?;
+    }
+    Ok(status)
+}
+
+#[cfg(test)]
+#[test]
+fn a_completed_scenario_publishes_all_rows_in_one_checkpoint() {
+    use stagehand::verify::{Check, Report, Status};
+    let check =
+        |name: &str, status| Check { name: name.into(), status, detail: String::new(), seconds: 0.0, log: None };
+    let pending = check("lockstep", Status::NotRun);
+    let reset = check("reset", Status::Passed);
+    let scenario = [
+        check("case", Status::Failed),
+        check("case / 1", Status::Passed),
+        check("case / 2", Status::Failed),
+        check("case / 3", Status::NotRun),
+    ];
+    let mut report = Report::new();
+    report.checks = vec![pending.clone(), reset.clone()];
+    let mut expected = vec![pending, reset];
+    expected.extend(scenario.clone());
+    let mut writes = 0;
+    let status = checkpoint_scenario(&mut report, scenario.into(), |report| {
+        writes += 1;
+        assert_eq!(report.checks, expected);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(status, Status::Failed);
+    assert_eq!(writes, 1);
+
+    let err = checkpoint_scenario(&mut report, Vec::new(), |_| panic!("no scenario to publish")).unwrap_err();
+    assert!(err.to_string().contains("must report its outcome"));
+    assert_eq!(report.checks, expected);
+}
+
+struct SuiteOutcome {
+    code: i32,
+    status: stagehand::verify::Status,
+    measured: bool,
+    not_admitted: Option<machine::NotRun>,
+    raw_event_error: Option<String>,
+}
+
+impl SuiteOutcome {
+    fn before_cases(code: i32, status: stagehand::verify::Status) -> Self {
+        Self { code, status, measured: false, not_admitted: None, raw_event_error: None }
+    }
+}
+
+/// A measured failure can contribute zero passes; a launch refusal or unjudged round cannot.
+fn measured_round_rate(wall_seconds: f64, measured: usize, passed: usize) -> Option<f64> {
+    (measured > 0 && wall_seconds > 0.0).then(|| 3600.0 * passed as f64 / wall_seconds)
+}
+
+/// Play one suite in a fresh session. Return only after its session teardown, optional strict check and report write.
+/// The status accompanying exit 75 distinguishes a refused slot from a guard-stopped session.
+fn play_at(
+    a: &SessionArgs,
+    scenarios: &[stagehand::scenario::Scenario],
+    spec: &stagehand::session::Spec,
+    path: &std::path::Path,
+    require_lockstep: bool,
+    reset: Option<&stagehand::scenario::Scenario>,
+    mut fresh_mod_inputs: Option<&mut stagehand::session::FreshModInputs>,
+) -> Result<SuiteOutcome> {
+    use stagehand::verify::{Check, Report, Status};
+    let mut report = Report::new();
+    let started = std::time::Instant::now();
+    let attempts = a.attempts.max(1);
+    let mut attempt = 1;
+    let mut evidence = stagehand::session::Evidence::for_mods(path, &spec.mods)?;
+    let write_start_failure = |dir: &std::path::Path, report: &Report| -> Result<()> {
+        report.write(dir)?;
+        if reset.is_some() {
+            warm_reset::Counts::default().write(
+                dir,
+                scenarios.len(),
+                started.elapsed(),
+                require_lockstep,
+                !require_lockstep,
+            )?;
+        }
+        Ok(())
+    };
     let mut session = loop {
-        match start_session(a, &spec, &mut evidence) {
+        match start_session(a, spec, &mut evidence, fresh_mod_inputs.as_deref_mut()) {
             Ok(Ok(s)) => break s,
-            Ok(Err(code)) => return Ok(code),
+            Ok(Err(not_run)) => {
+                return Ok(SuiteOutcome {
+                    not_admitted: Some(not_run),
+                    ..SuiteOutcome::before_cases(TEMPFAIL, Status::NotRun)
+                });
+            }
             Err(e) if e.is::<stagehand::session::Interrupted>() => {
                 let dir = evidence.claim()?;
                 let log = dir.join("events.jsonl");
@@ -1134,7 +1322,7 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario], require_lo
                     seconds: started.elapsed().as_secs_f64(),
                     log: log.is_file().then_some(log),
                 });
-                report.write(dir)?;
+                write_start_failure(dir, &report)?;
                 return Err(e);
             }
             Err(e) if e.downcast_ref::<stagehand::session::Refused>().is_some() => {
@@ -1148,8 +1336,8 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario], require_lo
                     seconds: started.elapsed().as_secs_f64(),
                     log: None,
                 });
-                report.write(evidence.claim()?)?;
-                return Ok(1);
+                write_start_failure(evidence.claim()?, &report)?;
+                return Ok(SuiteOutcome::before_cases(1, Status::Failed));
             }
             Err(e) => {
                 // The session never came up: the machine's or the game's doing as far as can be told, not the
@@ -1168,9 +1356,9 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario], require_lo
                     log: None,
                 });
                 if attempt >= attempts {
-                    report.write(evidence.claim()?)?;
+                    write_start_failure(evidence.claim()?, &report)?;
                     eprintln!("stagehand: NOT RUN (the session did not start in {attempts} tries)");
-                    return Ok(TEMPFAIL);
+                    return Ok(SuiteOutcome::before_cases(TEMPFAIL, Status::NotRun));
                 }
                 attempt += 1;
             }
@@ -1190,58 +1378,219 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario], require_lo
         report.checks.push(lockstep_report::pending(&session.dir));
         index
     });
-    for scenario in scenarios {
-        for check in stagehand::scenario::run(&mut session, scenario) {
-            eprintln!("{:<8} {} {}", check.status.word(), check.name, check.detail);
-            report.checks.push(check);
-            report.write(&session.dir)?;
+    let mut warm = warm_reset::Counts::default();
+    let mut blocked = None;
+    for (index, scenario) in scenarios.iter().enumerate() {
+        let mut named_case;
+        let case = if let Some(reset) = reset {
+            if guard::interrupted() {
+                blocked = Some((index, "interrupted before the reset could start".to_owned()));
+                break;
+            }
+            let name = warm_reset::round_name(index, &scenario.name);
+            let mut setup = reset.clone();
+            setup.name = format!("{} before {name}", reset.name);
+            warm.reset_attempts += 1;
+            if record_scenario(&mut session, &mut report, &setup, true)? != Status::Passed || guard::interrupted() {
+                blocked = Some((index, format!("reset did not finish and pass: {}", setup.name)));
+                break;
+            }
+            warm.reset_passes += 1;
+            named_case = scenario.clone();
+            named_case.name = name;
+            &named_case
+        } else {
+            scenario
+        };
+        let status = record_scenario(&mut session, &mut report, case, reset.is_some())?;
+        warm.case_attempts += 1;
+        warm.case_verdicts += usize::from(matches!(status, Status::Passed | Status::Failed));
+        warm.case_passes += usize::from(status == Status::Passed);
+        if reset.is_some() && (status == Status::Stopped || guard::interrupted()) {
+            blocked = Some((index + 1, format!("session stopped during {}", case.name)));
+            break;
         }
         if guard::interrupted() {
             break;
         }
     }
-    let mut interrupted = guard::interrupted();
-    let dir = session.dir.clone();
-    drop(session);
-    if let Some(index) = lockstep {
-        interrupted |= guard::interrupted();
-        if !interrupted
-            && report.checks.iter().enumerate().all(|(i, check)| i == index || check.status == Status::Passed)
-        {
-            let check = lockstep_report::verify(&dir);
-            eprintln!("{:<8} {} {}", check.status.word(), check.name, check.detail);
-            report.checks[index] = check;
+    if let Some((next, why)) = blocked {
+        for (index, case) in scenarios.iter().enumerate().skip(next) {
+            report.checks.push(Check {
+                name: warm_reset::round_name(index, &case.name),
+                status: Status::NotRun,
+                detail: why.clone(),
+                seconds: 0.0,
+                log: Some(session.dir.join("events.jsonl")),
+            });
         }
     }
-    report.write(&dir)?;
-    eprintln!("stagehand: report in {}", dir.join("report.md").display());
-    Ok(if interrupted {
-        eprintln!("stagehand: STOPPED (interrupted)");
-        130
-    } else if report.passed() {
-        0
+    let dir = session.dir.clone();
+    let raw_events = session.log.clone();
+    let closing = std::time::Instant::now();
+    // An already stopped case keeps its own diagnosis and the measurements of earlier complete cases.
+    let issue = session.finish().filter(|_| report.count(Status::Stopped) == 0);
+    let close_failed = issue.is_some();
+    if let Some(issue) = issue {
+        use stagehand::session::ShutdownIssue;
+        let (status, detail) = match issue {
+            ShutdownIssue::Failed(why) => (Status::Failed, why),
+            ShutdownIssue::Stopped(why) => (Status::Stopped, why),
+        };
+        eprintln!("{:<8} session close {detail}", status.word());
+        report.checks.push(Check {
+            name: "session close".into(),
+            status,
+            detail,
+            seconds: closing.elapsed().as_secs_f64(),
+            log: Some(dir.join("events.jsonl")),
+        });
+    }
+    // The close row is written in Drop, after the console workers finish.
+    let console_gap = raw_events.console_gap();
+    let raw_event_error = raw_events
+        .write_error()
+        .map(|error| format!("write failed: {error}"))
+        .or_else(|| console_gap.map(|gap| format!("console evidence gap: {gap}")));
+    // Skipping a pending strict check solely because the archive is incomplete is a failure, not an
+    // admission refusal. A real stop, interruption or earlier unrun attempt retains its own outcome.
+    let cases_passed =
+        report.checks.iter().enumerate().all(|(i, check)| Some(i) == lockstep || check.status == Status::Passed);
+    if let Some(index) = lockstep
+        && raw_event_error.is_none()
+        && !guard::interrupted()
+        && cases_passed
+    {
+        let check = lockstep_report::verify(&dir);
+        eprintln!("{:<8} {} {}", check.status.word(), check.name, check.detail);
+        report.checks[index] = check;
+    }
+    let strict_passed = lockstep.is_none_or(|index| report.checks[index].status == Status::Passed);
+    // Keep the cases' exit status if the batch had already stopped or failed for another reason.
+    let (code, status) = if report.passed() {
+        (0, Status::Passed)
     } else if report.count(Status::Failed) > 0 {
-        1
+        (1, Status::Failed)
+    } else if report.count(Status::Stopped) > 0 {
+        (TEMPFAIL, Status::Stopped)
     } else {
-        TEMPFAIL
-    })
+        (TEMPFAIL, Status::NotRun)
+    };
+    if let Some(error) = &raw_event_error {
+        let detail = format!("raw event archive incomplete: {error}; throughput not measured");
+        eprintln!("{:<8} raw event archive {detail}", Status::Failed.word());
+        report.checks.push(Check {
+            name: "raw event archive".into(),
+            status: Status::Failed,
+            detail,
+            seconds: 0.0,
+            log: Some(dir.join("events.jsonl")),
+        });
+    }
+    report.write(&dir)?;
+    let qualified = strict_passed && raw_event_error.is_none() && !close_failed;
+    if reset.is_some() {
+        warm.write(&dir, scenarios.len(), started.elapsed(), require_lockstep, qualified)?;
+    }
+    eprintln!("stagehand: report in {}", dir.join("report.md").display());
+    let (code, status) = if guard::interrupted() {
+        eprintln!("stagehand: STOPPED (interrupted)");
+        (130, Status::Stopped)
+    } else if cases_passed && raw_event_error.is_some() {
+        (1, Status::Failed)
+    } else {
+        (code, status)
+    };
+    let measured =
+        qualified && matches!(status, Status::Passed | Status::Failed) && warm.case_verdicts == scenarios.len();
+    Ok(SuiteOutcome { code, status, measured, not_admitted: None, raw_event_error })
+}
+
+const LOG_BOUNDARY_BYTES: usize = 32;
+
+/// A read-only cursor over one generation of a session's event stream. Keep only its unfinished row and boundary.
+#[derive(Default)]
+struct LogCursor {
+    file: Option<same_file::Handle>,
+    offset: u64,
+    partial: Vec<u8>,
+    boundary: [u8; LOG_BOUNDARY_BYTES],
+}
+
+impl LogCursor {
+    fn read_available(&mut self, path: &std::path::Path, mut row: impl FnMut(&str)) -> Result<()> {
+        use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+
+        // Compare live handles before reading. Reopening just by path and offset can splice two different runs.
+        let opened = std::fs::File::open(path)
+            .and_then(same_file::Handle::from_file)
+            .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
+        if let Some(pinned) = &self.file {
+            anyhow::ensure!(pinned == &opened, "the event log was replaced at {}; reopen log", path.display());
+        }
+        let mut file = self.file.get_or_insert(opened).as_file();
+        let end = file.metadata()?.len();
+        anyhow::ensure!(end >= self.offset, "the event log shrank while reading {}; reopen log", path.display());
+        if end == 0 {
+            return Ok(());
+        }
+
+        // A truncate and regrow can preserve both the file identity and length. Check a small raw byte window at
+        // the join before trusting the offset or unfinished row. This is not a checksum of the whole history.
+        let known = self.offset.min(LOG_BOUNDARY_BYTES as u64) as usize;
+        file.seek(SeekFrom::Start(self.offset - known as u64))?;
+        let mut boundary = [0; LOG_BOUNDARY_BYTES];
+        if let Err(e) = file.read_exact(&mut boundary[..known]) {
+            anyhow::bail!("cannot read the event log boundary at {}: {e}; reopen log", path.display());
+        }
+        anyhow::ensure!(
+            boundary[..known] == self.boundary[LOG_BOUNDARY_BYTES - known..],
+            "the event log was rewritten at {}; reopen log",
+            path.display()
+        );
+        if end == self.offset {
+            return Ok(());
+        }
+
+        // Snapshot this pass: appends during the read are picked up next time.
+        let mut input = BufReader::new(file.take(end - self.offset));
+        loop {
+            let n = input.read_until(b'\n', &mut self.partial)?;
+            if n == 0 {
+                break;
+            }
+            self.offset += n as u64;
+            let tail = LOG_BOUNDARY_BYTES.min(n);
+            self.boundary.copy_within(tail.., 0);
+            self.boundary[LOG_BOUNDARY_BYTES - tail..].copy_from_slice(&self.partial[self.partial.len() - tail..]);
+            if let Some(line) = self.partial.strip_suffix(b"\n") {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                row(&String::from_utf8_lossy(line));
+                // Large but valid rows are displayed in full, without pinning their allocation for the rest of the run.
+                if self.partial.capacity() > 64 * 1024 {
+                    self.partial = Vec::new();
+                } else {
+                    self.partial.clear();
+                }
+            }
+        }
+        anyhow::ensure!(self.offset == end, "the event log shrank while reading {}; reopen log", path.display());
+        Ok(())
+    }
 }
 
 fn log(evidence: &std::path::Path, kinds: &[String], source: Option<&str>, follow: bool, json: bool) -> Result<i32> {
     let path = evidence.join("events.jsonl");
-    let mut offset = 0usize;
+    let mut cursor = LogCursor::default();
     loop {
-        let text = std::fs::read(&path).map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
-        let fresh = String::from_utf8_lossy(&text[offset.min(text.len())..]).into_owned();
-        let complete = fresh.rfind('\n').map(|i| i + 1).unwrap_or(0);
-        for line in fresh[..complete].lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        cursor.read_available(&path, |line| {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return };
             let kind = v["kind"].as_str().unwrap_or("");
             if !kinds.is_empty() && !kinds.iter().any(|k| k == kind) {
-                continue;
+                return;
             }
             if source.is_some_and(|s| v["source"].as_str() != Some(s)) {
-                continue;
+                return;
             }
             if json {
                 println!("{line}");
@@ -1253,13 +1602,129 @@ fn log(evidence: &std::path::Path, kinds: &[String], source: Option<&str>, follo
                 let since = v["since_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
                 println!("{since:>9.3}s {:<8} {:<16} {rest}", v["source"].as_str().unwrap_or(""), kind);
             }
-        }
-        offset += complete;
+        })?;
         if !follow {
             return Ok(0);
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn log_cursor_keeps_raw_offsets_and_returns_complete_lines_once() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+    let mut cursor = LogCursor::default();
+    let mut seen = Vec::new();
+    let text = b"{\"what\":\"\xc3\xa9\"}\r\n";
+    let split = text.iter().position(|&b| b == 0xc3).unwrap() + 1;
+    file.write_all(&text[..split]).unwrap();
+    cursor.read_available(&path, |line| seen.push(line.to_owned())).unwrap();
+    cursor.read_available(&path, |line| seen.push(line.to_owned())).unwrap();
+    assert!(seen.is_empty());
+    assert_eq!(cursor.offset, split as u64);
+    file.write_all(&text[split..]).unwrap();
+    file.write_all(b"{\"what\":\"\xff\"}\nnext").unwrap();
+    cursor.read_available(&path, |line| seen.push(line.to_owned())).unwrap();
+    assert_eq!(seen, ["{\"what\":\"é\"}", "{\"what\":\"�\"}"]);
+    assert_eq!(cursor.offset, file.metadata().unwrap().len());
+    file.write_all(b"\n").unwrap();
+    cursor.read_available(&path, |line| seen.push(line.to_owned())).unwrap();
+    cursor.read_available(&path, |line| seen.push(line.to_owned())).unwrap();
+    assert_eq!(seen, ["{\"what\":\"é\"}", "{\"what\":\"�\"}", "next"]);
+}
+
+#[test]
+fn log_cursor_refuses_an_equal_size_replacement_with_an_unfinished_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let old = b"start\n{\"kind\":\"old";
+    let new = b"other\n{\"kind\":\"new";
+    assert_eq!(old.len(), new.len());
+    std::fs::write(&path, old).unwrap();
+    let mut cursor = LogCursor::default();
+    let mut seen = Vec::new();
+    cursor.read_available(&path, |line| seen.push(line.to_owned())).unwrap();
+    assert_eq!(seen, ["start"]);
+    let replacement = dir.path().join("replacement");
+    std::fs::write(&replacement, new).unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+    let error = cursor.read_available(&path, |line| seen.push(line.to_owned())).unwrap_err();
+    assert!(error.to_string().contains("was replaced"), "{error}");
+    assert_eq!(seen, ["start"]);
+}
+
+#[test]
+fn log_cursor_pins_even_an_initially_empty_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    std::fs::File::create(&path).unwrap();
+    let mut cursor = LogCursor::default();
+    cursor.read_available(&path, |_| panic!("empty log yielded a row")).unwrap();
+    cursor.read_available(&path, |_| panic!("empty log yielded a row")).unwrap();
+    let replacement = dir.path().join("replacement");
+    std::fs::write(&replacement, b"not this run\n").unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+    // The first quiet poll still pinned this generation; switching would display another run's evidence.
+    let mut seen = Vec::new();
+    let error = cursor.read_available(&path, |line| seen.push(line.to_owned())).unwrap_err();
+    assert!(error.to_string().contains("was replaced"), "{error}");
+    assert!(seen.is_empty());
+}
+
+#[test]
+fn log_cursor_refuses_rewritten_boundary_before_joining_a_new_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    // Make the file longer than the boundary check: another small prefix is not the cursor boundary.
+    let prefix = "history\n".repeat(16);
+    std::fs::write(&path, format!("{prefix}{{\"kind\":\"old")).unwrap();
+    let mut cursor = LogCursor::default();
+    let mut seen = Vec::new();
+    cursor.read_available(&path, |line| seen.push(line.to_owned())).unwrap();
+    assert_eq!(seen, ["history"; 16]);
+    // O_TRUNC and rewrite the same file, growing past the previous offset before the next poll.
+    std::fs::write(&path, format!("{prefix}{{\"kind\":\"new\",\"seq\":1}}\n")).unwrap();
+    let error = cursor.read_available(&path, |line| seen.push(line.to_owned())).unwrap_err();
+    assert!(error.to_string().contains("was rewritten"), "{error}");
+    assert_eq!(seen, ["history"; 16]);
+}
+
+#[test]
+fn log_cursor_still_refuses_a_visible_shrink() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    std::fs::write(&path, b"first\npartial").unwrap();
+    let mut cursor = LogCursor::default();
+    let mut seen = Vec::new();
+    cursor.read_available(&path, |line| seen.push(line.to_owned())).unwrap();
+    std::fs::write(&path, b"x\n").unwrap();
+    let error = cursor.read_available(&path, |line| seen.push(line.to_owned())).unwrap_err();
+    assert!(error.to_string().contains("shrank"), "{error}");
+    assert_eq!(seen, ["first"]);
+}
+
+#[test]
+fn log_cursor_refuses_a_short_read_after_the_length_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let mut data = b"first\n".to_vec();
+    data.resize(1 << 20, b'x');
+    std::fs::write(&path, &data).unwrap();
+    let mut cursor = LogCursor::default();
+    let mut seen = Vec::new();
+    let error = cursor
+        .read_available(&path, |line| {
+            seen.push(line.to_owned());
+            std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(6).unwrap();
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("shrank"), "{error}");
+    assert_eq!(seen, ["first"]);
 }
 
 #[cfg(all(test, target_os = "linux"))]

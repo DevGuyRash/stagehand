@@ -243,6 +243,21 @@ function itemActions.timeout()
     answered(41, "fail", "equip")
 end
 
+function itemActions.delayedReadback(verb, delay, expected)
+    local name = verb == "equip" and "Base.WaterBottle" or "Base.Bag_Schoolbag"
+    local exact = itemOf(name)
+    Stagehand.execute("41 " .. verb .. " " .. name)
+    pending(41)
+    queue[1]:perform()
+    -- Neither callback ran while the client stalled. The first readback is the evidence.
+    if verb == "equip" then player.primary = exact else player.worn = exact end
+    tick(delay, 0)
+    local detail = expected == "ok" and name or "timed out waiting to confirm " .. name
+    answered(41, expected, verb, detail)
+    tick(500, 0)
+    answered(41, expected, verb, detail)
+end
+
 function itemActions.explicitEatMissing()
     itemOf("Base.TinnedBeans_Open")
     itemOf("Base.Apple")

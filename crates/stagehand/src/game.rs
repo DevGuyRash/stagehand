@@ -5,8 +5,10 @@
 
 use crate::display_path;
 use crate::machine::Limits;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
+use std::fs::{self, Metadata, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -152,10 +154,55 @@ pub fn java(game: &Game, limits: &Limits) -> Command {
     command
 }
 
+// This is line-oriented metadata, not a content asset. One MiB leaves generous room for descriptions and
+// translations while bounding allocation before a session is admitted. This is a lab limit, not a game format rule.
+const MAX_MOD_INFO_BYTES: u64 = 1024 * 1024;
+
+fn check_mod_info_size(path: &Path, bytes: u64) -> Result<()> {
+    if bytes > MAX_MOD_INFO_BYTES {
+        bail!("Build 42 mod descriptor exceeds {MAX_MOD_INFO_BYTES} bytes: {}", path.display());
+    }
+    Ok(())
+}
+
+fn check_mod_info_file(path: &Path, meta: Metadata) -> Result<()> {
+    if !meta.is_file() {
+        bail!("not a regular Build 42 mod descriptor: {}", path.display());
+    }
+    check_mod_info_size(path, meta.len())
+}
+
+/// Read the descriptor as text, following a regular link destination as before. The tree walkers
+/// separately reject symbolic links in mod inputs.
+pub(crate) fn read_mod_info(path: &Path) -> Result<String> {
+    let read = || format!("read {}", path.display());
+    check_mod_info_file(path, fs::metadata(path).with_context(read)?)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // No change for regular files. Do not wait for a writer if a FIFO replaced the checked name.
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = opts.open(path).with_context(read)?;
+    check_mod_info_file(path, file.metadata().with_context(read)?)?;
+    let mut content = Vec::new();
+    file.take(MAX_MOD_INFO_BYTES + 1).read_to_end(&mut content).with_context(read)?;
+    check_mod_info_size(path, content.len() as u64)?;
+    String::from_utf8(content).with_context(read)
+}
+
+/// The package and session walkers only admit regular leaves after identifying directories and links.
+pub(crate) fn require_regular_mod_leaf(path: &Path, kind: fs::FileType) -> Result<()> {
+    anyhow::ensure!(kind.is_file(), "non-regular file in the mod: {}", path.display());
+    Ok(())
+}
+
 /// The `id=` of a mod's Build 42 `mod.info` (`<mod>/42/mod.info`).
 pub fn mod_id(mod_root: &Path) -> Result<String> {
     let path = mod_root.join("42/mod.info");
-    let info = std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
+    let info = read_mod_info(&path)?;
     match info.lines().find_map(|l| l.strip_prefix("id=").map(|id| id.trim().to_string())) {
         Some(id) if !id.is_empty() => Ok(id),
         _ => bail!("no id= in {}", path.display()),
@@ -165,6 +212,45 @@ pub fn mod_id(mod_root: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mod_info_accepts_unicode_and_refuses_even_a_valid_id_in_an_oversized_descriptor() {
+        use std::io::Write;
+
+        let mod_root = tempfile::tempdir().unwrap();
+        let folder = mod_root.path().join("42");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("mod.info");
+        let mut entry = fs::File::create(&path).unwrap();
+        entry.write_all("id=Demo é 名\nmodversion=2.1\n".as_bytes()).unwrap();
+        entry.set_len(MAX_MOD_INFO_BYTES).unwrap();
+        drop(entry);
+        assert_eq!(mod_id(mod_root.path()).unwrap(), "Demo é 名");
+
+        OpenOptions::new().write(true).open(&path).unwrap().set_len(MAX_MOD_INFO_BYTES + 1).unwrap();
+        let error = mod_id(mod_root.path()).unwrap_err();
+        assert!(error.to_string().contains("descriptor exceeds 1048576 bytes"), "{error:#}");
+    }
+
+    #[test]
+    fn mod_info_rejects_a_descriptor_that_is_not_a_regular_file() {
+        let mod_root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(mod_root.path().join("42/mod.info")).unwrap();
+        let error = mod_id(mod_root.path()).unwrap_err();
+        assert!(error.to_string().contains("not a regular Build 42 mod descriptor"), "{error:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mod_walkers_share_the_regular_leaf_check() {
+        // Only inspect type metadata. This test does not open a device or create an IPC endpoint.
+        let special = Path::new("/dev/null");
+        let err = require_regular_mod_leaf(special, fs::symlink_metadata(special).unwrap().file_type()).unwrap_err();
+        assert!(err.to_string().contains("non-regular file in the mod"), "{err:#}");
+
+        let regular = tempfile::NamedTempFile::new().unwrap();
+        require_regular_mod_leaf(regular.path(), regular.as_file().metadata().unwrap().file_type()).unwrap();
+    }
 
     #[test]
     fn vdf_strings_keep_windows_paths_spaces_and_escapes() {

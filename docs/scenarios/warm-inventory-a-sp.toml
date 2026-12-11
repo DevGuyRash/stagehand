@@ -1,0 +1,15 @@
+# Part of the disposable stock A→B→A run in warm-inventory-reset-sp.toml.
+name = "case A"
+
+[[step]]
+name = "change the exact reset item's real condition by 1"
+send = "client0 warm-stock-wear 1"
+expect_exact = "condition changed"
+timeout_s = 10
+
+[[step]]
+name = "observe the case result in the actor's inventory"
+send = "client0 warm-stock-read"
+expect_exact = "carried item observed"
+then_event = { kind = "warm-stock", field = "wear", equals = 1 }
+timeout_s = 10

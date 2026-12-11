@@ -245,7 +245,9 @@ fn load(library: &Path) -> std::result::Result<PathBuf, String> {
     let symbol = unsafe { libc::dlsym(handle, c"OSMesaCreateContextExt".as_ptr()) };
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
     let path = if unsafe { libc::dladdr(symbol, &mut info) } != 0 && !info.dli_fname.is_null() {
-        Ok(PathBuf::from(unsafe { CStr::from_ptr(info.dli_fname) }.to_string_lossy().into_owned()))
+        // Keep the loader's exact filename; replacing undecodable bytes could select a different file.
+        let bytes = unsafe { CStr::from_ptr(info.dli_fname) }.to_bytes();
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
     } else {
         Err("its file could not be told".to_string())
     };

@@ -140,7 +140,7 @@ Every session writes one structured event log, `events.jsonl`, beside the proces
 
 - **Line format:** one JSON object per line, with the wall time, the game's clock, the source (lab, server, client N, fixture, mod) and a kind.
 - **What it records:**
-  - every command sent and its acknowledgement, with sequence number and round trip;
+  - every command sent and its acknowledgement, with sequence number and round trip; a console rotation can also record a copy recovered from process output (`rescued: true`), not a second acknowledgement of the command;
   - every guard and lock decision;
   - frame rate, tick rate and garbage-collection pauses, sampled;
   - the world speed and render settings in force;

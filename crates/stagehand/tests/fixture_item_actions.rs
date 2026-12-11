@@ -50,6 +50,14 @@ fn a_stalled_action_times_out_on_the_wall_clock() {
 }
 
 #[test]
+fn item_confirmation_requires_a_readback_before_the_wall_deadline() {
+    run(r#"itemActions.delayedReadback("equip", 29999, "ok")"#);
+    run(r#"itemActions.delayedReadback("equip", 30000, "fail")"#);
+    run(r#"itemActions.delayedReadback("wear", 29999, "ok")"#);
+    run(r#"itemActions.delayedReadback("wear", 30001, "fail")"#);
+}
+
+#[test]
 fn eat_refuses_an_explicitly_missing_food_without_using_a_default() {
     run("itemActions.explicitEatMissing()");
 }

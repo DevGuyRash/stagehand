@@ -56,6 +56,8 @@ pub enum Busy {
     Slots { held: Vec<Option<Holder>>, of: u32 },
     /// Another stagehand (`holder`, as its note says) holds the admission lock, and has for longer than a moment.
     Admission { holder: Option<u32> },
+    /// Another real game session is still starting.
+    Starting,
     /// The run's wait ran out before it was let in.
     Late,
     /// Runs ahead of it in turn could start (the first of them named).
@@ -86,6 +88,7 @@ impl std::fmt::Display for Busy {
                 ),
                 None => f.write_str("another stagehand holds the admission lock (one stopped mid-admission?)"),
             },
+            Busy::Starting => f.write_str("another game session is still starting"),
             Busy::Late => f.write_str("its wait ran out"),
             Busy::Line { ahead, next } => write!(
                 f,
@@ -114,10 +117,21 @@ impl std::fmt::Display for Busy {
 /// The slot a run was let into; dropping it gives the slot back.
 pub struct Held {
     _slot: File,
+    // This file is never unlinked. Its OS lock, not its presence or a pid file, is the startup permit.
+    boot: Option<File>,
     holder_note: PathBuf,
     /// The minute of the day the run was let in at, where the local time could be told: its limits are that minute's.
     pub at: Option<u32>,
 }
+
+impl Held {
+    /// Only boot has finished. The heavy slot and its memory watchdog still belong to this session.
+    pub(crate) fn finish_boot(&mut self) {
+        self.boot = None;
+    }
+}
+
+const BOOT_FILE: &str = "session-boot.lock";
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -264,6 +278,7 @@ struct Moment {
     paused: Vec<Paused>,
     line: Line,
     slots: Slots,
+    booting: bool,
     available: f64,
     now_unix: u64,
 }
@@ -283,6 +298,7 @@ impl Moment {
             paused,
             line,
             slots,
+            booting: held_now(&dir.join(BOOT_FILE))?,
             available: probe.available_gib(),
             now_unix: queue::now_unix(),
         })
@@ -305,17 +321,26 @@ impl Moment {
         if free == 0 {
             return Some((Blocked::Slots, Busy::Slots { held, of: slots }));
         }
+        if me.session_boot && self.booting {
+            return Some((Blocked::Starting, Busy::Starting));
+        }
         let mut line = self.line.clone();
         if !line.waiting.iter().any(|w| w.seq == me.seq) {
             line.waiting.push(me.clone());
         }
-        let order = line.eligible(
+        let order = line.eligible_for_boot(
             &self.counters.served,
             |w| gate_of(config, self.at, w),
             self.available,
             self.now_unix,
             Some(me.seq),
+            Some(!self.booting),
         );
+        if me.session_boot && !order.iter().any(|w| w.seq == me.seq) {
+            // One exact boot turn, even when several heavy slots are free. A quicker poll cannot jump ahead.
+            let next = order.iter().find(|w| w.session_boot).expect("the earlier boot in turn");
+            return Some((Blocked::Line, Busy::Line { ahead: 1, next: Box::new(next.clone()) }));
+        }
         let ahead: Vec<&Waiter> = order.iter().take_while(|w| w.seq != me.seq).collect();
         if ahead.len() >= free {
             return Some((Blocked::Line, Busy::Line { ahead: ahead.len(), next: Box::new(ahead[0].clone()) }));
@@ -345,6 +370,19 @@ pub fn try_admit(
     ticket: &mut Option<Ticket>,
     probe: &mut Probe,
 ) -> Result<std::result::Result<Held, Busy>> {
+    try_admit_launch(config, super::Launch::Job(label), need_gib, within, until, ticket, probe)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_admit_launch(
+    config: &Config,
+    launch: super::Launch<'_>,
+    need_gib: f64,
+    within: Duration,
+    until: Option<Instant>,
+    ticket: &mut Option<Ticket>,
+    probe: &mut Probe,
+) -> Result<std::result::Result<Held, Busy>> {
     let dir = run_dir();
     let Some(_admission) = admission(&dir, within)? else {
         return Ok(Err(Busy::Admission { holder: admission_holder(&dir) }));
@@ -353,7 +391,7 @@ pub fn try_admit(
     let mut live = queue::scan(&dir)?;
     if ticket.as_ref().is_none_or(|t| !live.iter().any(|w| w.seq == t.waiter.seq)) {
         *ticket = None;
-        let joined = queue::join(&dir, &mut counters, &live, label, config.chosen.clone(), need_gib)?;
+        let joined = queue::join(&dir, &mut counters, &live, launch, config.chosen.clone(), need_gib)?;
         live.push(joined.waiter.clone());
         *ticket = Some(joined);
     }
@@ -367,6 +405,24 @@ pub fn try_admit(
     if until.is_some_and(|t| Instant::now() >= t) {
         return Ok(Err(Busy::Late));
     }
+    // Both lock acquisitions happen inside this one short admission transaction; no run waits while holding it.
+    // If booking the slot fails, the local file closes too. Never hold the global admission lock across a JVM boot.
+    let boot = if me.waiter.session_boot {
+        let path = dir.join(BOOT_FILE);
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        if !try_hold(&file).with_context(|| format!("lock {}", path.display()))? {
+            me.tried(gate, Blocked::Starting)?;
+            return Ok(Err(Busy::Starting));
+        }
+        Some(file)
+    } else {
+        None
+    };
     let slots = moment.now.locks.heavy_slots;
     for slot in 0..slots {
         let (lock, note) = slot_paths(&dir, slot);
@@ -391,7 +447,7 @@ pub fn try_admit(
             counters.serve(&me.waiter.project.id, &waiting);
             counters.write(&dir)?;
             *ticket = None;
-            return Ok(Ok(Held { _slot: file, holder_note: note, at: moment.at }));
+            return Ok(Ok(Held { _slot: file, boot, holder_note: note, at: moment.at }));
         }
     }
     // Counted free, yet none could be taken: a slot held by something that never counted.
@@ -404,6 +460,7 @@ pub struct Shown {
     pub waiter: Waiter,
     pub gate_gib: f64,
     pub could_start: bool,
+    pub waits_for_boot: bool,
 }
 
 /// What the lock is doing, as one look under the admission lock: for `status`.
@@ -412,6 +469,7 @@ pub struct Look {
     /// The limits in force at that moment.
     pub now: Config,
     pub slots: Vec<(u32, Option<Option<Holder>>)>,
+    pub session_booting: bool,
     /// The line in turn, and the paused projects' runs apart.
     pub waiting: Vec<Shown>,
     pub passed_over: Vec<Waiter>,
@@ -443,6 +501,7 @@ pub fn look(config: &Config) -> Result<Look> {
         since_unix: moment.now_unix,
         profile: config.chosen.clone(),
         need_gib: 0.0,
+        session_boot: false,
         tried_unix: moment.now_unix,
         wants_gib: 0.0,
         blocked: Blocked::Line,
@@ -452,12 +511,13 @@ pub fn look(config: &Config) -> Result<Look> {
         Some((_, busy)) => format!("would wait ({busy})"),
     };
     // In the order slots would go: those that could start now, as admission would serve them, then the rest in turn.
-    let first = moment.line.eligible(
+    let first = moment.line.eligible_for_boot(
         &moment.counters.served,
         |w| gate_of(config, moment.at, w),
         moment.available,
         moment.now_unix,
         None,
+        Some(!moment.booting),
     );
     let rest = moment.line.waiting.iter().filter(|w| !first.iter().any(|f| f.seq == w.seq));
     let waiting = first
@@ -465,17 +525,16 @@ pub fn look(config: &Config) -> Result<Look> {
         .chain(rest)
         .map(|w| {
             let gate_gib = gate_of(config, moment.at, w);
-            Shown {
-                waiter: w.clone(),
-                gate_gib,
-                could_start: w.could_start(gate_gib, moment.available, moment.now_unix),
-            }
+            let ready = w.could_start(gate_gib, moment.available, moment.now_unix);
+            let waits_for_boot = w.session_boot && ready && !first.iter().any(|f| f.seq == w.seq);
+            Shown { waiter: w.clone(), gate_gib, could_start: ready && !waits_for_boot, waits_for_boot }
         })
         .collect();
     Ok(Look {
         at: moment.at,
         now: moment.now.clone(),
         slots: moment.slots.clone(),
+        session_booting: moment.booting,
         waiting,
         passed_over: moment.line.passed_over.clone(),
         paused: moment.paused.clone(),
@@ -560,12 +619,13 @@ fn wanted_by_another_in(
         return Ok(None);
     }
     moment.available += freed_gib;
-    let order = moment.line.eligible(
+    let order = moment.line.eligible_for_boot(
         &moment.counters.served,
         |w| gate_of(config, moment.at, w),
         moment.available,
         moment.now_unix,
         None,
+        Some(!moment.booting),
     );
     let Some(next) = order.into_iter().next().filter(|w| w.project.id != project.id) else { return Ok(None) };
     let path = dir.join(format!("releasing-{}.lock", std::process::id()));
@@ -600,6 +660,22 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_ready_session_keeps_its_slot_for_a_waiter_that_cannot_boot_yet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let config = open_config(2);
+        let idle_project = Project { id: "already-ready".into(), name: "already-ready".into() };
+        let (_idle, _starting) = (hold_slot(dir, 0), hold_slot(dir, 1));
+        let permit = File::options().write(true).create_new(true).open(dir.join(BOOT_FILE)).unwrap();
+        assert!(try_hold(&permit).unwrap());
+        let mut counters = Counters::default();
+        let _queued = queue::join(dir, &mut counters, &[], super::super::Launch::Session, None, 0.0).unwrap();
+        assert!(wanted_by_another_in(dir, &config, &idle_project, 0.0).unwrap().is_none());
+        drop(permit);
+        assert!(wanted_by_another_in(dir, &config, &idle_project, 0.0).unwrap().is_some());
+    }
+
+    #[test]
     fn an_idle_session_gives_up_its_slot_only_when_that_frees_one_for_another_project() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
@@ -610,7 +686,7 @@ mod tests {
         assert!(wanted_by_another_in(dir, &config, &session, 0.0).unwrap().is_none());
         // A run of another project (this test's own) waits: the slot is given up, and said to be.
         let mut counters = Counters::default();
-        let _ticket = queue::join(dir, &mut counters, &[], "probe", None, 0.0).unwrap();
+        let _ticket = queue::join(dir, &mut counters, &[], super::super::Launch::Job("probe"), None, 0.0).unwrap();
         let (next, releasing) = wanted_by_another_in(dir, &config, &session, 0.0).unwrap().expect("given up");
         assert_eq!(next.program, "probe");
         // A second idle session does not give its slot up for the same waiter while the first is giving its up.

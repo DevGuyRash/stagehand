@@ -168,6 +168,7 @@ fn a_signal_at_startup_does_not_retry_and_reaps_the_unready_game() {
     assert_eq!(out.status.code(), Some(130), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("interrupted"));
     assert!(all_gone(&[pid]));
+    assert!(!lab.status_on(8).contains("game session startup: one in progress"));
     assert!(!lab.path("ev.failed-1").exists(), "a cancelled start was retried");
     assert_eq!(report_of(&lab, "ev")["checks"][0]["status"], "STOPPED");
 }
@@ -477,4 +478,74 @@ fn the_memory_guard_interrupts_a_scenario_waiting_for_time() {
 #[test]
 fn the_memory_guard_interrupts_a_scenario_waiting_for_an_event() {
     a_guard_stopped_wait("event={kind='none'}\ntimeout_s=30", 4.0, true);
+}
+
+#[test]
+fn sessions_take_distinct_boot_turns_but_a_ready_game_and_ordinary_heavy_jobs_can_coexist() {
+    let lab = Lab::new(
+        "enforce='soft'\n[locks]\nheavy_slots=2\nidle_s=0\n[memory]\nstart_above_gib=8\nstop_below_gib=4\nkill_below_gib=2\npoll_ms=100\n",
+        12.0,
+    );
+    let game = fake_game(&lab.path("game"));
+    executable(
+        &game.join("jre64/bin/java"),
+        r#"
+cache=
+for arg in "$@"; do case "$arg" in -cachedir=*) cache=${arg#-cachedir=} ;; esac; done
+record_id "$cache/fake-process"
+if [ "$WAIT_FOR_TEST" = no ]; then printf 'SERVER STARTED\n' > "$cache/server-console.txt"; fi
+# Built-ins only. This stand-in exits on quit or EOF when an owner is dropped.
+while IFS= read -r line; do if [ "$line" = quit ]; then exit 0; fi; done
+"#,
+    );
+    fs::create_dir_all(lab.path("home/Zomboid")).unwrap();
+    fs::write(lab.path("home/Zomboid/options.ini"), "termsOfServiceVersion=synthetic-only\n").unwrap();
+    fs::write(lab.path("empty.toml"), "name='startup turn'\n").unwrap();
+    let session = |scenario: bool, dir: &str| {
+        let mut c = lab.cmd();
+        c.env("HOME", lab.path("home")).env("WAIT_FOR_TEST", if scenario { "no" } else { "yes" });
+        if scenario {
+            c.args(["scenario", "empty.toml", "--attempts", "1"]);
+        } else {
+            c.arg("session");
+        }
+        c.args(["--clients", "0", "--server-heap", "6144", "--evidence", dir, "--game"]).arg(&game);
+        c
+    };
+    let mut owner = OwnedChild::spawn(session(false, "ev").arg("--no-wait"));
+    let pid = owned_pid(&lab, SERVER);
+    for available in [12.0, 18.0] {
+        lab.set_available(available);
+        let mut refused = OwnedChild::spawn(session(true, "refused").arg("--no-wait"));
+        let out = refused.finish(Duration::from_secs(8));
+        assert_eq!(out.status.code(), Some(75), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("another game session is still starting"));
+        assert!(!lab.path("refused").exists(), "a refused start must not launch a game or claim evidence");
+    }
+
+    let mut queued = OwnedChild::spawn(session(true, "later").args(["--wait-max", "25"]));
+    let waiter = queued.0.as_ref().unwrap().id();
+    assert!(lab.in_line(waiter).contains("waiting for a game session startup turn"));
+    // A waiting session must not block an unrelated job from the other slot. Neither the program's name nor
+    // a 6-GiB forecast makes an arbitrary hold command a game boot.
+    let named = lab.path("session");
+    std::os::unix::fs::symlink("/bin/true", &named).unwrap();
+    let ordinary = lab.cmd().args(["hold", "--no-wait", "--needs-gib", "6", "--"]).arg(named).output().unwrap();
+    assert_eq!(ordinary.status.code(), Some(0), "{}", text(&ordinary.stderr));
+
+    // A different sample now leaves exactly 6 GiB above the 4 GiB stop line. Readiness is not a RAM reservation:
+    // the queued job must still wait for a fresh sample strictly above that line.
+    lab.set_available(10.0);
+    fs::write(lab.path("ev/server-cache/server-console.txt"), "SERVER STARTED\n").unwrap();
+    seen(&lab, |row| row["kind"] == "session-ready");
+    assert!(lab.in_line(waiter).contains("needs 10.0 GiB"));
+    assert!(!lab.path("later").exists());
+    lab.set_available(18.0);
+    let next = queued.finish(Duration::from_secs(12));
+    assert_eq!(next.status.code(), Some(0), "{}", text(&next.stderr));
+    assert!(lab.path("later/server-cache/fake-process").is_file());
+    assert_eq!(owned_pid(&lab, SERVER), pid, "the first game must retain its slot");
+    let stop = lab.run(&["send", "--timeout", "5", "--evidence", "ev", "lab", "stop"]);
+    assert_eq!(stop.status.code(), Some(0), "{}", text(&stop.stderr));
+    assert_eq!(owner.finish(Duration::from_secs(8)).status.code(), Some(0));
 }

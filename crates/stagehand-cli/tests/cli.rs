@@ -8,11 +8,19 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "cli/clock_pilot.rs"]
+mod clock_pilot;
 #[path = "../../stagehand/tests/support/fake_game.rs"]
 mod fake_game;
 #[cfg(target_os = "linux")]
+#[path = "cli/fresh_rounds.rs"]
+mod fresh_rounds;
+#[cfg(target_os = "linux")]
 #[path = "cli/session_ready.rs"]
 mod session_ready;
+#[cfg(target_os = "linux")]
+#[path = "cli/warm_reset.rs"]
+mod warm_reset;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -1334,6 +1342,25 @@ fn every_scenario_must_address_clients_in_the_resolved_session_before_startup() 
         assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
         assert!(text(&out.stderr).contains(diagnostic), "{}", text(&out.stderr));
         assert!(!lab.path("ev").exists());
+    }
+}
+
+#[test]
+fn reply_assertions_cannot_silently_pass_on_steps_that_do_not_send() {
+    let lab = Lab::quick(20.0);
+    // Only the valid send should reach the occupied evidence folder.
+    std::fs::create_dir(lab.path("reserved")).unwrap();
+    for (step, expected) in [
+        ("wait_s=0\nexpect='never sent'", "step 1: expect requires send"),
+        ("event={ kind='beat' }\nfails=true", "step 1: fails requires send"),
+        ("speed=1000\nexpect='never sent'", "step 1: expect requires send"),
+        ("console='help'\nfails=true", "step 1: fails requires send"),
+        ("send='server probe'\nfails=true\nexpect='unknown'", "evidence folder already exists"),
+    ] {
+        std::fs::write(lab.path("case.toml"), format!("name='check'\n[[step]]\n{step}\n")).unwrap();
+        let out = lab.run(&["scenario", "case.toml", "--game", "missing", "--evidence", "reserved"]);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains(expected), "{step}: {}", text(&out.stderr));
     }
 }
 

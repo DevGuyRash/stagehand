@@ -5,11 +5,14 @@ use serde_json::{Map, Value, json};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 pub struct EventLog {
     file: Mutex<File>,
-    started_ms: u128,
+    write_error: OnceLock<std::io::Error>,
+    console_gap: OnceLock<String>,
+    started: Instant,
 }
 
 pub fn now_ms() -> u128 {
@@ -20,15 +23,23 @@ impl EventLog {
     pub fn create(path: &Path) -> Result<EventLog> {
         let file =
             File::options().create(true).append(true).open(path).with_context(|| format!("open {}", path.display()))?;
-        Ok(EventLog { file: Mutex::new(file), started_ms: now_ms() })
+        Ok(EventLog {
+            file: Mutex::new(file),
+            write_error: OnceLock::new(),
+            console_gap: OnceLock::new(),
+            started: Instant::now(),
+        })
     }
 
     /// Log an event from `source` (`lab`, `server`, `client0`, ...) of `kind`, with `fields`.
     pub fn emit(&self, source: &str, kind: &str, fields: Value) {
-        let now = now_ms();
+        self.emit_at(source, kind, fields, now_ms(), Instant::now());
+    }
+
+    fn emit_at(&self, source: &str, kind: &str, fields: Value, wall_ms: u128, at: Instant) {
         let mut object = Map::new();
-        object.insert("t_ms".into(), json!(now as u64));
-        object.insert("since_ms".into(), json!(now.saturating_sub(self.started_ms) as u64));
+        object.insert("t_ms".into(), json!(wall_ms as u64));
+        object.insert("since_ms".into(), json!(at.saturating_duration_since(self.started).as_millis() as u64));
         object.insert("source".into(), json!(source));
         object.insert("kind".into(), json!(kind));
         if let Value::Object(more) = fields {
@@ -43,10 +54,29 @@ impl EventLog {
             }
         }
         let line = Value::Object(object).to_string() + "\n";
-        if let Ok(mut file) = self.file.lock() {
-            let _ = file.write_all(line.as_bytes());
-            let _ = file.flush();
+        let written = match self.file.lock() {
+            Ok(mut file) => file.write_all(line.as_bytes()).and_then(|()| file.flush()),
+            Err(_) => Err(std::io::Error::other("event log writer lock poisoned")),
+        };
+        if let Err(error) = written {
+            let _ = self.write_error.set(error);
         }
+    }
+
+    /// Keep the first console coverage gap even if subsequent whole lines are recovered.
+    pub(super) fn note_console_gap(&self, source: &str, reason: &str) {
+        if self.console_gap.set(format!("{source}: {reason}")).is_ok() {
+            self.emit(source, "console-evidence-gap", json!({ "reason": reason }));
+        }
+    }
+
+    pub fn console_gap(&self) -> Option<&str> {
+        self.console_gap.get().map(String::as_str)
+    }
+
+    /// The first incomplete archive write, retained even if later writes succeed.
+    pub fn write_error(&self) -> Option<&std::io::Error> {
+        self.write_error.get()
     }
 }
 
@@ -174,6 +204,88 @@ pub fn parse(line: &str) -> Option<Said> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_archive_first_write_failure_is_sticky_after_a_later_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        std::fs::write(&path, "").unwrap();
+        let log = EventLog {
+            file: Mutex::new(File::open(&path).unwrap()),
+            write_error: OnceLock::new(),
+            console_gap: OnceLock::new(),
+            started: Instant::now(),
+        };
+        assert!(log.write_error().is_none());
+        log.emit("lab", "lost", json!({}));
+        let first = log.write_error().unwrap().to_string();
+        *log.file.lock().unwrap() = File::options().append(true).open(&path).unwrap();
+        log.emit("lab", "session-end", json!({}));
+        let row: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(row["kind"], "session-end");
+        assert_eq!(log.write_error().unwrap().to_string(), first);
+    }
+
+    #[test]
+    fn event_elapsed_time_ignores_wall_clock_corrections() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let log = EventLog::create(&path).unwrap();
+        let origin = 1_700_000_000_000_u64;
+        let stamps = [(origin + 250, 250), (origin - 10_000, 500), (origin + 100_000, 750)];
+        for (wall_ms, elapsed_ms) in stamps {
+            log.emit_at(
+                "server",
+                "sample",
+                json!({ "t_ms": 70, "since_ms": 90, "source": "override", "kind": "override" }),
+                u128::from(wall_ms),
+                log.started + Duration::from_millis(elapsed_ms),
+            );
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let rows: Vec<Value> = raw.lines().map(|row| serde_json::from_str(row).unwrap()).collect();
+        assert_eq!(rows.len(), stamps.len());
+        for (row, (wall_ms, elapsed_ms)) in rows.iter().zip(stamps) {
+            assert_eq!(
+                *row,
+                json!({ "t_ms": wall_ms, "since_ms": elapsed_ms, "source": "server", "kind": "sample",
+                    "field_t_ms": 70, "field_since_ms": 90, "field_source": "override", "field_kind": "override" }),
+            );
+        }
+    }
+
+    #[test]
+    fn console_coverage_stays_unqualified_after_later_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let log = EventLog::create(&path).unwrap();
+        log.note_console_gap("client0", "oversized console line");
+        log.emit("client0", "ack", json!({ "ok": true }));
+        log.note_console_gap("client0", "a later read problem");
+        let rows = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(rows.lines().count(), 2);
+        assert_eq!(log.console_gap(), Some("client0: oversized console line"));
+        assert!(rows.contains("console-evidence-gap"));
+        assert!(rows.contains(r#""kind":"ack""#));
+        assert!(log.write_error().is_none());
+    }
+
+    #[test]
+    fn poisoned_event_writer_records_incomplete_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::create(&dir.path().join("events.jsonl")).unwrap();
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _writer = log.file.lock().unwrap();
+                panic!("test poison");
+            })
+            .is_err()
+        );
+        log.emit("lab", "session-end", json!({}));
+        assert_eq!(log.write_error().unwrap().to_string(), "event log writer lock poisoned");
+    }
 
     #[test]
     fn observations_keep_integer_precision_and_verbatim_optional_actor() {
