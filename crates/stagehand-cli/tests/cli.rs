@@ -1177,6 +1177,52 @@ fn a_malformed_scenario_is_refused_before_any_game_starts() {
     assert!(!lab.path("ev").exists(), "nothing was started");
 }
 
+#[test]
+fn scenario_durations_are_checked_before_session_setup() {
+    let lab = Lab::quick(20.0);
+    // A valid input should get as far as the next prerequisite, without starting a game or writing evidence.
+    let evidence = lab.path("reserved");
+    std::fs::create_dir(&evidence).unwrap();
+    std::fs::write(evidence.join("marker"), "keep me").unwrap();
+    let cases = [
+        ("-1.0", false),
+        ("nan", false),
+        ("+inf", false),
+        ("-inf", false),
+        ("1e40", false),
+        ("1e19", false),
+        ("0", true),
+        ("-0.0", true),
+        ("0.25", true),
+        ("30", true),
+    ];
+    for field in ["wait_s", "timeout_s"] {
+        let operation = if field == "timeout_s" { "send = 'server ping'\n" } else { "" };
+        for (seconds, valid) in cases {
+            // On Linux, 1e19 fits a Duration but not the signed seconds of a monotonic deadline.
+            if seconds == "1e19" && !cfg!(target_os = "linux") {
+                continue;
+            }
+            std::fs::write(
+                lab.path("duration.toml"),
+                format!("name = 'duration probe'\n[[step]]\nwait_s = 0\n[[step]]\n{operation}{field} = {seconds}\n"),
+            )
+            .unwrap();
+            let out = lab
+                .cmd()
+                .args(["scenario", "duration.toml", "--game", "missing", "--evidence", "reserved"])
+                .output()
+                .unwrap();
+            let stderr = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{field}={seconds}: {stderr}");
+            let expected =
+                if valid { "evidence folder already exists".into() } else { format!("step 2 {field} must be finite") };
+            assert!(stderr.contains(&expected), "{field}={seconds}: {stderr}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(evidence.join("marker")).unwrap(), "keep me");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_display_is_required_only_for_clients() {
