@@ -1,4 +1,4 @@
-use super::{Lab, all_gone, fake_game, report_of, text, wait_for};
+use super::{Lab, all_gone, fake_game, gone, report_of, text, wait_for};
 use serde_json::Value;
 use stagehand::machine::guard;
 use std::fs;
@@ -260,6 +260,35 @@ fn lab_stop_answers_successfully_and_closes_the_session_for_late_senders() {
 
     a_late_send_is_refused(&lab, "stopped on request");
     assert_eq!(closed_after_ack.unwrap(), "stopped on request");
+}
+
+#[test]
+fn stop_does_not_wait_for_an_exited_owner_to_be_reaped() {
+    let lab = Lab::quick(20.0);
+    let mut run = boot(&lab, "session", true, "0", &[]);
+    let server = owned_pid(&lab, SERVER);
+    seen(&lab, |row| row["kind"] == "session-ready");
+    let owner = run.owner.0.as_ref().unwrap().id();
+    let start = guard::start_time(owner).unwrap();
+    let mut stop = OwnedChild::spawn(lab.cmd().args(["stop", "--evidence", "ev"]));
+    // Read /proc without calling try_wait or wait on the owner: its parent deliberately has not reaped it.
+    assert!(wait_for(|| gone(owner).then_some(()), Duration::from_secs(8)).is_some(), "owner never exited");
+    assert_eq!(guard::start_time(owner), Some(start), "the exited owner should still be a zombie");
+
+    let out = stop.finish(Duration::from_secs(5));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout).trim(), "stopped");
+    assert_eq!(guard::start_time(owner), Some(start), "stop must finish without the parent reaping the owner");
+    // An already exited but unreaped owner must not be sent a second request either.
+    let mut again = OwnedChild::spawn(lab.cmd().args(["stop", "--evidence", "ev"]));
+    let out = again.finish(Duration::from_secs(5));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout).trim(), "stopped 0 recorded processes");
+    assert_eq!(guard::start_time(owner), Some(start));
+    assert!(lab.path("ev/server-cache/fake-quit").exists());
+    assert!(all_gone(&[server]));
+    let out = run.owner.finish(Duration::from_secs(5));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
 }
 
 #[test]
