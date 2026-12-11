@@ -21,6 +21,7 @@ use anyhow::{Context, Result, bail};
 use events::{EventLog, Said, fields};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -559,6 +560,25 @@ fn private_tmp(cache: &Path) -> Result<String> {
     Ok(format!("-Djava.io.tmpdir={}", tmp.display()))
 }
 
+/// The quotes belong to HotSpot's option parser, not a shell. A colon in the filename is not a field separator.
+fn gc_log_option(path: &Path) -> Result<OsString> {
+    let encoded = path.as_os_str().as_encoded_bytes();
+    if let Some(token) = ["\"", "%p", "%t", "%hn"]
+        .into_iter()
+        .find(|token| encoded.windows(token.len()).any(|part| part == token.as_bytes()))
+    {
+        return Err(Refused(format!(
+            "the evidence path contains {token:?}, which the JVM treats as syntax in a GC log filename: {}",
+            path.display()
+        ))
+        .into());
+    }
+    let mut option = OsString::from("-Xlog:gc:file=\"");
+    option.push(path.as_os_str());
+    option.push("\":uptime,time");
+    Ok(option)
+}
+
 /// Start Xvfb on a free display (`-displayfd`, kept to the lab's CPUs): the child and its display's name.
 #[cfg(target_os = "linux")]
 fn start_display(log: &Path, window: (u32, u32), limits: &Limits) -> Result<(Child, String)> {
@@ -732,6 +752,10 @@ impl Session {
             Err(not_run) => return Ok(Err(not_run)),
         };
         let dir = evidence.claim()?.to_owned();
+        // The filename suffix is fixed; check the canonical evidence path before starting any game process.
+        if spec.clients != 0 {
+            gc_log_option(&dir)?;
+        }
         std::fs::create_dir(dir.join("control"))?;
         let log = Arc::new(EventLog::create(&dir.join("events.jsonl"))?);
         let limits = Limits::admitted(config, &held)?;
@@ -955,7 +979,7 @@ impl Session {
                 "-Djava.awt.headless=true",
             ])
             .arg(private_tmp(&cache)?)
-            .arg(format!("-Xlog:gc:file={}:uptime,time", dir.join(format!("{source}-gc.log")).display()));
+            .arg(gc_log_option(&dir.join(format!("{source}-gc.log")))?);
             if let Some(jar) = &agent_jar {
                 // The agent's jar joins the class path, so its no-display main class is found too.
                 let display = if spec.no_display { ",display=none" } else { "" };
@@ -1728,6 +1752,36 @@ mod tests {
         assert_eq!(spec.dice_seed(), 8_350_989_633_451_404_264);
         assert_eq!(Spec { dice: Some(12345), ..Spec::default() }.dice_seed(), 12345);
         assert_ne!(Spec { seed: "other".into(), ..Spec::default() }.dice_seed(), spec.dice_seed());
+    }
+
+    #[test]
+    fn a_gc_log_keeps_colons_spaces_and_literal_percent_in_the_filename() {
+        let path = Path::new("evidence/2026-12-11T07:48:23+00:00 100% done/client0-gc.log");
+        assert_eq!(
+            gc_log_option(path).unwrap(),
+            r#"-Xlog:gc:file="evidence/2026-12-11T07:48:23+00:00 100% done/client0-gc.log":uptime,time"#
+        );
+    }
+
+    #[test]
+    fn a_gc_log_refuses_filename_syntax_that_would_not_name_the_requested_file() {
+        for token in ["\"", "%p", "%t", "%hn"] {
+            let name = format!("evidence/no{token}substitution");
+            let error = gc_log_option(Path::new(&name)).unwrap_err();
+            assert!(error.downcast_ref::<Refused>().is_some(), "{error}");
+            assert!(error.to_string().contains(&format!("{token:?}")), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gc_log_argument_preserves_native_path_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"evidence/run \xff:12/client0-gc.log"));
+        let option = gc_log_option(path).unwrap();
+        assert_eq!(option.as_os_str().as_bytes(), b"-Xlog:gc:file=\"evidence/run \xff:12/client0-gc.log\":uptime,time");
     }
 
     #[test]
