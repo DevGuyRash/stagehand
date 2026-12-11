@@ -2,6 +2,7 @@ package stagehand.agent;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -12,7 +13,9 @@ import java.util.concurrent.ThreadLocalRandom;
  * with dice on, every one of them draws from this seed instead, in the order the game asks.
  */
 public final class Dice {
-    private static volatile boolean on;
+    private record Epoch(long seed) {}
+
+    private static volatile Epoch epoch;
     private static long seed;
     private static long count;
     private static Random shared = new Random();
@@ -20,14 +23,15 @@ public final class Dice {
     private Dice() {}
 
     static synchronized void configure(long s) {
-        on = true;
         seed = s;
         count = 0;
         shared = new Random(next());
+        // Identity, not seed equality: a reseed to the same number restarts a worker's stream too.
+        epoch = new Epoch(s);
     }
 
     public static boolean on() {
-        return on;
+        return epoch != null;
     }
 
     public static synchronized long seed() {
@@ -42,12 +46,8 @@ public final class Dice {
         return z ^ (z >>> 31);
     }
 
-    /** Each thread's own stream of the game's standard and Lua chance, besides the game thread's. */
-    private static final ThreadLocal<Random> OWN = ThreadLocal.withInitial(() -> {
-        long h = seed();
-        for (char c : Thread.currentThread().getName().toCharArray()) h = (h ^ c) * 0x100000001B3L;
-        return new Random(h);
-    });
+    /** One cached epoch and stream per worker, replaced lazily without locking every draw. */
+    private static final ThreadLocal<Map.Entry<Epoch, Random>> OWN = new ThreadLocal<>();
 
     /**
      * Stands in for the game's read of its standard or Lua generator: the generator itself on the game thread, and a
@@ -55,17 +55,26 @@ public final class Dice {
      * draws, whenever they fall, never shift the game thread's. A generator seeded on purpose (a location's) is kept.
      */
     public static Random forThread(Object generator, Random rand) {
-        if (!on) return rand;
+        Epoch current = epoch;
+        if (current == null) return rand;
+        Thread thread = Thread.currentThread();
         Thread game = Clock.gameThread();
-        if (game == null || Thread.currentThread() == game) return rand;
+        if (game == null || thread == game) return rand;
         String kind = generator.getClass().getName();
         if (!kind.equals("zombie.core.random.RandStandard") && !kind.equals("zombie.core.random.RandLua")) return rand;
-        return OWN.get();
+        Map.Entry<Epoch, Random> own = OWN.get();
+        if (own == null || own.getKey() != current) {
+            long h = current.seed();
+            for (char c : thread.getName().toCharArray()) h = (h ^ c) * 0x100000001B3L;
+            own = Map.entry(current, new Random(h));
+            OWN.set(own);
+        }
+        return own.getValue();
     }
 
     /** PZSeedGenerator.generateSeed(len): the next seed's bytes with dice on, else null (the game's own entropy). */
     public static byte[] seedBytes(int len) {
-        if (!on) return null;
+        if (!on()) return null;
         byte[] out = new byte[len];
         for (int i = 0; i < len; i += 8) {
             long v = next();
@@ -76,28 +85,29 @@ public final class Dice {
 
     /** Stands in for new Random(): a seed of the sequence with dice on. */
     public static long randomSeed() {
-        return on ? next() : ThreadLocalRandom.current().nextLong();
+        return on() ? next() : ThreadLocalRandom.current().nextLong();
     }
 
     /** Stands in for Math.random(). */
     public static double mathRandom() {
-        return on ? shared.nextDouble() : Math.random();
+        return on() ? shared.nextDouble() : Math.random();
     }
 
     /** Stands in for ThreadLocalRandom.current().nextFloat() (the receiver is dropped). */
     public static float nextFloat() {
-        return on ? shared.nextFloat() : ThreadLocalRandom.current().nextFloat();
+        return on() ? shared.nextFloat() : ThreadLocalRandom.current().nextFloat();
     }
 
     /** Stands in for Collections.shuffle(list). */
     public static void shuffle(List<?> list) {
-        if (on) Collections.shuffle(list, shared);
+        if (on()) Collections.shuffle(list, shared);
         else Collections.shuffle(list);
     }
 
     /**
      * A new seed, live: the sequence starts again from it and the game's own generators (Rand's and Lua's) are made
-     * anew from it, so what follows plays out the same each time it is given the same seed from the same moment.
+     * anew from it. On their next draw, existing workers start their own stream from the new epoch too.
+     * This does not reset the game state or wait for work already in progress.
      */
     public static void reseed(long s) {
         configure(s);

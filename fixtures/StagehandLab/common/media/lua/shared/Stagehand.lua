@@ -242,6 +242,62 @@ S.register("tick", function(a)
         frames - since.frames, game - since.game, spent, spent > 0 and (game - since.game) / spent or 0)
 end, "the fixed tick: ask for a rate (max or N) and see what it achieved")
 
+-- Opt-in measurement. A multiplier setting is not elapsed world time, and the world's step is not the physics step.
+local clockSample
+local function clockValue(value, label, nonnegative)
+    if type(value) ~= "number" or value ~= value or math.abs(value) == math.huge or (nonnegative and value < 0) then
+        error("invalid " .. label .. " in the game's clock")
+    end
+    return value
+end
+
+S.register("clock-sample", function(args)
+    if clockSample then error("a clock sample is already running") end
+    local ms = S.number(args, 1, 1000, "clock-sample [milliseconds]", true)
+    if args[2] or ms < 250 or ms > 10000 then error("clock-sample needs 250 to 10000 wall milliseconds") end
+    local t, c = getGameTime(), fixedClock()
+    local now = clockValue(S.wallMs(), "wall time", false)
+    local hours = clockValue(t:getWorldAgeHours(), "world age", false)
+    clockSample = { seq = S.current, time = t, fixed = c ~= nil, initialFrames = c and c.frames(),
+        begin = now, last = now, duration = ms, initialAge = hours, age = hours,
+        worldMax = 0, physicsMax = 0, multipliedMax = 0, updates = 0 }
+    return S.LATER
+end, "measure actual world time and the largest world and physics steps over a short wall window")
+
+local function recordClockSample(w, c, now)
+    if w.fixed ~= (c ~= nil) then error("the clock source changed during the sample") end
+    if clockValue(now, "wall time", false) < w.last then error("wall time went backward during the sample") end
+    local hours = clockValue(w.time:getWorldAgeHours(), "world age", false)
+    if hours < w.age then error("world age went backward during the sample") end
+    local step = clockValue((hours - w.age) * 3600, "elapsed world step", true)
+    local physics = clockValue(w.time:getPhysicsSecondsSinceLastUpdate(), "physics step", true)
+    local multiplied = clockValue(w.time:getMultipliedSecondsSinceLastUpdate(), "multiplied step", true)
+    w.worldMax, w.physicsMax, w.multipliedMax = math.max(w.worldMax, step), math.max(w.physicsMax, physics),
+        math.max(w.multipliedMax, multiplied)
+    w.age, w.last, w.updates = hours, now, w.updates + 1
+    if now - w.begin < w.duration then return end
+
+    local wall = (now - w.begin) / 1000
+    local world = clockValue((hours - w.initialAge) * 3600, "elapsed world time", true)
+    local rate = clockValue(world / wall, "observed world rate", true)
+    local result = string.format(
+        "wall_clock=%s wall_s=%.6f world_s=%.6f world_s_per_wall_s=%.6f world_step_max_s=%.6f"
+        .. " physics_step_max_s=%.6f multiplied_step_max_s=%.6f updates=%d",
+        c and "fixed-monotonic" or "engine-timestamp", wall, world, rate, w.worldMax, w.physicsMax, w.multipliedMax,
+        w.updates)
+    if c then result = result .. string.format(" fixed_frames=%d fixed_step_s=%.9f", c.frames() - w.initialFrames, c.step()) end
+    return result
+end
+
+local function finishClockSample(c, now)
+    local w = clockSample
+    local ok, result = pcall(recordClockSample, w, c, now)
+    if ok and not result then return end
+    clockSample = nil
+    if ok then S.say("EV", "clock-sample", "seq=" .. w.seq, result) end
+    S.answer(w.seq, ok, "clock-sample", result)
+end
+
 -- A heartbeat for the lab's log: the clock and frame rate every five seconds of real time, and on a fixed tick the
 -- game seconds it ran per wall second since the last beat.
 local nextBeat, beatGame, beatWall = 0, nil, nil
@@ -249,6 +305,7 @@ Events.OnTick.Add(function()
     -- Every five seconds of the wall: on a fixed tick getTimestampMs is game time, so the tick's own wall clock.
     local c = fixedClock()
     local now = c and c.wallSeconds() * 1000 or getTimestampMs()
+    if clockSample then finishClockSample(c, now) end
     if now < nextBeat then return end
     nextBeat = now + 5000
     local t = getGameTime()
