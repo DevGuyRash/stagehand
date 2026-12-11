@@ -25,6 +25,7 @@ pub const CLASSES: &[(&str, &[u8])] = &[
     class!("Check"),
     class!("Clock"),
     class!("Dice"),
+    class!("Dice$Epoch"),
     class!("Headless"),
     class!("Lockstep"),
     class!("Lockstep$Worker"),
