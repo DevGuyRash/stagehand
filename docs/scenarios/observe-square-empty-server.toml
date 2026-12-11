@@ -1,0 +1,21 @@
+# Fresh, stock Build 42 world, no clients and no renderer:
+# stagehand scenario --clients 0 --evidence .lab/observe-no-players docs/scenarios/observe-square-empty-server.toml
+name = "observe-square-empty-server"
+summary = "An absent world square is not an empty tile, including with zero connected survivors."
+
+[[step]]
+name = "independently confirm no players and establish a missing square"
+send = '''
+server lua
+assert(isServer() and getOnlinePlayers():size() == 0, "requires a stock zero-client server")
+local cell = getCell()
+assert(not (cell and cell:getGridSquare(0, 0, 0)), "this square is resident; the negative control is invalid")
+return "no players; square absent"
+'''
+expect_exact = "no players; square absent"
+
+[[step]]
+name = "the server cannot report zero occupants for the absent square"
+send = "server observe-square 0 0 0"
+fails = true
+expect = "unavailable"
