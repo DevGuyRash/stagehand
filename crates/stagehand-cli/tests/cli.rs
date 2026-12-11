@@ -1256,6 +1256,27 @@ fn scenario_durations_are_checked_before_session_setup() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn screenshots_require_a_private_display_and_a_bounded_window_before_game_discovery() {
+    let lab = Lab::quick(20.0);
+    for (args, expected) in [
+        (&["--no-display"][..], "needs a client on a private X display"),
+        (&["--clients", "0"][..], "needs a client on a private X display"),
+        (&["--window", "65535x65535"][..], "fits the 64 MiB capture limit"),
+    ] {
+        let out = lab
+            .cmd()
+            .args(["session", "--screenshots", "--game", "missing", "--evidence", "ev"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains(expected), "{}", text(&out.stderr));
+        assert!(!lab.path("ev").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_display_is_required_only_for_clients() {
     let lab = Lab::quick(20.0);
     let game = fake_game(&lab.path("game"));

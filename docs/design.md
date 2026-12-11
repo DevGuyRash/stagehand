@@ -112,7 +112,7 @@ Several projects' labs, each with JVMs of several GiB, often share a machine wit
   - **Objects:** `door`, `window`, `rope`, `alarm`, `tile <sprite>` (yoga mat, stove, bed, tap), `car spawn|fuel|seat|engine|enter`, `generator`, `safehouse <owner> <members>`, `corpse`.
   - **Zombies:** `spawn` (speed class, crawler, floor, toughness-correct health), `clear`, `aggro`.
   - **Actions:** `busy`, `act` (the game's own timed actions), `queue` (read, with types and owners), `wait-idle`.
-  - **Input and UI (planned, [#27](https://github.com/DevGuyRash/stagehand/issues/27)):** `key`, `click <ui-element>` (found by name, title or type and clicked at its centre on screen), `menu` (read the open context menu), `ui` (window geometry), `font-size`, `screenshot` (from the private display).
+  - **Input and UI (planned, [#27](https://github.com/DevGuyRash/stagehand/issues/27)):** `key`, `click <ui-element>` (found by name, title or type and clicked at its centre on screen), `menu` (read the open context menu), `ui` (window geometry) and `font-size`. Opt-in snapshots of the lab’s own Xvfb framebuffer are available through the standing session owner (see the [README](../README.md#game-sessions)); they do not drive input.
   - **Escape hatches:** `lua <chunk>` and `run <file>`.
 - **Traces:** a generic trace stream covers the survivor's state, nearby zombies, frame rate and garbage-collector pauses. Mods add their own trace lines through the same registry.
 

@@ -11,6 +11,8 @@ pub mod agent;
 pub mod events;
 mod evidence;
 mod roster;
+#[cfg(target_os = "linux")]
+mod screenshot;
 pub use agent::Tick;
 pub use evidence::Evidence;
 pub use roster::{Client, Roster};
@@ -120,6 +122,8 @@ pub struct Spec {
     /// Start the clients with no display at all: GLFW's null platform and software OpenGL (OSMesa), through the lab's
     /// agent, with no X server and no input tool.
     pub no_display: bool,
+    /// Allow snapshots only of each client’s own private Xvfb framebuffer.
+    pub screenshots: bool,
     /// How the game's frames take their step of game time. A fixed tick needs a single-player session: in
     /// multiplayer the server owns the clock.
     pub tick: Tick,
@@ -181,6 +185,7 @@ impl Default for Spec {
             single_player: false,
             start: Start::default(),
             no_display: false,
+            screenshots: false,
             tick: Tick::Wall,
             dice: None,
         }
@@ -202,6 +207,13 @@ impl Spec {
     /// single-player game (in multiplayer the server owns the clock, and clients follow it).
     pub fn check(&self) -> Result<()> {
         self.roster.validate(self.clients)?;
+        if self.screenshots && (self.no_display || self.clients == 0) {
+            bail!("--screenshots needs a client on a private X display, not --no-display or --clients 0");
+        }
+        #[cfg(target_os = "linux")]
+        if self.screenshots {
+            screenshot::check_window(self.window)?;
+        }
         if self.single_player {
             if self.clients != 1 {
                 bail!("a single-player session has one player, not {} clients", self.clients);
@@ -615,7 +627,12 @@ fn gc_log_option(path: &Path) -> Result<OsString> {
 
 /// Start Xvfb on a free display (`-displayfd`, kept to the lab's CPUs): the child and its display's name.
 #[cfg(target_os = "linux")]
-fn start_display(log: &Path, window: (u32, u32), limits: &Limits) -> Result<(Child, String)> {
+fn start_display(
+    log: &Path,
+    window: (u32, u32),
+    limits: &Limits,
+    screenshots: bool,
+) -> Result<(Child, String, Option<screenshot::Frame>)> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     let mut fds = [0; 2];
@@ -624,7 +641,9 @@ fn start_display(log: &Path, window: (u32, u32), limits: &Limits) -> Result<(Chi
     }
     let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     let write_fd = write.as_raw_fd();
+    let lease = screenshots.then(screenshot::Lease::new).transpose()?;
     let mut command = Command::new("Xvfb");
+    let cookie = lease.as_ref().map(|lease| lease.configure_server(&mut command)).transpose()?;
     command
         .args(["-displayfd", &write_fd.to_string(), "-screen", "0", &format!("{}x{}x24", window.0, window.1)])
         .args(["-nolisten", "tcp"])
@@ -647,7 +666,7 @@ fn start_display(log: &Path, window: (u32, u32), limits: &Limits) -> Result<(Chi
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut line = String::new();
-        let _ = BufReader::new(File::from(read)).read_line(&mut line);
+        let _ = BufReader::new(File::from(read).take(12)).read_line(&mut line);
         let _ = tx.send(line);
     });
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -666,12 +685,25 @@ fn start_display(log: &Path, window: (u32, u32), limits: &Limits) -> Result<(Chi
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break String::new(),
         }
     };
-    let number = line.trim();
-    if number.is_empty() {
+    let Some(number) = screenshot::display_number(&line) else {
         stop_child(&mut child, Duration::from_secs(2));
-        bail!("Xvfb did not report a display within 30 s");
-    }
-    Ok((child, format!(":{number}")))
+        bail!("Xvfb did not report a numeric display within 30 s");
+    };
+    let frame = match lease
+        .zip(cookie)
+        .map(|(lease, cookie)| {
+            lease.authorize_client(number, &cookie)?;
+            lease.pin(number, child.id(), window)
+        })
+        .transpose()
+    {
+        Ok(frame) => frame,
+        Err(error) => {
+            stop_child(&mut child, Duration::from_secs(2));
+            return Err(Refused(format!("Xvfb did not provide its private framebuffer: {error:#}")).into());
+        }
+    };
+    Ok((child, format!(":{number}"), frame))
 }
 
 /// A running session.
@@ -687,6 +719,10 @@ pub struct Session {
     others: Vec<(String, Child)>,
     groups: Groups,
     displays: Vec<String>,
+    #[cfg(target_os = "linux")]
+    frames: Vec<screenshot::Frame>,
+    #[cfg(target_os = "linux")]
+    screenshot_output: Option<screenshot::Output>,
     window: (u32, u32),
     seq: u64,
     done: Arc<AtomicBool>,
@@ -808,6 +844,8 @@ impl Session {
         if spec.clients != 0 {
             gc_log_option(&dir)?;
         }
+        #[cfg(target_os = "linux")]
+        let screenshot_output = spec.screenshots.then(|| screenshot::Output::new(&dir)).transpose()?;
         std::fs::create_dir(dir.join("control"))?;
         let log = Arc::new(EventLog::create(&dir.join("events.jsonl"))?);
         let limits = Limits::admitted(config, &held)?;
@@ -861,6 +899,10 @@ impl Session {
             std::fs::write(server_cache.join("Server/stagehand.ini"), server_ini(spec, port, udp, &ids))?;
             std::fs::write(server_cache.join("Server/stagehand_SandboxVars.lua"), &spec.sandbox)?;
             let mut java = game::java(game, &limits);
+            #[cfg(target_os = "linux")]
+            if spec.screenshots {
+                screenshot::no_display_env(&mut java, &server_cache.join("display-runtime"))?;
+            }
             java.args([
                 "-Xms512m",
                 &format!("-Xmx{}m", spec.server_heap_mb),
@@ -914,6 +956,10 @@ impl Session {
             others: Vec::new(),
             groups,
             displays: Vec::new(),
+            #[cfg(target_os = "linux")]
+            frames: Vec::new(),
+            #[cfg(target_os = "linux")]
+            screenshot_output,
             window: spec.window,
             seq: 0,
             done,
@@ -945,7 +991,11 @@ impl Session {
             let source = format!("client{n}");
             #[cfg(target_os = "linux")]
             if !spec.no_display {
-                let (display, name) = start_display(&dir.join(format!("display{n}.log")), spec.window, &limits)?;
+                let (display, name, frame) =
+                    start_display(&dir.join(format!("display{n}.log")), spec.window, &limits, spec.screenshots)?;
+                if let Some(frame) = frame {
+                    session.frames.push(frame);
+                }
                 session.groups.lock().expect("lock").push((display.id(), guard::start_time(display.id())));
                 session.log.emit(
                     "lab",
@@ -1026,6 +1076,10 @@ impl Session {
                         .env("LP_NUM_THREADS", "1");
                 }
                 java.env("DISPLAY", session.displays.last().cloned().unwrap_or_default());
+                #[cfg(target_os = "linux")]
+                if let Some(frame) = session.frames.get(n as usize) {
+                    frame.configure_client(&mut java);
+                }
             }
             java.args([
                 "-Xms1024m",
@@ -1189,12 +1243,18 @@ impl Session {
         let loaded = self.state.0.lock().map(|s| s.flags.contains(&(source.clone(), "loaded"))).unwrap_or(false);
         if loaded {
             let (w, h) = self.window;
-            let _ = Command::new("xdotool")
-                .env("DISPLAY", &display)
-                .args(["mousemove", &(w / 2).to_string(), &(h / 2).to_string(), "mousedown", "1"])
-                .status();
+            let tool = || {
+                let mut command = Command::new("xdotool");
+                command.env("DISPLAY", &display);
+                #[cfg(target_os = "linux")]
+                if let Some(frame) = self.frames.get(n as usize) {
+                    frame.configure_client(&mut command);
+                }
+                command
+            };
+            let _ = tool().args(["mousemove", &(w / 2).to_string(), &(h / 2).to_string(), "mousedown", "1"]).status();
             std::thread::sleep(Duration::from_millis(1500));
-            let _ = Command::new("xdotool").env("DISPLAY", &display).args(["mouseup", "1"]).status();
+            let _ = tool().args(["mouseup", "1"]).status();
         }
     }
 
@@ -1478,6 +1538,8 @@ impl Session {
                     ("lab", "status") => {
                         Ok((true, format!("clients={} evidence={}", self.clients, self.dir.display())))
                     }
+                    #[cfg(target_os = "linux")]
+                    ("lab", l) if l.split_whitespace().next() == Some("screenshot") => Ok(self.screenshot(l)),
                     ("console", l) => self.console(l).map(|_| (true, "sent".into())),
                     (t, l) => match Side::parse(t) {
                         Some(side) => self.send(side, l, Duration::from_secs(120)).map(|a| (a.ok, a.result)),
@@ -1499,6 +1561,55 @@ impl Session {
 }
 
 impl Session {
+    #[cfg(target_os = "linux")]
+    fn screenshot(&mut self, line: &str) -> (bool, String) {
+        let Some(n) = screenshot::client_target(line) else {
+            return screenshot::failure("usage", "screenshot client<N>");
+        };
+        if n >= self.clients {
+            return screenshot::failure("unknown_client", format!("there is no client{n}"));
+        }
+        if self.displays.is_empty() {
+            return screenshot::failure("no_display", "this client has no display to capture");
+        }
+        if self.screenshot_output.is_none() {
+            return screenshot::failure("capture_disabled", "start the session with --screenshots");
+        }
+        if let Err(error) = self.health() {
+            return screenshot::failure("session_ended", error);
+        }
+        let Some(frame) = self.frames.get(n as usize) else {
+            return screenshot::failure("framebuffer_unavailable", "no pinned framebuffer for this client");
+        };
+        let bytes = match frame.capture() {
+            Ok(bytes) => bytes,
+            Err(error) => return screenshot::failure("framebuffer_unavailable", format!("{error:#}")),
+        };
+        if let Err(error) = self.health() {
+            return screenshot::failure("session_ended", error);
+        }
+        let output = self.screenshot_output.as_ref().expect("checked screenshot output");
+        let staged = match output.stage(&bytes) {
+            Ok(staged) => staged,
+            Err(error) => return screenshot::failure("artifact_io", format!("{error:#}")),
+        };
+        drop(bytes);
+        // A slow copy, disk flush or digest must not turn a stopped session into a successful screenshot.
+        if let Err(error) = self.health() {
+            return screenshot::failure("session_ended", error);
+        }
+        let output = self.screenshot_output.as_mut().expect("checked screenshot output");
+        let receipt = match output.publish(n, &self.frames[n as usize], staged) {
+            Ok(receipt) => receipt,
+            Err(error) => return screenshot::failure("artifact_io", format!("{error:#}")),
+        };
+        if let Err(error) = self.health() {
+            return screenshot::failure("session_ended", error);
+        }
+        self.log.emit("lab", "screenshot", receipt.clone());
+        (true, receipt.to_string())
+    }
+
     /// The memory the session's processes use now, in GiB: what ending it would give back.
     fn memory_gib(&self) -> f64 {
         let mut probe = memory::Probe::new();

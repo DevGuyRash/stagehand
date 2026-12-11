@@ -17,6 +17,23 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test -- --test-threads 2
+      - name: Provision the disposable Xvfb verification gate
+        timeout-minutes: 4
+        run: |
+          if ! command -v Xvfb >/dev/null || ! command -v xdotool >/dev/null || ! pkg-config --exists x11; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends xvfb xdotool libx11-dev
+          fi
+      - name: Verify private Xvfb authorization, frame bytes, and cleanup
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          export STAGEHAND_XVFB_PAINTER="$RUNNER_TEMP/stagehand-native-x11-painter"
+          export TMPDIR="$RUNNER_TEMP"
+          rustc --edition 2024 -D warnings crates/stagehand-cli/tests/support/native_xvfb_painter.rs -o "$STAGEHAND_XVFB_PAINTER"
+          cargo test --locked -j 2 -p stagehand-cli --test native_xvfb -- --ignored --exact native_private_xvfb_capture | tee "$RUNNER_TEMP/stagehand-native-xvfb.log"
+          grep -Fx 'test native_private_xvfb_capture ... ok' "$RUNNER_TEMP/stagehand-native-xvfb.log"
   agent:
     # The lab's Java agent is embedded as built: rebuild it from its source and fail when the two differ.
     runs-on: ubuntu-latest

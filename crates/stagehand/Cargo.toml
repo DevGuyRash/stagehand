@@ -34,6 +34,9 @@ libc = "0.2.191"
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tempfile = "3.27.0"
+
 [dev-dependencies]
 kahlua-java = { git = "https://github.com/DevGuyRash/kahlua-rs", rev = "ed9b978a0a1664c90c5f30fed1c72aee47c3253c" }
 tempfile = "3.27.0"
