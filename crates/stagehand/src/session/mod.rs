@@ -277,10 +277,21 @@ pub struct Ack {
     pub round_trip: Duration,
 }
 
+/// A client's first ready observation from its own fixture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClientReady {
+    pub client: u32,
+    /// Wall time from the lab starting to wait on this client until seeing READY.
+    pub after_ms: u64,
+    /// The average FPS the fixture read at READY, if the game provided a valid value.
+    pub fps: Option<f64>,
+}
+
 #[derive(Default)]
 struct Shared {
     acks: HashMap<(String, u64), (bool, String, String)>,
-    ready: HashMap<String, String>,
+    /// A key marks READY, even if the fixture could not report FPS.
+    ready: HashMap<String, Option<f64>>,
     flags: HashSet<(String, &'static str)>,
     /// A side's own fatal error while loading (its console's line), which no amount of waiting mends.
     fatal: HashMap<String, String>,
@@ -522,6 +533,10 @@ fn follow(
     }
 }
 
+fn ready_fps(status: &str) -> Option<f64> {
+    fields(status).get("fps").and_then(Value::as_f64).filter(|fps| fps.is_finite() && *fps >= 0.0).map(f64::abs)
+}
+
 fn read_line(source: &str, line: &str, log: &EventLog, state: &State) {
     let (lock, signal) = &**state;
     let flag = |name: &'static str| {
@@ -558,9 +573,10 @@ fn read_line(source: &str, line: &str, log: &EventLog, state: &State) {
         }
         Said::Event { kind, text } => log.emit(source, &kind, Value::Object(fields(&text))),
         Said::Ready(status) => {
+            let fps = ready_fps(&status);
             log.emit(source, "ready", json!({ "status": status }));
             if let Ok(mut s) = lock.lock() {
-                s.ready.insert(source.to_string(), status);
+                s.ready.entry(source.to_string()).or_insert(fps);
             }
             signal.notify_all();
         }
@@ -663,6 +679,7 @@ pub struct Session {
     pub dir: PathBuf,
     pub log: Arc<EventLog>,
     pub clients: u32,
+    client_readiness: Vec<ClientReady>,
     state: State,
     /// The dedicated server; none in a single-player session.
     server: Option<Child>,
@@ -890,6 +907,7 @@ impl Session {
             dir: dir.clone(),
             log: log.clone(),
             clients: spec.clients,
+            client_readiness: Vec::new(),
             state: state.clone(),
             server,
             stdin,
@@ -1083,6 +1101,11 @@ impl Session {
         Ok(Ok(session))
     }
 
+    /// Per-client observations at readiness, in launch order. A server-only session has none.
+    pub fn client_readiness(&self) -> &[ClientReady] {
+        &self.client_readiness
+    }
+
     fn record(&self, port: u16) -> Result<()> {
         let pids: Vec<Value> = self
             .others
@@ -1105,7 +1128,7 @@ impl Session {
     /// Wait until `side` is up (the server started, or a client in the game), for as long as the process keeps
     /// using processor time: a lab run at the lowest priority on a busy machine can take many minutes to start, and
     /// only a process that has done nothing for five minutes (or not started within an hour) is given up on.
-    fn wait_progressing(&mut self, what: &str, side: Side) -> Result<String> {
+    fn wait_progressing(&mut self, what: &str, side: Side) -> Result<()> {
         const STILL: Duration = Duration::from_secs(300);
         const AT_MOST: Duration = Duration::from_secs(3600);
         let pid = match side {
@@ -1121,16 +1144,24 @@ impl Session {
             let state = self.state.clone();
             let source = side.source();
             let up = wait_until(&state, Duration::from_secs(5), |s| match side {
-                Side::Server => s.flags.contains(&(source.clone(), "started")).then(|| "started".to_string()),
-                Side::Client(_) => s.ready.get(&source).cloned(),
+                Side::Server => s.flags.contains(&(source.clone(), "started")).then_some(None),
+                Side::Client(_) => s.ready.get(&source).copied(),
             });
             Interrupted::check()?;
             if let Some(line) = self.state.0.lock().ok().and_then(|s| s.fatal.get(&side.source()).cloned()) {
                 return Err(fatal_error(what, &line));
             }
-            if let Ok(status) = up {
-                self.log.emit("lab", "up", json!({ "what": what, "after_ms": started.elapsed().as_millis() as u64 }));
-                return Ok(status);
+            if let Ok(fps) = up {
+                let after_ms = started.elapsed().as_millis() as u64;
+                let mut ready = json!({ "what": what, "after_ms": after_ms });
+                if let Side::Client(client) = side {
+                    if let Some(fps) = fps {
+                        ready["fps"] = json!(fps);
+                    }
+                    self.client_readiness.push(ClientReady { client, after_ms, fps });
+                }
+                self.log.emit("lab", "up", ready);
+                return Ok(());
             }
             let now = guard::cpu_ticks(pid);
             if now != ticks {
@@ -1811,6 +1842,15 @@ pub fn stop_recorded(dir: &Path) -> Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_fps_is_a_measured_number_or_absent() {
+        assert_eq!(ready_fps("x=100.0 fps=3.25"), Some(3.25));
+        assert_eq!(ready_fps("fps=0"), Some(0.0));
+        for status in ["x=100.0", "fps=?", "fps=-1", "fps=NaN", "fps=inf", "fps=true"] {
+            assert_eq!(ready_fps(status), None, "{status}");
+        }
+    }
 
     #[test]
     fn the_dice_come_from_the_worlds_seed_unless_given() {
