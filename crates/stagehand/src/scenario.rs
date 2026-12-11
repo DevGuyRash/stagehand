@@ -13,7 +13,7 @@
 //! timeout_s = 30
 //! ```
 
-use crate::session::{Session, Side};
+use crate::session::{Interrupted, Session, Side};
 use crate::verify::{Check, Status};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -168,9 +168,10 @@ fn matches(event: &Value, wait: &EventWait) -> bool {
 }
 
 /// Wait until an event of the session's log written after byte `from` matches `wait`.
-fn await_event(log: &Path, from: u64, wait: &EventWait, timeout: Duration) -> Result<Value> {
+fn await_event(session: &mut Session, log: &Path, from: u64, wait: &EventWait, timeout: Duration) -> Result<Value> {
     let deadline = Instant::now() + timeout;
     loop {
+        session.health()?;
         let text = std::fs::read(log).unwrap_or_default();
         let text = String::from_utf8_lossy(&text[(from as usize).min(text.len())..]).into_owned();
         for line in text.lines() {
@@ -188,6 +189,7 @@ fn await_event(log: &Path, from: u64, wait: &EventWait, timeout: Duration) -> Re
 }
 
 fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
+    session.health()?;
     let timeout = Duration::from_secs_f64(s.timeout_s.unwrap_or(60.0));
     if let Some(send) = &s.send {
         let (target, line) = send.split_once(' ').context("send is `<target> <line>`")?;
@@ -218,14 +220,22 @@ fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
         return Ok((ack.ok && near, ack.result));
     }
     if let Some(w) = s.wait_s {
-        std::thread::sleep(Duration::from_secs_f64(w));
-        return Ok((true, String::new()));
+        let duration = Duration::from_secs_f64(w);
+        let started = Instant::now();
+        loop {
+            session.health()?;
+            let left = duration.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Ok((true, String::new()));
+            }
+            std::thread::sleep(left.min(Duration::from_millis(200)));
+        }
     }
     if let Some(wait) = &s.event {
         s.check_clients(session.clients)?;
         let log = session.dir.join("events.jsonl");
         let from = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-        let event = await_event(&log, from, wait, timeout)?;
+        let event = await_event(session, &log, from, wait, timeout)?;
         return Ok((true, event.to_string()));
     }
     bail!("an empty step")
@@ -251,7 +261,9 @@ pub fn run(session: &mut Session, scenario: &Scenario) -> Vec<Check> {
             continue;
         }
         let at = Instant::now();
-        let outcome = step(session, s).and_then(|r| session.health().map(|_| r));
+        let outcome = step(session, s);
+        // A guard stop that arrived during this step takes precedence over a step-level timeout.
+        let outcome = session.health().and(outcome);
         let (status, detail) = match outcome {
             Ok((true, detail)) => (Status::Passed, detail),
             Ok((false, detail)) => {
@@ -260,7 +272,7 @@ pub fn run(session: &mut Session, scenario: &Scenario) -> Vec<Check> {
             }
             Err(e) => {
                 let text = format!("{e:#}");
-                if text.contains("stopped") || text.contains("exited") {
+                if e.is::<Interrupted>() || text.contains("stopped") || text.contains("exited") {
                     stopped = true;
                     (Status::Stopped, text)
                 } else {

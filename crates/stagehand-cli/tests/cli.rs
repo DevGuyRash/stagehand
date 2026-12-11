@@ -2706,6 +2706,10 @@ mod calibration;
 #[path = "cli/replay.rs"]
 mod replay;
 
+#[cfg(target_os = "linux")]
+#[path = "cli/session_interrupt.rs"]
+mod session_interrupt;
+
 #[test]
 fn the_client_fixture_sets_the_chat_identity_before_each_initialization() {
     let lab = Lab::quick(20.0);

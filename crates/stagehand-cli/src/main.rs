@@ -408,6 +408,10 @@ fn main() {
     let cli = Cli::parse();
     let code = match run(cli) {
         Ok(code) => code,
+        Err(e) if e.is::<stagehand::session::Interrupted>() => {
+            eprintln!("stagehand: STOPPED ({e:#})");
+            130
+        }
         Err(e) => {
             eprintln!("stagehand: {e:#}");
             1
@@ -1067,7 +1071,7 @@ fn start_session(
 }
 
 /// Play scenarios in one fresh session and write the report beside its log: 0 all passed, 1 one failed, 75 the
-/// machine had no room or its guard stopped the run.
+/// machine had no room or its guard stopped the run, or 130 when interrupted while starting or running.
 fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<i32> {
     use stagehand::verify::{Report, Status};
     let mut report = Report::new();
@@ -1083,6 +1087,19 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<
         match start_session(a, &spec, &mut evidence) {
             Ok(Ok(s)) => break s,
             Ok(Err(code)) => return Ok(code),
+            Err(e) if e.is::<stagehand::session::Interrupted>() => {
+                let dir = evidence.claim()?;
+                let log = dir.join("events.jsonl");
+                report.checks.push(stagehand::verify::Check {
+                    name: "session".into(),
+                    status: Status::Stopped,
+                    detail: format!("{e:#}"),
+                    seconds: started.elapsed().as_secs_f64(),
+                    log: log.is_file().then_some(log),
+                });
+                report.write(dir)?;
+                return Err(e);
+            }
             Err(e) if e.downcast_ref::<stagehand::session::Refused>().is_some() => {
                 // The game refused the configuration: trying again would be refused again.
                 let detail = format!("{e:#}");
@@ -1135,12 +1152,19 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<
             report.checks.push(check);
             report.write(&session.dir)?;
         }
+        if guard::interrupted() {
+            break;
+        }
     }
+    let interrupted = guard::interrupted();
     let dir = session.dir.clone();
     drop(session);
     report.write(&dir)?;
     eprintln!("stagehand: report in {}", dir.join("report.md").display());
-    Ok(if report.passed() {
+    Ok(if interrupted {
+        eprintln!("stagehand: STOPPED (interrupted)");
+        130
+    } else if report.passed() {
         0
     } else if report.count(Status::Failed) > 0 {
         1
