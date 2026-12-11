@@ -1,4 +1,4 @@
-//! The client fixture, driven through the real command dispatcher with a controlled survivor and timed-action queue.
+//! The client fixture's actions, driven through the real dispatcher with a controlled survivor and queue.
 
 const SHARED: &str = include_str!("../../../fixtures/StagehandLab/common/media/lua/shared/Stagehand.lua");
 const CLIENT: &str = include_str!("../../../fixtures/StagehandLab/common/media/lua/client/StagehandClient.lua");
@@ -67,4 +67,42 @@ fn eat_starts_with_the_explicit_item_even_when_a_default_exists() {
 #[test]
 fn eat_starts_with_the_default_only_when_no_item_is_requested() {
     run("itemActions.defaultEat()");
+}
+
+#[test]
+fn sit_waits_for_its_own_completed_transition_and_observed_posture() {
+    run("sitActions.confirmed()");
+}
+
+#[test]
+fn sit_cannot_use_another_actions_posture_or_stale_completion() {
+    run("sitActions.unowned(true)");
+    run("sitActions.unowned(false)");
+}
+
+#[test]
+fn sit_does_not_confirm_an_incomplete_animation_or_a_survivor_who_already_stood_up() {
+    run("sitActions.notSeated(false)");
+    run("sitActions.notSeated(true)");
+}
+
+#[test]
+fn sit_reports_queue_refusal_without_waiting() {
+    run("sitActions.refused()");
+}
+
+#[test]
+fn sit_reports_cancellation_without_touching_the_other_action() {
+    run(r#"sitActions.cancelled("stop")"#);
+    run(r#"sitActions.cancelled("forceCancel")"#);
+}
+
+#[test]
+fn sit_leaves_an_already_seated_survivor_and_their_current_action_alone() {
+    run("sitActions.alreadySeated()");
+}
+
+#[test]
+fn sit_times_out_on_wall_clock_and_does_not_confirm_late_completion() {
+    run("sitActions.timeout()");
 }

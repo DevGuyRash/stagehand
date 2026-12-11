@@ -1,6 +1,7 @@
--- The simulated engine owns the queue, hand and worn state; the real fixtures own command dispatch and ACKs.
+-- The simulated engine owns the queue and survivor state; the real fixtures own command dispatch and ACKs.
 local callbacks, acknowledgements = {}, {}
 local wall, game = 0, 0
+local player = {}
 
 Events = setmetatable({}, { __index = function(_, event)
     return { Add = function(callback)
@@ -33,7 +34,7 @@ function print(line)
     if not seq then return end
     seq = tonumber(seq)
     acknowledgements[seq] = acknowledgements[seq] or {}
-    table.insert(acknowledgements[seq], { status = status, verb = verb, detail = detail })
+    table.insert(acknowledgements[seq], { status = status, verb = verb, detail = detail, seated = player.sitting == true })
 end
 
 local function tick(wallMs, gameMs)
@@ -55,10 +56,11 @@ local function answered(seq, status, verb, detail)
     assert(ack.status == status and ack.verb == verb and ack.detail ~= "",
         ("command %d: expected %s %s, got %s %s %s"):format(seq, status, verb, ack.status, ack.verb, ack.detail))
     if detail then assert(ack.detail == detail, "unexpected answer: " .. ack.detail) end
-    return ack.detail
+    return ack.detail, ack.seated
 end
 
 local carried, queue = {}, {}
+local queueState = { queue = queue }
 local inventory = {}
 function inventory:getFirstTypeRecurse(fullType)
     for _, item in ipairs(carried) do
@@ -72,7 +74,6 @@ function inventory:contains(wanted)
     return false
 end
 
-local player = {}
 local wornItems = {}
 function wornItems:getItemById(id)
     if player.worn and player.worn:getID() == id then return player.worn end
@@ -82,6 +83,11 @@ function player:getPrimaryHandItem() return self.primary end
 function player:getSecondaryHandItem() return self.secondary end
 function player:getWornItems() return wornItems end
 function player:isDead() return self.dead == true end
+function player:isSitOnGround() return self.sitting == true end
+function player:getVariableBoolean(name)
+    assert(name == "SitGroundStarted", "unexpected animation variable")
+    return self.sitReady == true
+end
 function getSpecificPlayer() return player end
 
 local function itemOf(fullType, twoHanded)
@@ -97,7 +103,11 @@ end
 
 local function retire(action)
     for i, queued in ipairs(queue) do
-        if action == queued then table.remove(queue, i); return end
+        if action == queued then
+            table.remove(queue, i)
+            queueState.current = queue[1]
+            return
+        end
     end
 end
 
@@ -117,15 +127,31 @@ ISEatFoodAction = { new = function(self, character, item, portion)
     action.portion = portion
     return action
 end }
-local queueState = { queue = queue }
+ISSitOnGround = { new = function(_, character)
+    local action = newAction(nil, character)
+    function action:start() self.started = true end -- requests the transition; does not change posture
+    function action:perform()
+        self.performed = true
+        retire(self)
+    end
+    return action
+end }
 local refuseAction = false
 ISTimedActionQueue = {
     add = function(action)
         if refuseAction then return nil end
         table.insert(queue, action)
+        queueState.current = queue[1]
         return queueState
     end,
-    clear = function() for i = #queue, 1, -1 do queue[i] = nil end end,
+    clear = function()
+        for i = #queue, 1, -1 do queue[i] = nil end
+        queueState.current = nil
+    end,
+    hasAction = function(action)
+        for _, queued in ipairs(queue) do if action == queued then return true end end
+        return false
+    end,
     getTimedActionQueue = function() return queueState end,
 }
 
@@ -255,4 +281,108 @@ function itemActions.defaultEat()
     Stagehand.execute("42 act eat")
     answered(42, "ok", "act", "acting eat")
     assert(#queue == 1 and queue[1].item == beans, "eat did not prefer open beans after they became available")
+end
+
+sitActions = {}
+
+local function requestSit()
+    Stagehand.execute("41 sit")
+    pending(41)
+    return assert(queue[1], "no sit action queued")
+end
+
+local function sitFailure(why)
+    local detail = answered(41, "fail", "sit")
+    assert(detail:find(why, 1, true), "unexpected sit failure: " .. detail)
+end
+
+function sitActions.confirmed()
+    local action = requestSit()
+    action:start()
+    assert(action.started, "the fixture did not forward vanilla start")
+    tick(100)
+    pending(41)
+    player.sitting = true
+    tick(100)
+    pending(41)
+    player.sitReady = true
+    tick(100)
+    pending(41) -- even the finished posture cannot replace this action's own completion
+    action:perform()
+    assert(action.performed and #queue == 0, "the fixture did not forward vanilla perform")
+    tick(100)
+    local _, seated = answered(41, "ok", "sit", "sitting")
+    assert(seated, "successful reply was emitted while standing")
+    tick(100)
+    answered(41, "ok", "sit", "sitting")
+end
+
+function sitActions.unowned(poseBeforeStart)
+    local action = requestSit()
+    if poseBeforeStart then
+        player.sitting, player.sitReady = true, true
+        action:start()
+    else
+        action:start()
+        queueState.current = {} -- a stale completion from a no-longer-owned action
+        player.sitting, player.sitReady = true, true
+    end
+    tick(100)
+    pending(41)
+    action:perform()
+    tick(100)
+    sitFailure("finished without seating")
+end
+
+function sitActions.notSeated(completedAnimation)
+    local action = requestSit()
+    action:start()
+    player.sitting, player.sitReady = true, completedAnimation
+    action:perform()
+    if completedAnimation then player.sitting = false end
+    tick(100)
+    sitFailure("finished without seating")
+end
+
+function sitActions.refused()
+    refuseAction = true
+    Stagehand.execute("41 sit")
+    sitFailure("queue refused")
+    assert(#queue == 0)
+end
+
+function sitActions.cancelled(method)
+    local action = requestSit()
+    if method == "stop" then action:start() end
+    local other = {}
+    table.insert(queue, other)
+    action[method](action)
+    player.sitting, player.sitReady = true, true
+    tick(100)
+    sitFailure("interrupted")
+    assert(#queue == 1 and queue[1] == other, "sit failure touched another action")
+    tick(100)
+    sitFailure("interrupted")
+end
+
+function sitActions.alreadySeated()
+    player.sitting = true
+    local other = {}
+    ISTimedActionQueue.add(other)
+    Stagehand.execute("41 sit")
+    local _, seated = answered(41, "ok", "sit", "sitting")
+    assert(seated and #queue == 1 and queue[1] == other, "sit disturbed the already seated actor")
+end
+
+function sitActions.timeout()
+    local action = requestSit()
+    tick(29999, 3600000)
+    pending(41)
+    tick(1, 0)
+    sitFailure("timed out")
+    action:start()
+    player.sitting, player.sitReady = true, true
+    action:perform()
+    tick(100)
+    sitFailure("timed out") -- completion after expiry cannot answer the old sequence again
 end

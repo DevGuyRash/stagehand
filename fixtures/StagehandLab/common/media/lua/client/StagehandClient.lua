@@ -278,12 +278,63 @@ S.register("busy", function(args)
     return "busy"
 end, "start a long stationary action")
 
+-- The stock sit action only requests an animation at start, and can finish even if the survivor never sat.
+local sitting
 S.register("sit", function()
     local p = player()
+    if not p or p:isDead() then error("no living survivor") end
+    if sitting then error("a sit request is already pending") end
+    if p:isSitOnGround() then return "sitting" end
+
+    local action = ISSitOnGround:new(p)
+    local request = { seq = S.current, player = p, action = action, deadline = S.wallMs() + 30000 }
+    local start, perform = action.start, action.perform
+    local function owns(self)
+        return self == action and ISTimedActionQueue.getTimedActionQueue(p).current == action
+    end
+    action.start = function(self, ...)
+        local beganStanding = owns(self) and not p:isSitOnGround()
+        local result = start(self, ...)
+        if self == action then request.beganStanding = beganStanding end
+        return result
+    end
+    action.perform = function(self, ...)
+        local sat = owns(self) and request.beganStanding and p:isSitOnGround()
+            and p:getVariableBoolean("SitGroundStarted")
+        local result = perform(self, ...)
+        if self == action then request.finished, request.sat = true, sat end
+        return result
+    end
+    watchCancel(action, "stop", request)
+    watchCancel(action, "forceCancel", request)
     ISTimedActionQueue.clear(p)
-    ISTimedActionQueue.add(ISSitOnGround:new(p))
-    return "sitting"
-end, "sit on the ground")
+    if not ISTimedActionQueue.add(action) then error("queue refused the sit action") end
+    sitting = request
+    return S.LATER
+end, "sit on the ground and confirm the survivor is seated")
+
+local function sittingResult(r)
+    if player() ~= r.player or r.player:isDead() then return false, "survivor changed or died" end
+    if r.cancelled then return false, "sit action interrupted" end
+    if S.wallMs() >= r.deadline then return false, "timed out waiting to sit" end
+    if r.finished then
+        if r.sat and r.player:isSitOnGround() then return true, "sitting" end
+        return false, "sit action finished without seating the survivor"
+    end
+    if not ISTimedActionQueue.hasAction(r.action) then return false, "sit action left its queue before finishing" end
+end
+
+local function checkSitting()
+    if not sitting then return end
+    local r = sitting
+    local ran, ok, result = pcall(sittingResult, r)
+    if ran and ok == nil then return end
+    sitting = nil
+    if not ran then result, ok = ok, false end
+    S.answer(r.seq, ok, "sit", result)
+end
+Events.OnTick.Add(checkSitting)
+if Events.OnTickEvenPaused then Events.OnTickEvenPaused.Add(checkSitting) end
 
 S.register("idle", function()
     local p = player()

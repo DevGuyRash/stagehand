@@ -1,0 +1,34 @@
+# Separate stock single-player control. The disposable survivor establishes a resident tile; this does not prove
+# arbitrary tile streaming or positive observation with zero players. Keep the world's normal drawing/culling path.
+# stagehand scenario --single-player --no-display --evidence .lab/observe-resident docs/scenarios/observe-square-sp.toml
+name = "observe-square-sp"
+summary = "On a known resident stock tile the authority reports the tile actually occupied by the survivor."
+
+[[step]]
+name = "set up the resident positive control using the disposable survivor"
+send = "client0 tp 10700.5 10652.5 0"
+expect = "10700.5,10652.5,0"
+timeout_s = 180
+
+[[step]]
+name = "use the survivor and its actual square as an independent native witness"
+send = '''
+client0 lua
+local p = assert(getSpecificPlayer(0), "requires a single-player survivor")
+local sq = assert(p:getCurrentSquare(), "survivor has no current square")
+assert(sq:getX() == 10700 and sq:getY() == 10652 and sq:getZ() == 0, "survivor is not on the requested square")
+assert(getCell():getGridSquare(10700, 10652, 0) == sq and sq:getMovingObjects():contains(p),
+    "the requested square does not contain this survivor")
+return "survivor present on the requested square"
+'''
+expect_exact = "survivor present on the requested square"
+
+[[step]]
+name = "the observer reports the exact tile from single-player authority"
+send = "client0 observe-square 10700 10652 0"
+expect = "side=single-player x=10700 y=10652 z=0 objects="
+
+[[step]]
+name = "it reports the known moving player, not just zeroes"
+send = "client0 observe-square 10700 10652 0"
+expect = "players=1"
