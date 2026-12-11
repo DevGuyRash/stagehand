@@ -6,12 +6,9 @@ const CLOCK_AND_SURVIVOR: &str = include_str!("support/fixture_item_actions.lua"
 
 fn run(case: &str) {
     let mut lua = stagehand::lua::state(None).unwrap();
-    for (name, source) in [
-        ("survivor", CLOCK_AND_SURVIVOR),
-        ("Stagehand.lua", SHARED),
-        ("StagehandClient.lua", CLIENT),
-        ("case", case),
-    ] {
+    for (name, source) in
+        [("survivor", CLOCK_AND_SURVIVOR), ("Stagehand.lua", SHARED), ("StagehandClient.lua", CLIENT), ("case", case)]
+    {
         let chunk = lua.load(source, name).unwrap_or_else(|err| panic!("{name}: {err}"));
         lua.call(chunk, &[]).unwrap_or_else(|err| panic!("{name}: {}", stagehand::lua::error_text(&err)));
     }
