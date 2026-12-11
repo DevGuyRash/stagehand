@@ -137,22 +137,31 @@ S.register("spawn", function(a)
     return placed
 end, "zombies at an offset from the first player")
 
--- clear [radius]: every zombie within radius of the first player (every zombie, with no player).
+-- clear [radius]: zombies within horizontal radius of the first living player; clear all: the resident list.
 S.register("clear", function(a)
-    local p = player()
-    local radius = S.number(a, 1, 200, "clear [radius]")
+    local usage = "clear [radius|all]"
+    if #a > 1 then error(usage) end
+    local all = a[1] == "all"
+    local p, radius
+    if not all then
+        radius = S.number(a, 1, 200, usage)
+        -- Non-finite numbers do not subtract to zero; even an infinite radius is not an explicit all.
+        if not (radius >= 0 and radius - radius == 0) then error(usage .. " (radius must be finite and nonnegative)") end
+        p = player()
+        if not p or p:isDead() then error("clear [radius] needs a living player; use clear all for every resident zombie") end
+    end
     local list = getCell():getZombieList()
     local removed = 0
     for i = list:size() - 1, 0, -1 do
         local z = list:get(i)
-        if not p or IsoUtils.DistanceTo(z:getX(), z:getY(), p:getX(), p:getY()) <= radius then
+        if all or IsoUtils.DistanceTo(z:getX(), z:getY(), p:getX(), p:getY()) <= radius then
             z:removeFromWorld()
             z:removeFromSquare()
             removed = removed + 1
         end
     end
     return removed
-end, "remove zombies near the first player")
+end, "remove zombies within a radius of the first living player, or all resident zombies with all")
 
 -- The survivor's body and stats -------------------------------------------------------------------
 
@@ -252,6 +261,32 @@ end
 local function square(a, usage)
     return S.number(a, 1, nil, usage, true), S.number(a, 2, nil, usage, true), S.number(a, 3, nil, usage, true)
 end
+
+-- A read of one resident square on the authority. Never substitute a nearby square, stream chunks or move a survivor.
+S.register("observe-square", function(a)
+    local usage = "observe-square <x> <y> <z>"
+    if #a ~= 3 then error(usage) end
+    local x, y, z = square(a, usage)
+    for _, coord in ipairs({ x, y, z }) do
+        if coord < -2147483648 or coord > 2147483647 then error(usage .. " (expected Java int coordinates)") end
+    end
+    local cell = getCell()
+    if not cell then error("world cell unavailable") end
+    local sq = cell:getGridSquare(x, y, z)
+    if not sq then error(string.format("square unavailable at %d,%d,%d", x, y, z)) end
+    if sq:getX() ~= x or sq:getY() ~= y or sq:getZ() ~= z then error("engine returned a different square") end
+
+    local movers = sq:getMovingObjects()
+    local moving, zombies, animals, players = movers:size(), 0, 0, 0
+    for i = 0, moving - 1 do
+        local o = movers:get(i)
+        if instanceof(o, "IsoZombie") then zombies = zombies + 1
+        elseif instanceof(o, "IsoAnimal") then animals = animals + 1
+        elseif instanceof(o, "IsoPlayer") then players = players + 1 end
+    end
+    return string.format("side=%s x=%d y=%d z=%d objects=%d moving=%d zombies=%d animals=%d players=%d",
+        isServer() and "server" or "single-player", x, y, z, sq:getObjects():size(), moving, zombies, animals, players)
+end, "read the objects and moving occupants of one resident world square; no player required")
 
 local function isDoor(o) return instanceof(o, "IsoDoor") or (instanceof(o, "IsoThumpable") and o:isDoor()) end
 local function isWindow(o) return instanceof(o, "IsoWindow") end
