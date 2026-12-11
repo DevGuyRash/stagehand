@@ -32,14 +32,53 @@ function S.say(...)
     print("[STAGEHAND] " .. table.concat(parts, " "))
 end
 
--- An event for the lab's log: a kind and its fields (each value written without spaces).
-function S.event(kind, fields)
-    local parts = { "EV", kind }
-    local keys = {}
+-- A typed string keeps its Unicode, while escaping the ASCII wire separators and literal percent.
+local function observedValue(value)
+    if type(value) == "string" then
+        return "s:" .. (value:gsub("%%", "%%25"):gsub(" ", "%%20"):gsub("\t", "%%09"):gsub("\r", "%%0D")
+            :gsub("\n", "%%0A"):gsub(string.char(11), "%%0B"):gsub(string.char(12), "%%0C"))
+    end
+    if type(value) == "boolean" then return tostring(value) end
+    if type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge then
+        if math.abs(value) <= 9007199254740991 and value == math.floor(value) then
+            return string.format("%.0f", value)
+        end
+        return string.format("%.17g", value)
+    end
+    error("observations accept strings, booleans and finite numbers")
+end
+
+-- A kind's fields (each value written without spaces), in stable order.
+local function fieldText(fields, typed)
+    local parts, keys = {}, {}
     for k in pairs(fields or {}) do keys[#keys + 1] = k end
     table.sort(keys)
-    for _, k in ipairs(keys) do parts[#parts + 1] = k .. "=" .. (clean(fields[k]):gsub("%s", "_")) end
-    S.say(table.concat(parts, " "))
+    for _, k in ipairs(keys) do
+        if typed and (type(k) ~= "string" or not k:match("^[%w_.-]+$")) then
+            error("an observation field needs a simple name")
+        end
+        parts[#parts + 1] = k .. "=" .. (typed and observedValue(fields[k]) or (clean(fields[k]):gsub("%s", "_")))
+    end
+    return table.concat(parts, " ")
+end
+
+function S.event(kind, fields)
+    local text = fieldText(fields)
+    S.say(text == "" and ("EV " .. kind) or ("EV " .. kind .. " " .. text))
+end
+
+-- A correlated observation measures this side's own real game clock, not a replacement simulation clock.
+local update = 0
+
+function S.observation(kind, p, fields, seq)
+    local id = seq or S.current
+    if type(id) ~= "number" or id < 1 or id > 9007199254740991 or id ~= math.floor(id) then
+        error("a command observation needs an exact sequence number")
+    end
+    if type(kind) ~= "string" or not kind:match("^%S+$") then error("a command observation needs one event kind") end
+    local text = fieldText(fields, true)
+    if p then text = text .. "\t" .. p:getUsername() end
+    S.say("OBS", string.format("%.0f", id), update, getGameTime():getWorldAgeHours(), kind, text)
 end
 
 -- The number a verb was given at args[i], or `default` where it was given none (none and no default: refused). A word
@@ -117,7 +156,10 @@ local function poll()
     local lines = readLines("stagehand-cmd.txt")
     if lines and #lines > 0 then S.execute(table.concat(lines, "\n")) end
 end
-Events.OnTick.Add(poll)
+Events.OnTick.Add(function()
+    update = update + 1
+    poll()
+end)
 if Events.OnTickEvenPaused then Events.OnTickEvenPaused.Add(poll) end
 
 -- Verbs on both sides --------------------------------------------------------------------------

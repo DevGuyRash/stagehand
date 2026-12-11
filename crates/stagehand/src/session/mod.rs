@@ -283,6 +283,7 @@ impl Side {
 /// A side's answer to a command.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ack {
+    pub seq: u64,
     pub ok: bool,
     pub verb: String,
     pub result: String,
@@ -437,7 +438,7 @@ fn server_ini(spec: &Spec, port: u16, udp: u16, ids: &[String]) -> String {
 
 /// What `log` has added since `offset`, `offset` brought to its end, and whether the game started it anew (it is
 /// shorter than what was read: then it is read from its start).
-fn tail(log: &Path, offset: &mut u64) -> Result<Option<(String, bool)>> {
+fn tail(log: &Path, offset: &mut u64) -> Result<Option<(Vec<u8>, bool)>> {
     let Ok(mut file) = File::open(log) else { return Ok(None) };
     let anew = file.metadata()?.len() < *offset;
     if anew {
@@ -447,7 +448,7 @@ fn tail(log: &Path, offset: &mut u64) -> Result<Option<(String, bool)>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     *offset += bytes.len() as u64;
-    Ok(Some((String::from_utf8_lossy(&bytes).into_owned(), anew)))
+    Ok(Some((bytes, anew)))
 }
 
 /// Follow `console` for `source` until `done`: keep all of it in `full`, and turn its fixture lines into events.
@@ -520,28 +521,36 @@ fn follow(
     done: Arc<AtomicBool>,
 ) {
     let mut offset = 0;
-    let mut carry = String::new();
+    let mut carry = Vec::new();
     let mut kept = File::options().create(true).append(true).open(&full).ok();
     loop {
         let last = done.load(Ordering::SeqCst);
-        if let Ok(Some((text, anew))) = tail(&console, &mut offset) {
+        if let Ok(Some((bytes, anew))) = tail(&console, &mut offset) {
             if anew {
+                carry.clear();
                 log.emit("lab", "console-restarted", json!({ "of": source }));
                 rescue(&stdout, &source, &log, &state);
             }
             if let Some(k) = kept.as_mut() {
-                let _ = k.write_all(text.as_bytes());
+                let _ = k.write_all(&bytes);
             }
-            carry.push_str(&text);
-            while let Some(end) = carry.find('\n') {
-                let line: String = carry.drain(..=end).collect();
-                read_line(&source, line.trim_end(), &log, &state);
-            }
+            console_lines(&mut carry, &bytes, |line| read_line(&source, line, &log, &state));
         }
         if last {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Decode whole lines only. A console write can end halfway through an actor's UTF-8 sequence.
+fn console_lines(carry: &mut Vec<u8>, bytes: &[u8], mut read: impl FnMut(&str)) {
+    carry.extend_from_slice(bytes);
+    if let Some(end) = carry.iter().rposition(|&byte| byte == b'\n') {
+        for line in carry[..=end].split_inclusive(|&byte| byte == b'\n') {
+            read(String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']));
+        }
+        carry.drain(..=end);
     }
 }
 
@@ -583,7 +592,13 @@ fn read_line(source: &str, line: &str, log: &EventLog, state: &State) {
             }
             signal.notify_all();
         }
-        Said::Event { kind, text } => log.emit(source, &kind, Value::Object(fields(&text))),
+        Said::Event { kind, text } => {
+            let mut f = fields(&text);
+            // Ordinary game events cannot be mistaken for a command's typed observation.
+            f.remove("command_observation");
+            log.emit(source, &kind, Value::Object(f));
+        }
+        Said::Observation { kind, fields } => log.emit(source, &kind, Value::Object(fields)),
         Said::Ready(status) => {
             let fps = ready_fps(&status);
             log.emit(source, "ready", json!({ "status": status }));
@@ -1335,7 +1350,7 @@ impl Session {
             self.check_alive()?;
             let asked = line.split_whitespace().next().unwrap_or("");
             match wait_until(&state, Duration::from_secs(1), |s| s.acks.get(&key).filter(|a| a.1 == asked).cloned()) {
-                Ok((ok, verb, result)) => return Ok(Ack { ok, verb, result, round_trip: started.elapsed() }),
+                Ok((ok, verb, result)) => return Ok(Ack { seq, ok, verb, result, round_trip: started.elapsed() }),
                 Err(e) if !e.to_string().contains("timed out") => return Err(e),
                 Err(_) if Instant::now() > deadline => {
                     bail!("{source} did not answer `{line}` within {} s", timeout.as_secs())
@@ -1971,6 +1986,19 @@ pub fn stop_recorded(_dir: &Path) -> Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_observation_preserves_an_actor_split_across_writes() {
+        let mut carry = Vec::new();
+        let mut rows = Vec::new();
+        console_lines(&mut carry, b"[STAGEHAND] OBS 41 2 1.25 state\tLab Friend\xc2", |line| {
+            rows.push(line.to_string())
+        });
+        assert!(rows.is_empty());
+        console_lines(&mut carry, b"\xa0\r\n", |line| rows.push(line.to_string()));
+        assert!(carry.is_empty());
+        assert_eq!(rows, ["[STAGEHAND] OBS 41 2 1.25 state\tLab Friend\u{a0}"]);
+    }
 
     #[test]
     fn readiness_fps_is_a_measured_number_or_absent() {

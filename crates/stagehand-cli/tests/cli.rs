@@ -1439,6 +1439,91 @@ done
     assert!(checks[3]["detail"].as_str().unwrap().contains("expected exactly \"0\", got ok 10"), "{report}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scenario_needs_an_exact_observation_of_the_same_command() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::new(&format!("enforce = \"soft\"\n{QUICK}"), 32.0);
+    let home = lab.path("home");
+    fs::create_dir_all(home.join("Zomboid")).unwrap();
+    fs::write(home.join("Zomboid/options.ini"), "termsOfServiceVersion=synthetic-fixture-only\n").unwrap();
+    let game = fake_game(&lab.path("game"));
+    let java = game.join("jre64/bin/java");
+    // This is the protocol around a disposable server, not a substitute for game/fixture verification.
+    fs::write(
+        &java,
+        r#"#!/bin/bash
+set -eu
+cache=
+for arg; do case "$arg" in -cachedir=*) cache=${arg#-cachedir=};; esac; done
+[[ -n "$cache" ]] || exit 90
+log="$cache/server-console.txt"
+cmd="$cache/Lua/stagehand-cmd.txt"
+printf 'SERVER STARTED\n' > "$log"
+last=
+while :; do
+    if IFS= read -r -t 0.02 control && [[ "$control" == quit ]]; then exit 0; fi
+    if [[ -f "$cmd" ]] && read -r seq verb < "$cmd" && [[ "$seq" != "$last" ]]; then
+        last=$seq
+        case "$verb" in
+          wrong-sequence) printf '[STAGEHAND] OBS %s 3 0.5 probe count=9007199254740993\n' "$((seq-1))" >> "$log" ;;
+          wrong-value) printf '[STAGEHAND] OBS %s 4 0.5 probe count=9007199254740992\n' "$seq" >> "$log" ;;
+          generic-event) printf '[STAGEHAND] EV probe seq=%s count=9007199254740993\n' "$seq" >> "$log" ;;
+          exact-observation) printf '[STAGEHAND] OBS %s 6 0.5 probe count=9007199254740993\tLab Friend\302\240\n' "$seq" >> "$log" ;;
+          *) exit 91 ;;
+        esac
+        printf '[STAGEHAND] ACK %s ok %s done\n' "$seq" "$verb" >> "$log"
+    fi
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
+    let cases = ["wrong-sequence", "wrong-value", "generic-event", "exact-observation"];
+    let mut scenario = String::from("name='correlated receipts'\nkeep_going=true\n");
+    for verb in cases {
+        scenario.push_str(&format!(
+            "[[step]]\nsend='server {verb}'\nexpect_exact='done'\ntimeout_s=0.7\n\
+             then_event={{kind='probe', field='count', equals=9007199254740993}}\n"
+        ));
+    }
+    fs::write(lab.path("observation.toml"), scenario).unwrap();
+    let child = lab
+        .cmd()
+        .env("HOME", &home)
+        .args([
+            "scenario",
+            "observation.toml",
+            "--clients",
+            "0",
+            "--no-wait",
+            "--attempts",
+            "1",
+            "--server-heap",
+            "512",
+        ])
+        .arg("--game")
+        .arg(game)
+        .args(["--evidence", "ev"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (out, _) = finish(child, Duration::from_secs(20));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(lab.path("ev/report.json").is_file(), "{}", text(&out.stderr));
+    let report = report_of(&lab, "ev");
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 6, "{report}");
+    for check in &checks[2..5] {
+        assert_eq!(check["status"], "FAILED", "{report}");
+        assert!(check["detail"].as_str().unwrap().contains("no correlated"), "{report}");
+    }
+    assert_eq!(checks[5]["status"], "PASSED", "{report}");
+    assert!(checks[5]["detail"].as_str().unwrap().contains("Lab Friend\u{a0}"), "{report}");
+}
+
 #[test]
 fn valid_client_targets_and_literal_event_sources_reach_game_discovery() {
     let lab = Lab::quick(20.0);
