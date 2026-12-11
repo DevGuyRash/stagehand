@@ -383,6 +383,9 @@ struct SessionArgs {
     /// speed or N game seconds per wall second (single-player only: in multiplayer the server owns the clock).
     #[arg(long, default_value = "wall", value_parser = parse_tick)]
     tick: stagehand::session::Tick,
+    /// Permit the temporary experimental world-clock pilot in a stock no-display solo at --tick 1.
+    #[arg(long)]
+    clock_pilot: bool,
     /// The world's generation seed.
     #[arg(long, default_value = "stagehand")]
     seed: String,
@@ -1039,6 +1042,7 @@ fn session_spec(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) ->
         start: a.start.clone().unwrap_or_default(),
         no_display: a.no_display,
         tick: a.tick,
+        clock_pilot: a.clock_pilot,
         dice: a.dice,
         ..Default::default()
     };
