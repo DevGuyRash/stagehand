@@ -120,22 +120,31 @@ S.register("spawn", function(a)
     return placed
 end, "zombies at an offset from the first player")
 
--- clear [radius]: every zombie within radius of the first player (every zombie, with no player).
+-- clear [radius]: zombies within horizontal radius of the first living player; clear all: the resident list.
 S.register("clear", function(a)
-    local p = player()
-    local radius = S.number(a, 1, 200, "clear [radius]")
+    local usage = "clear [radius|all]"
+    if #a > 1 then error(usage) end
+    local all = a[1] == "all"
+    local p, radius
+    if not all then
+        radius = S.number(a, 1, 200, usage)
+        -- Non-finite numbers do not subtract to zero; even an infinite radius is not an explicit all.
+        if not (radius >= 0 and radius - radius == 0) then error(usage .. " (radius must be finite and nonnegative)") end
+        p = player()
+        if not p or p:isDead() then error("clear [radius] needs a living player; use clear all for every resident zombie") end
+    end
     local list = getCell():getZombieList()
     local removed = 0
     for i = list:size() - 1, 0, -1 do
         local z = list:get(i)
-        if not p or IsoUtils.DistanceTo(z:getX(), z:getY(), p:getX(), p:getY()) <= radius then
+        if all or IsoUtils.DistanceTo(z:getX(), z:getY(), p:getX(), p:getY()) <= radius then
             z:removeFromWorld()
             z:removeFromSquare()
             removed = removed + 1
         end
     end
     return removed
-end, "remove zombies near the first player")
+end, "remove zombies within a radius of the first living player, or all resident zombies with all")
 
 -- The survivor's body and stats -------------------------------------------------------------------
 
