@@ -236,7 +236,9 @@ The fixture's verbs (`verbs` lists them on each side; a mod adds its own with `S
 |---|---|
 | both | `ping`, `verbs`, `lua <chunk>`, `run <file>`, `clock` |
 | server | `check-account <role> <username>`, `players`, `spawn <dx> <dy> <n> [shambler/fast/sprinter/crawler] [spread] [dz]`, `clear [radius]`, `heal`, `stat <NAME> [value]`, `injure <BodyPartType> <kind> [value]`, `give <fullType> [n] [condition]`, `drop <fullType>`, `door`, `window`, `rope`, `alarm`, `car <dx> <dy> [door/window] [seat] [script]`, `uncar`, `hour <0-24>`, `sandbox <Option> [value]` |
-| client | `status`, `tp <x> <y> [z]` (answers once the ground has loaded), `equip`, `wear`, `unequip`, `busy [ticks]`, `sit`, `idle`, `activity`, `aim`, `terrain [radius]`, `act <read/eat> [fullType]`, `enter [seat]`, `render <full/bare/none>`, `frames <uncapped/N>`, `debug <Option.Name> [true/false]` |
+| client | `status`, `tp <x> <y> [z]` (answers once the ground has loaded), `equip`, `wear`, `unequip`, `busy [ticks]`, `sit`, `idle`, `activity`, `aim`, `terrain [radius]`, `act <read/eat> [fullType]`, `enter [seat]`, `enter-wait [seat]`, `render <full/bare/none>`, `frames <uncapped/N>`, `debug <Option.Name> [true/false]` |
+
+`enter [seat]` reports when it queues the game's action. Use `enter-wait [seat]` to wait until that action completes and the client sees the survivor in the selected car and seat (`car=<id> seat=<seat>`), or for a failure if that cannot be confirmed. Both default to the front passenger seat (1); the driver's seat is 0. The reply confirms the client's state, not that it has reached the server.
 
 **UI testing:** Stagehand uses the private X display for the loading-screen click. It does not yet provide general `key`, `click`, `menu`, `ui`, `font-size` or `screenshot` commands ([#27](https://github.com/DevGuyRash/stagehand/issues/27)). Run `stagehand send --evidence <dir> client0 verbs` to see what the loaded client supports. `lua` or a custom fixture can inspect game state, but that is not a test of input delivery or drawn pixels.
 
