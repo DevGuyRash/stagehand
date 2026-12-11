@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -16,17 +17,19 @@ struct Owned(Child);
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            // Only the process this test spawned; the Stagehand guard owns the disposable children.
+        if let Ok(None) = self.0.try_wait() {
+            // Only our direct child. Stagehand's own Linux children have a parent-death signal.
             let _ = self.0.kill();
-            let _ = self.0.wait();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while let Ok(None) = self.0.try_wait() {
+                if Instant::now() >= deadline {
+                    eprintln!("native gate could not reap its killed child {}", self.0.id());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
-}
-
-fn sleep_until(deadline: Instant, what: &str) {
-    assert!(Instant::now() < deadline, "{what} timed out");
-    std::thread::sleep(Duration::from_millis(50));
 }
 
 fn run(cmd: &mut Command, what: &str) -> Output {
@@ -64,6 +67,74 @@ fn command(bin: &Path, home: &Path) -> Command {
     let mut cmd = Command::new(bin);
     cmd.env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home);
     cmd
+}
+
+// These files were created in this synthetic fixture, never in the user's game or session.
+fn log_tail(path: &Path) -> String {
+    const BYTES: u64 = 4096;
+    let read = || -> std::io::Result<String> {
+        let mut f = fs::File::open(path)?;
+        f.seek(SeekFrom::Start(f.metadata()?.len().saturating_sub(BYTES)))?;
+        let mut bytes = Vec::new();
+        f.take(BYTES).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    read().unwrap_or_else(|error| format!("unavailable: {error}"))
+}
+
+fn stop_session(stagehand: &Path, home: &Path, evidence: &Path, owner: &mut Owned, owner_log: &Path) {
+    let stop_log = owner_log.with_file_name("stop.log");
+    let log = fs::File::create(&stop_log).unwrap();
+    let mut stop = Owned(
+        command(stagehand, home)
+            .args(["stop", "--evidence"])
+            .arg(evidence)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("start public stop for only the disposable test session"),
+    );
+    let diagnostics = || {
+        format!(
+            "stop log:\n{}\nowner log:\n{}\ncontrol close reason:\n{}\nevent tail:\n{}",
+            log_tail(&stop_log),
+            log_tail(owner_log),
+            log_tail(&evidence.join("control/closed")),
+            log_tail(&evidence.join("events.jsonl"))
+        )
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        // Reap our session child while the separate CLI waits for it. A Linux zombie still has its start time.
+        let owner_status = owner.0.try_wait().unwrap();
+        let stop_status = stop.0.try_wait().unwrap();
+        assert!(
+            !stop_status.is_some_and(|status| !status.success()),
+            "public stop failed (stop={stop_status:?}, owner={owner_status:?})\n{}",
+            diagnostics()
+        );
+        if let (Some(owner_status), Some(stop_status)) = (owner_status, stop_status) {
+            assert!(
+                owner_status.success() && stop_status.success(),
+                "owner={owner_status}, stop={stop_status}\n{}",
+                diagnostics()
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "public stop or owned session cleanup timed out (stop={stop_status:?}, owner={owner_status:?})\n{}",
+            diagnostics()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(log_tail(&evidence.join("control/closed")).trim(), "stopped on request", "{}", diagnostics());
+    assert!(
+        events(evidence).iter().any(|event| event["kind"] == "session-end" && event["source"] == "lab"),
+        "the owner did not record cleanup completion\n{}",
+        diagnostics()
+    );
 }
 
 fn screenshot(bin: &Path, home: &Path, evidence: &Path) -> Output {
@@ -240,15 +311,7 @@ fn native_private_xvfb_capture() {
     assert_eq!(fs::read(&first).unwrap(), data);
     assert_eq!(fs::read_dir(evidence.join("screenshots")).unwrap().count(), 3, "no staging entries");
 
-    let stopped = run(
-        command(stagehand, &home).args(["stop", "--evidence"]).arg(&evidence),
-        "stop only the disposable test session",
-    );
-    assert!(stopped.status.success(), "{}", status_text(&stopped));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while owner.0.try_wait().unwrap().is_none() {
-        sleep_until(deadline, "the owned Stagehand session cleanup");
-    }
+    stop_session(stagehand, &home, &evidence, &mut owner, &owner_log);
     assert_ne!(start_time(pid), Some(xvfb_started), "the launched Xvfb remained alive");
     assert!(!lease.exists(), "framebuffer and private authority lease survived normal stop");
     assert!(first.is_file() && later.is_file(), "completed evidence must survive normal stop");
