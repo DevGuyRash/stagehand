@@ -1,0 +1,305 @@
+use super::{Lab, all_gone, fake_game, report_of, text, wait_for};
+use serde_json::Value;
+use stagehand::machine::guard;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
+
+// The process itself records its birth ticks (field 22, the twentieth value after the closing parenthesis).
+// Requiring the final LF prevents using an incomplete receipt.
+const RECORD_ID: &str = r#"
+record_id() {
+    receipt=$1
+    IFS= read -r stat < "/proc/$$/stat"
+    set -- ${stat##*) }
+    printf '%s %s\n' "$$" "${20}" > "$receipt"
+}
+"#;
+
+const FAKE_SERVER: &str = r#"
+cache=
+for arg in "$@"; do
+    case "$arg" in -cachedir=*) cache=${arg#-cachedir=} ;; esac
+done
+record_id "$cache/fake-process"
+# A still-booting engine hasn't opened its console yet and cannot answer quit. The stand-in must also leave on its
+# own even if its owner died before it published a receipt.
+if [ "$FAKE_READY" = no ]; then exec /bin/sleep 20; fi
+printf 'SERVER STARTED\n' > "$cache/server-console.txt"
+while IFS= read -r line; do
+    case "$line" in
+        quit) printf 'quit\n' > "$cache/fake-quit"; exit 0 ;;
+        after) printf 'ran\n' > "$cache/fake-after" ;;
+    esac
+done
+"#;
+
+fn executable(path: &Path, script: &str) {
+    fs::write(path, format!("#!/bin/sh\nset -efu\n{RECORD_ID}\n{script}")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+struct OwnedChild(Option<Child>);
+
+impl OwnedChild {
+    fn spawn(command: &mut Command) -> Self {
+        Self(Some(command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()))
+    }
+
+    fn signal(&self, signal: &str) {
+        let pid = self.0.as_ref().unwrap().id().to_string();
+        assert!(Command::new("kill").args([signal, &pid]).status().unwrap().success());
+    }
+
+    fn finish(&mut self, within: Duration) -> Output {
+        let child = self.0.as_mut().unwrap();
+        assert!(wait_for(|| child.try_wait().unwrap(), within).is_some(), "stagehand did not finish within {within:?}");
+        self.0.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            // Our retained Child handle, never a stale lab-wide numeric PID.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+const SERVER: &str = "ev/server-cache/fake-process";
+const DISPLAY: &str = "display-process";
+
+fn identity(path: &Path) -> Option<(u32, u64)> {
+    let line = fs::read_to_string(path).ok()?;
+    let (pid, start) = line.strip_suffix('\n')?.split_once(' ')?;
+    let pid: u32 = pid.parse().ok()?;
+    let start = start.parse().ok()?;
+    (pid > 1).then_some((pid, start))
+}
+
+fn owned_pid(lab: &Lab, receipt: &str) -> u32 {
+    wait_for(
+        || {
+            let (pid, start) = identity(&lab.path(receipt))?;
+            (guard::start_time(pid) == Some(start)).then_some(pid)
+        },
+        Duration::from_secs(10),
+    )
+    .unwrap_or_else(|| panic!("no live owned process in {receipt}"))
+}
+
+struct Fakes<'a>(&'a Lab);
+
+impl Drop for Fakes<'_> {
+    fn drop(&mut self) {
+        for receipt in [SERVER, DISPLAY] {
+            if let Some((pid, start)) = identity(&self.0.path(receipt))
+                && guard::start_time(pid) == Some(start)
+            {
+                // Each stand-in is one process (the blocking ones exec sleep; the ready server uses built-ins).
+                let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).stderr(Stdio::null()).status();
+                let _ = all_gone(&[pid]);
+            }
+        }
+    }
+}
+
+struct Active<'a> {
+    // Fields drop in declaration order: end and reap the owner before inspecting its stand-ins.
+    owner: OwnedChild,
+    _fakes: Fakes<'a>,
+}
+
+fn boot<'a>(lab: &'a Lab, verb: &str, ready: bool, clients: &str, args: &[&str]) -> Active<'a> {
+    let game = fake_game(&lab.path("game"));
+    executable(&game.join("jre64/bin/java"), FAKE_SERVER);
+    fs::create_dir_all(lab.path("home/Zomboid")).unwrap();
+    // A synthetic file for a shell-script stand-in, never an acceptance in an installed game.
+    fs::write(lab.path("home/Zomboid/options.ini"), "termsOfServiceVersion=1\n").unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(std::iter::once(lab.path("tools")).chain(std::env::split_paths(&path))).unwrap();
+    let fakes = Fakes(lab);
+    let owner = OwnedChild::spawn(
+        lab.cmd()
+            .env("HOME", lab.path("home"))
+            .env("PATH", path)
+            .env("FAKE_READY", if ready { "yes" } else { "no" })
+            .env("FAKE_DISPLAY_PROCESS", lab.path(DISPLAY))
+            .args([verb, "--clients", clients, "--no-wait", "--evidence", "ev", "--game"])
+            .arg(game)
+            .args(args),
+    );
+    Active { owner, _fakes: fakes }
+}
+
+fn seen(lab: &Lab, mut want: impl FnMut(&Value) -> bool) {
+    assert!(
+        wait_for(
+            || {
+                fs::read_to_string(lab.path("ev/events.jsonl"))
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str(line).ok())
+                    .any(|row| want(&row))
+                    .then_some(())
+            },
+            Duration::from_secs(10)
+        )
+        .is_some(),
+        "no expected event in {:?}",
+        fs::read_to_string(lab.path("ev/events.jsonl"))
+    );
+}
+
+#[test]
+fn a_signal_at_startup_does_not_retry_and_reaps_the_unready_game() {
+    // A long memory poll must not keep the slot after its only game child has ended.
+    let lab = Lab::new("[memory]\npoll_ms = 60000\n", 20.0);
+    fs::write(lab.path("world.toml"), "name='never starts'\n").unwrap();
+    let mut run = boot(&lab, "scenario", false, "0", &["--attempts", "3", "world.toml"]);
+    let pid = owned_pid(&lab, SERVER);
+    run.owner.signal("-TERM");
+    let out = run.owner.finish(Duration::from_secs(8));
+    assert_eq!(out.status.code(), Some(130), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("interrupted"));
+    assert!(all_gone(&[pid]));
+    assert!(!lab.path("ev.failed-1").exists(), "a cancelled start was retried");
+    assert_eq!(report_of(&lab, "ev")["checks"][0]["status"], "STOPPED");
+}
+
+#[test]
+fn a_signal_at_display_startup_reaps_the_display_and_the_ready_server() {
+    let lab = Lab::quick(20.0);
+    fs::create_dir(lab.path("tools")).unwrap();
+    executable(&lab.path("tools/Xvfb"), "record_id \"$FAKE_DISPLAY_PROCESS\"\nexec /bin/sleep 20\n");
+    executable(&lab.path("tools/xdotool"), "exit 0\n");
+    let mut run = boot(&lab, "session", true, "1", &[]);
+    let (server, display) = (owned_pid(&lab, SERVER), owned_pid(&lab, DISPLAY));
+    run.owner.signal("-INT");
+    let out = run.owner.finish(Duration::from_secs(8));
+    assert_eq!(out.status.code(), Some(130), "{}", text(&out.stderr));
+    assert!(lab.path("ev/server-cache/fake-quit").exists(), "a ready server should be asked to quit");
+    assert!(all_gone(&[server, display]));
+}
+
+fn interrupted_step(wait: &str, ack: bool) {
+    let lab = Lab::quick(20.0);
+    fs::write(
+        lab.path("world.toml"),
+        format!(
+            "name='interrupt a wait'\n[[step]]\nname='arm'\nconsole='before'\n\
+             [[step]]\nname='waiting'\n{wait}\n[[step]]\nname='after'\nconsole='after'\n"
+        ),
+    )
+    .unwrap();
+    let mut run = boot(&lab, "scenario", true, "0", &["world.toml"]);
+    let pid = owned_pid(&lab, SERVER);
+    if ack {
+        seen(&lab, |row| row["kind"] == "send" && row["line"] == "ping");
+    } else {
+        seen(&lab, |row| row["kind"] == "step" && row["step"] == "arm" && row["status"] == "PASSED");
+    }
+    run.owner.signal("-INT");
+    let out = run.owner.finish(Duration::from_secs(8));
+    assert_eq!(out.status.code(), Some(130), "{}", text(&out.stderr));
+    assert!(lab.path("ev/server-cache/fake-quit").exists(), "a ready server should be asked to quit");
+    assert!(all_gone(&[pid]));
+    assert!(!lab.path("ev/server-cache/fake-after").exists(), "continued after cancellation");
+    let report = report_of(&lab, "ev");
+    let checks = report["checks"].as_array().unwrap();
+    assert!(checks.iter().any(|r| r["name"] == "interrupt a wait / waiting" && r["status"] == "STOPPED"), "{report}");
+    assert!(checks.iter().any(|r| r["name"] == "interrupt a wait / after" && r["status"] == "NOT RUN"), "{report}");
+}
+
+#[test]
+fn a_signal_interrupts_a_scenario_waiting_for_an_ack() {
+    interrupted_step("send='server ping'\ntimeout_s=120", true);
+}
+
+#[test]
+fn a_signal_interrupts_a_scenario_waiting_for_an_event() {
+    interrupted_step("event={kind='none'}\ntimeout_s=120", false);
+}
+
+#[test]
+fn a_signal_interrupts_a_scenario_waiting_for_time() {
+    interrupted_step("wait_s=120", false);
+}
+
+#[test]
+fn a_running_session_still_exits_successfully_on_interrupt_and_answers_its_claimed_request() {
+    let lab = Lab::quick(20.0);
+    let mut run = boot(&lab, "session", true, "0", &[]);
+    let pid = owned_pid(&lab, SERVER);
+    seen(&lab, |row| row["kind"] == "session-ready");
+    let mut sender =
+        OwnedChild::spawn(lab.cmd().args(["send", "--evidence", "ev", "--timeout", "120", "server", "ping"]));
+    seen(&lab, |row| row["kind"] == "send" && row["line"] == "ping");
+    // The in-flight sender must have released admission; hold it across explicit cancellation and a late send.
+    let gate = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lab.path("ev/control/admission.lock"))
+        .unwrap();
+    assert!(
+        wait_for(|| gate.try_lock().ok(), Duration::from_secs(5)).is_some(),
+        "waiting for an answer held admission"
+    );
+    run.owner.signal("-TERM");
+    let out = run.owner.finish(Duration::from_secs(8));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let out = sender.finish(Duration::from_secs(3));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout).trim(), "fail interrupted");
+    assert!(lab.path("ev/server-cache/fake-quit").exists());
+    assert!(all_gone(&[pid]));
+    let late = lab.run(&["send", "--evidence", "ev", "--timeout", "1", "server", "ping"]);
+    assert!(text(&late.stderr).contains("the session has ended: interrupted"), "{}", text(&late.stderr));
+}
+
+fn a_guard_stopped_wait(wait: &str, available: f64, at_once: bool) {
+    let lab = Lab::quick(20.0);
+    fs::write(
+        lab.path("world.toml"),
+        format!(
+            "name='guard stops a wait'\nkeep_going=true\n[[step]]\nname='arm'\nconsole='before'\n\
+             [[step]]\nname='waiting'\n{wait}\n[[step]]\nname='after'\nconsole='after'\n"
+        ),
+    )
+    .unwrap();
+    let mut run = boot(&lab, "scenario", true, "0", &["world.toml"]);
+    let pid = owned_pid(&lab, SERVER);
+    seen(&lab, |row| row["kind"] == "step" && row["step"] == "arm" && row["status"] == "PASSED");
+    lab.set_available(available);
+    seen(&lab, |row| row["kind"] == "guard-stop" && row["at_once"] == at_once);
+    let out = run.owner.finish(Duration::from_secs(6));
+    assert_eq!(out.status.code(), Some(75), "{}", text(&out.stderr));
+    assert!(all_gone(&[pid]), "the watchdog's stopped game survived the run");
+    assert!(!lab.path("ev/server-cache/fake-after").exists(), "ran a step after the guard stopped the game");
+
+    let report = report_of(&lab, "ev");
+    let checks = report["checks"].as_array().unwrap();
+    let waiting = checks.iter().find(|r| r["name"] == "guard stops a wait / waiting").unwrap();
+    assert_eq!(waiting["status"], "STOPPED", "{report}");
+    assert!(waiting["detail"].as_str().unwrap().contains("the session was stopped: memory:"), "{report}");
+    assert!(checks.iter().any(|r| r["name"] == "guard stops a wait / after" && r["status"] == "NOT RUN"), "{report}");
+
+    lab.set_available(20.0);
+    let next = lab.run(&["hold", "--no-wait", "--", "/bin/true"]);
+    assert_eq!(next.status.code(), Some(0), "the heavy slot stayed occupied: {}", text(&next.stderr));
+}
+
+#[test]
+fn the_memory_guard_interrupts_a_scenario_waiting_for_time() {
+    a_guard_stopped_wait("wait_s=30", 7.0, false);
+}
+
+#[test]
+fn the_memory_guard_interrupts_a_scenario_waiting_for_an_event() {
+    a_guard_stopped_wait("event={kind='none'}\ntimeout_s=30", 4.0, true);
+}

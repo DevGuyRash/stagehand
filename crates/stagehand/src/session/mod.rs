@@ -73,6 +73,24 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// The lab's owner was interrupted (Ctrl-C or a terminate signal), not a game or machine failure.
+#[derive(Debug)]
+pub struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("interrupted")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+impl Interrupted {
+    pub(crate) fn check() -> Result<()> {
+        if guard::interrupted() { Err(Self.into()) } else { Ok(()) }
+    }
+}
+
 /// What a session is made of.
 #[derive(Debug, Clone)]
 pub struct Spec {
@@ -616,11 +634,25 @@ fn start_display(log: &Path, window: (u32, u32), limits: &Limits) -> Result<(Chi
         let _ = BufReader::new(File::from(read)).read_line(&mut line);
         let _ = tx.send(line);
     });
-    let line = rx.recv_timeout(Duration::from_secs(30)).unwrap_or_default();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let line = loop {
+        if let Err(error) = Interrupted::check() {
+            stop_child(&mut child, Duration::from_secs(2));
+            return Err(error);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break String::new();
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(100))) {
+            Ok(line) => break line,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break String::new(),
+        }
+    };
     let number = line.trim();
     if number.is_empty() {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop_child(&mut child, Duration::from_secs(2));
         bail!("Xvfb did not report a display within 30 s");
     }
     Ok((child, format!(":{number}")))
@@ -665,6 +697,7 @@ fn wait_until<T>(state: &State, timeout: Duration, mut check: impl FnMut(&Shared
     let deadline = Instant::now() + timeout;
     let mut shared = lock.lock().map_err(|_| anyhow::anyhow!("session state poisoned"))?;
     loop {
+        Interrupted::check()?;
         if let Some(v) = check(&shared) {
             return Ok(v);
         }
@@ -705,6 +738,7 @@ impl Session {
         wait: Wait,
         note: impl FnMut(&str),
     ) -> Result<std::result::Result<Session, NotRun>> {
+        Interrupted::check()?;
         spec.check()?;
         if !cfg!(target_os = "linux") {
             bail!("game sessions need Linux for now");
@@ -751,6 +785,7 @@ impl Session {
             Ok(held) => held,
             Err(not_run) => return Ok(Err(not_run)),
         };
+        Interrupted::check()?;
         let dir = evidence.claim()?.to_owned();
         // The filename suffix is fixed; check the canonical evidence path before starting any game process.
         if spec.clients != 0 {
@@ -828,6 +863,7 @@ impl Session {
             File::create(&server_log)?;
             let appending = || File::options().append(true).open(&server_log);
             command.stdin(Stdio::piped()).stdout(appending()?).stderr(Stdio::from(appending()?));
+            Interrupted::check()?;
             let mut child = command.spawn().context("start the dedicated server")?;
             *stdin.lock().expect("fresh lock") = child.stdin.take();
             groups.lock().expect("fresh lock").push((child.id(), guard::start_time(child.id())));
@@ -887,6 +923,7 @@ impl Session {
 
         // The clients, each on a display of its own or on none.
         for n in 0..spec.clients {
+            Interrupted::check()?;
             let source = format!("client{n}");
             #[cfg(target_os = "linux")]
             if !spec.no_display {
@@ -1006,6 +1043,7 @@ impl Session {
                 .stdin(Stdio::null())
                 .stdout(File::create(dir.join(format!("{source}.log")))?)
                 .stderr(Stdio::from(File::options().append(true).open(dir.join(format!("{source}.log")))?));
+            Interrupted::check()?;
             let client = command.spawn().context("start a client")?;
             session.groups.lock().expect("lock").push((client.id(), guard::start_time(client.id())));
             session.log.emit(
@@ -1040,6 +1078,7 @@ impl Session {
                 );
             }
         }
+        Interrupted::check()?;
         session.log.emit("lab", "session-ready", json!({ "clients": spec.clients }));
         Ok(Ok(session))
     }
@@ -1085,6 +1124,7 @@ impl Session {
                 Side::Server => s.flags.contains(&(source.clone(), "started")).then(|| "started".to_string()),
                 Side::Client(_) => s.ready.get(&source).cloned(),
             });
+            Interrupted::check()?;
             if let Some(line) = self.state.0.lock().ok().and_then(|s| s.fatal.get(&side.source()).cloned()) {
                 return Err(fatal_error(what, &line));
             }
@@ -1143,6 +1183,7 @@ impl Session {
     }
 
     fn check_alive(&mut self) -> Result<()> {
+        Interrupted::check()?;
         if let Some(reason) = self.state.0.lock().ok().and_then(|s| s.stopped.clone()) {
             bail!("the session was stopped: {reason}");
         }
@@ -1181,6 +1222,7 @@ impl Session {
 
     /// Send one command to a side and wait for its answer.
     pub fn send(&mut self, side: Side, line: &str, timeout: Duration) -> Result<Ack> {
+        Interrupted::check()?;
         side.check_clients(self.clients)?;
         if side == Side::Server && self.server.is_none() {
             bail!("a single-player session has no server: send to client0");
@@ -1261,6 +1303,7 @@ impl Session {
     }
 
     fn console_confirm(&mut self, command: &str, expected: &str, timeout: Duration) -> Result<()> {
+        Interrupted::check()?;
         let mut stdout = File::open(self.dir.join("server.log"))?;
         stdout.seek(SeekFrom::End(0))?;
         let mut stdout = BufReader::new(stdout);
@@ -1309,6 +1352,7 @@ impl Session {
     /// read until it says that speed (its `true=` within a factor of two) or 30 s have passed, and the last reading is
     /// the answer either way.
     pub fn speed(&mut self, multiplier: u64) -> Result<Ack> {
+        Interrupted::check()?;
         self.console(&format!("setTimeSpeed {multiplier}"))?;
         let deadline = Instant::now() + Duration::from_secs(30);
         let started = Instant::now();
@@ -1373,6 +1417,9 @@ impl Session {
                 }
             }
             for path in requests {
+                if guard::interrupted() {
+                    return ended("interrupted".into(), false);
+                }
                 // Claimed before it is carried out: a sender that gives up waiting can then tell it was started.
                 let running = path.with_extension("run");
                 if std::fs::rename(&path, &running).is_err() {
@@ -1493,7 +1540,7 @@ fn control_admission(control: &Path, within: Duration) -> Result<Option<File>> {
 /// Publish a close reason only while holding the admission lock and with no waiting request.
 fn close_if_quiet(control: &Path, why: &str) -> Result<bool> {
     let Some(_admission) = control_admission(control, Duration::ZERO)? else { return Ok(false) };
-    if !pending_requests(control)?.is_empty() {
+    if !pending_requests(control)?.is_empty() || guard::interrupted() {
         return Ok(false);
     }
     crate::lua::write_whole(&control.join("closed"), why)?;
@@ -1615,7 +1662,7 @@ fn watch(
                 kill_at = None;
             }
         }
-        std::thread::sleep(limits.poll);
+        std::thread::park_timeout(limits.poll);
     }
 }
 
@@ -1637,18 +1684,29 @@ fn stop_child(child: &mut Child, grace: Duration) {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Clients first, then the server through its own `quit` (it saves and ends), then the displays.
+        let interrupted = guard::interrupted();
+        // Explicit cancellation never waits for admission; an already committed idle close keeps its reason.
+        if interrupted && self.releasing.is_none() {
+            let _ = crate::lua::write_whole(&self.dir.join("control/closed"), "interrupted");
+        }
+        // An interrupted server still booting may not read its console. Signal it directly; a ready server still
+        // gets its own quit so it can save the world before ending.
+        let can_quit =
+            !interrupted || self.state.0.lock().is_ok_and(|s| s.flags.contains(&("server".into(), "started")));
+        // Clients first, then the server through its own `quit` where ready, then the displays.
         for (what, child) in self.others.iter_mut().filter(|(w, _)| w.starts_with("client")) {
             stop_child(child, Duration::from_secs(10));
             self.log.emit("lab", "stopped", json!({ "what": what }));
         }
-        if self.server.is_some() {
+        if can_quit && self.server.is_some() {
             let _ = self.console("quit");
         }
         if let Some(server) = &mut self.server {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while Instant::now() < deadline && server.try_wait().ok().flatten().is_none() {
-                std::thread::sleep(Duration::from_millis(250));
+            if can_quit {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < deadline && server.try_wait().ok().flatten().is_none() {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
             }
             stop_child(server, Duration::from_secs(10));
         }
@@ -1657,6 +1715,7 @@ impl Drop for Session {
         }
         self.done.store(true, Ordering::SeqCst);
         for t in self.threads.drain(..) {
+            t.thread().unpark();
             let _ = t.join();
         }
         self.log.emit("lab", "session-end", json!({}));
@@ -1700,7 +1759,7 @@ pub fn request(dir: &Path, target: &str, line: &str, timeout: Duration) -> Resul
             let v: Value = serde_json::from_str(&text)?;
             return Ok((v["ok"].as_bool().unwrap_or(false), v["result"].as_str().unwrap_or("").to_string()));
         }
-        // An older owner can close without the admission lock. Still take back an unclaimed request in that case.
+        // Cancellation can close outside admission, as can an older owner. Take back an unclaimed request in either case.
         if let Some(why) = ended()
             && std::fs::remove_file(&request).is_ok()
         {
