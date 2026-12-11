@@ -72,11 +72,25 @@ impl Scenario {
     }
 
     pub fn check(&self) -> Result<()> {
+        let now = Instant::now();
         for (i, s) in self.steps.iter().enumerate() {
             let kinds =
                 [s.send.is_some(), s.console.is_some(), s.speed.is_some(), s.wait_s.is_some(), s.event.is_some()];
             if kinds.iter().filter(|k| **k).count() != 1 {
                 bail!("step {} must be exactly one of send, console, speed, wait_s or event", i + 1);
+            }
+            for (field, seconds) in [("wait_s", s.wait_s), ("timeout_s", s.timeout_s)] {
+                if let Some(seconds) = seconds
+                    && Duration::try_from_secs_f64(seconds)
+                        .ok()
+                        .and_then(|duration| now.checked_add(duration))
+                        .is_none()
+                {
+                    bail!(
+                        "step {} {field} must be finite, non-negative seconds that fit a timer, not {seconds:?}",
+                        i + 1
+                    );
+                }
             }
         }
         Ok(())
