@@ -349,14 +349,16 @@ local function nearestVehicle(p)
     return best
 end
 
-local function climbIn(p, car, seat)
+local function climbIn(p, car, seat, observe)
     local outside = car:getPassengerPosition(seat, "outside")
     if not outside then error("no seat " .. tostring(seat)) end
     local at = car:getWorldPos(outside:getOffset(), Vector3f.new())
     p:setX(at:x()); p:setY(at:y()); p:setLastX(at:x()); p:setLastY(at:y())
     ISTimedActionQueue.clear(p)
-    ISTimedActionQueue.add(ISEnterVehicle:new(p, car, seat))
-    return "entering seat " .. seat
+    local action = ISEnterVehicle:new(p, car, seat)
+    if observe then observe(action) end
+    local queue = ISTimedActionQueue.add(action)
+    return "entering seat " .. seat, queue
 end
 
 -- enter [seat]: into the nearest vehicle within eight tiles by that seat's door (0 the driver's, 1 the front
@@ -385,6 +387,83 @@ Events.OnTick.Add(function()
         end
     end
 end)
+
+-- The opt-in form confirms the same vanilla action rather than changing the queue-only answer of enter.
+local awaitingEntry = {}
+
+S.register("enter-wait", function(args)
+    local usage = "enter-wait [seat]"
+    local seat = S.number(args, 1, 1, usage, true)
+    if seat < 0 or args[2] then error(usage) end
+    local p = player()
+    if not p or p:isDead() then error("no living survivor") end
+    for _, entry in ipairs(awaitingEntry) do
+        if entry.player == p then error("entry is already awaiting confirmation for this survivor") end
+    end
+    awaitingEntry[#awaitingEntry + 1] = { seq = S.current, player = p, seat = seat, deadline = S.wallMs() + 15000 }
+    return S.LATER
+end, "enter the nearest vehicle and confirm the survivor is seated")
+
+local function startEntry(r, car)
+    if r.player:getVehicle() then error("survivor is already in a vehicle") end
+    if r.seat >= car:getMaxPassengers() or not car:isSeatInstalled(r.seat) then
+        error("no installed seat " .. r.seat)
+    end
+    if car:isSeatOccupied(r.seat) then error("seat " .. r.seat .. " is occupied") end
+    r.car, r.id = car, car:getId()
+    r.target = string.format("car=%d seat=%d", r.id, r.seat)
+    local _, queue = climbIn(r.player, car, r.seat, function(action)
+        local original = action.perform
+        local function performed(...)
+            if (...) == false then r.rejected = true else r.performed = true end
+            return ...
+        end
+        action.perform = function(self, ...)
+            if self ~= action or self.vehicle ~= car or self.seat ~= r.seat then return original(self, ...) end
+            return performed(original(self, ...))
+        end
+        watchCancel(action, "stop", r)
+        watchCancel(action, "forceCancel", r)
+    end)
+    if not queue then error("queue refused entry to " .. r.target) end
+    r.deadline = S.wallMs() + 30000
+end
+
+local function entryResult(r, canStart)
+    local p = r.player
+    if player() ~= p or p:isDead() then return false, "survivor changed or died" end
+    if not r.car then
+        if S.wallMs() >= r.deadline then return false, "no vehicle within 8 tiles in 15 s" end
+        if canStart then
+            local car = nearestVehicle(p)
+            if car then startEntry(r, car) end
+        end
+        return
+    end
+    if r.cancelled then return false, "entry interrupted for " .. r.target end
+    if r.rejected then return false, "vanilla action rejected entry to " .. r.target end
+    -- The game can assign the seat in start() and take it back in stop(). That is not completed entry.
+    if r.performed and p:getVehicle() == r.car and r.car:getId() == r.id
+        and r.car:getSeat(p) == r.seat and r.car:getCharacter(r.seat) == p then
+        return true, r.target
+    end
+    if S.wallMs() >= r.deadline then return false, "timed out waiting to confirm entry to " .. r.target end
+end
+
+local function checkEntry(canStart)
+    for i = #awaitingEntry, 1, -1 do
+        local r = awaitingEntry[i]
+        local ran, ok, result = pcall(entryResult, r, canStart)
+        if not ran or ok ~= nil then
+            table.remove(awaitingEntry, i)
+            if not ran then result, ok = ok, false end
+            S.answer(r.seq, ok, "enter-wait", result)
+        end
+    end
+end
+Events.OnTick.Add(function() checkEntry(true) end)
+-- Deadlines still run while paused, but only game ticks start the action.
+if Events.OnTickEvenPaused then Events.OnTickEvenPaused.Add(function() checkEntry(false) end) end
 
 -- terrain [radius]: what lies about the survivor (for finding places to stage).
 S.register("terrain", function(args)
