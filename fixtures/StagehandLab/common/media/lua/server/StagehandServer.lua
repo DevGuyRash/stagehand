@@ -6,26 +6,43 @@ if isClient() then return end
 
 local S = Stagehand
 
--- The first living online player (after a death and respawn the list can still hold the dead one), or player N; in a
--- single-player game, the local player N.
-local function player(n)
-    if not isServer() then return getSpecificPlayer(n or 0) end
+-- The first living online player (after a death and respawn the list can still hold the dead one), player N, or one
+-- exact living account. In single-player the unnamed lookup keeps using the local player N.
+local function player(n, name)
+    if not isServer() then
+        local p = getSpecificPlayer(n or 0)
+        if name and (not p or p:isDead() or p:getUsername() ~= name) then return nil end
+        return p
+    end
     local players = getOnlinePlayers()
     if not players then return nil end
-    local alive = 0
+    local alive, match = 0, nil
     for i = 0, players:size() - 1 do
         local p = players:get(i)
         if p and not p:isDead() then
-            if alive == (n or 0) then return p end
-            alive = alive + 1
+            if name then
+                if p:getUsername() == name then
+                    if match then error("ambiguous live player") end
+                    match = p
+                end
+            else
+                if alive == (n or 0) then return p end
+                alive = alive + 1
+            end
         end
     end
+    return match
 end
 S.player = player
 
 local function need(p)
     if not p then error("no player") end
     return p
+end
+
+local function selectedPlayer(name)
+    if name then return S.livePlayer(name) end
+    return need(player())
 end
 
 S.register("check-account", function(_, rest)
@@ -158,14 +175,16 @@ S.register("heal", function()
     return string.format("hp=%.1f", body:getOverallBodyHealth())
 end, "heal the first player fully")
 
--- stat <NAME> [value]: read or set one of the game's character stats (CharacterStat: HUNGER, THIRST, FATIGUE,
--- ENDURANCE, BOREDOM, STRESS, PANIC, ...), which the server owns.
-S.register("stat", function(a)
-    local p = need(player())
+-- stat <NAME> [value] [--to account]: a server-owned character stat (HUNGER, THIRST, FATIGUE, ENDURANCE, ...).
+S.register("stat", function(args, rest)
+    local a, account = S.playerArgs(args, rest)
+    local p = selectedPlayer(account)
     local name = tostring(a[1] or ""):upper()
     local stat = CharacterStat[name]
     if not stat then error("no CharacterStat " .. name) end
-    if a[2] then p:getStats():set(stat, S.number(a, 2, nil, "stat <NAME> [value]")) end
+    local usage = "stat <NAME> [value]" .. (account and " [--to account]" or "")
+    if account and a[3] then error(usage) end
+    if a[2] then p:getStats():set(stat, S.number(a, 2, nil, usage)) end
     return name .. "=" .. tostring(p:getStats():get(stat))
 end, "read or set a character stat")
 
@@ -191,21 +210,31 @@ end, "hurt a body part")
 
 -- Items --------------------------------------------------------------------------------------------
 
--- give <fullType> [count] [condition]: items made on the server (inventories are its) and sent to the client.
-S.register("give", function(a)
-    local p = need(player())
-    local usage = "give <fullType> [count] [condition]"
+-- give <fullType> [count] [condition] [--to account]: make items on the authority and send them to the client.
+S.register("give", function(args, rest)
+    local a, account = S.playerArgs(args, rest)
+    local p = selectedPlayer(account)
+    local usage = "give <fullType> [count] [condition]" .. (account and " [--to account]" or "")
     local count = S.number(a, 2, 1, usage, true)
     local condition = a[3] and S.number(a, 3, nil, usage, true)
+    if account and (not a[1] or a[4] or count < 1) then error(usage) end
+    local inv, itemId = p:getInventory(), nil
     for _ = 1, count do
         local item = instanceItem(a[1])
         if not item then error("no item " .. tostring(a[1])) end
         if condition then item:setCondition(condition) end
-        p:getInventory():AddItem(item)
-        sendAddItemToContainer(p:getInventory(), item)
+        inv:AddItem(item)
+        if account and not inv:contains(item) then error("named player's inventory refused " .. a[1]) end
+        sendAddItemToContainer(inv, item)
+        if account and count == 1 then itemId = item:getID() end
+    end
+    if account then
+        local fields = S.itemState(p, a[1])
+        fields.item_id = itemId
+        S.observation("given", p, fields)
     end
     return string.format("%s x%d weight=%.1f", a[1], count, p:getInventoryWeight())
-end, "give the first player items")
+end, "give items to the first player or an exact live account")
 
 -- drop <fullType>: an item laid on the floor at the first player's feet, as the game lays one down.
 S.register("drop", function(a)

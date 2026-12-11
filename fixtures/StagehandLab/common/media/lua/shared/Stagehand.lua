@@ -96,6 +96,37 @@ function S.number(args, i, default, usage, whole)
     return n
 end
 
+local function words(rest)
+    local args = {}
+    for word in rest:gmatch("%S+") do args[#args + 1] = word end
+    return args
+end
+
+-- An explicit --to takes the rest of the command literally, including interior whitespace.
+function S.playerArgs(args, rest)
+    local padded = " " .. rest
+    local spec, name = padded:match("^(.-)%s+%-%-to%s(.*)$")
+    if not spec then
+        if padded:match("%s%-%-to$") then error("missing account after --to") end
+        return args
+    end
+    if name == "" or name:match("^%s") or name:match("%s$") or name:find("[\r\n]") then
+        error("missing or invalid account after --to")
+    end
+    return words(spec), name
+end
+
+function S.livePlayer(name)
+    local p = S.player and S.player(nil, name)
+    if not p or p:isDead() or (name and p:getUsername() ~= name) then error("no matching live player") end
+    return p
+end
+
+function S.itemState(p, fullType)
+    return { item = fullType, count = p:getInventory():getItemCountRecurse(fullType),
+        hunger = p:getStats():get(CharacterStat.HUNGER) }
+end
+
 function S.register(verb, fn, help)
     S.verbs[verb] = { fn = fn, help = help or "" }
 end
@@ -111,8 +142,7 @@ function S.execute(line)
     seq = tonumber(seq)
     if not seq or seq <= S.lastSeq then return end
     S.lastSeq = seq
-    local args = {}
-    for word in rest:gmatch("%S+") do args[#args + 1] = word end
+    local args = words(rest)
     local entry = S.verbs[verb]
     local ok, result
     S.current = seq
@@ -165,6 +195,15 @@ if Events.OnTickEvenPaused then Events.OnTickEvenPaused.Add(poll) end
 -- Verbs on both sides --------------------------------------------------------------------------
 
 S.register("ping", function() return "pong " .. S.side end, "answers pong")
+
+S.register("observe", function(args, rest)
+    local a, name = S.playerArgs(args, rest)
+    if not a[1] or a[2] then error("observe <fullType> [--to account]") end
+    local p = S.livePlayer(name)
+    local fields = S.itemState(p, a[1])
+    S.observation("player-state", p, fields)
+    return fieldText(fields)
+end, "observe a live survivor's inventory count and hunger")
 
 S.register("verbs", function()
     local names = {}
