@@ -18,6 +18,8 @@ use crate::verify::{Check, Status};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -180,24 +182,91 @@ fn matches(event: &Value, wait: &EventWait) -> bool {
     true
 }
 
-/// Wait until an event of the session's log written after byte `from` matches `wait`.
-fn await_event(session: &mut Session, log: &Path, from: u64, wait: &EventWait, timeout: Duration) -> Result<Value> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        session.health()?;
-        let text = std::fs::read(log).unwrap_or_default();
-        let text = String::from_utf8_lossy(&text[(from as usize).min(text.len())..]).into_owned();
-        for line in text.lines() {
-            if let Ok(event) = serde_json::from_str::<Value>(line)
-                && matches(&event, wait)
-            {
-                return Ok(event);
+/// Bound the work between passes through the session's health check, even when the log keeps growing.
+const EVENT_BATCH_BYTES: usize = 64 * 1024;
+/// One log row may be large, but a malformed stream without a newline must not use unlimited memory.
+const EVENT_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+/// Follow only newly written bytes of the session's append-only log.
+struct EventTail {
+    input: File,
+    offset: u64,
+    frame: Vec<u8>,
+    skip_prefix: bool,
+}
+
+impl EventTail {
+    fn open(log: &Path, from: u64) -> Result<Self> {
+        let mut input = File::open(log)?;
+        // A step started in the middle of a record must not replay that record when it becomes complete.
+        let skip_prefix = if from == 0 {
+            false
+        } else {
+            input.seek(SeekFrom::Start(from - 1))?;
+            let mut previous = [0];
+            input.read_exact(&mut previous)?;
+            previous[0] != b'\n'
+        };
+        Ok(Self { input, offset: from, frame: Vec::new(), skip_prefix })
+    }
+
+    /// Return the first complete matching row, and whether another batch of already-written bytes remains.
+    fn poll(&mut self, wait: &EventWait) -> Result<(Option<Value>, bool)> {
+        let end = self.input.metadata()?.len();
+        let unread = end.checked_sub(self.offset).context("the event log was truncated while waiting")?;
+        if unread == 0 {
+            return Ok((None, false));
+        }
+        let n = unread.min(EVENT_BATCH_BYTES as u64) as usize;
+        let mut batch = [0; EVENT_BATCH_BYTES];
+        self.input.read_exact(&mut batch[..n])?;
+        self.offset += n as u64;
+        for bytes in batch[..n].split_inclusive(|&b| b == b'\n') {
+            let complete = bytes.ends_with(b"\n");
+            if self.skip_prefix {
+                self.skip_prefix = !complete;
+                continue;
+            }
+            anyhow::ensure!(
+                self.frame.len() + bytes.len() <= EVENT_FRAME_BYTES,
+                "an event log row exceeds {EVENT_FRAME_BYTES} bytes"
+            );
+            self.frame.extend_from_slice(bytes);
+            if complete {
+                let event = serde_json::from_slice::<Value>(&self.frame).ok();
+                self.frame.clear();
+                if let Some(event) = event.filter(|event| matches(event, wait)) {
+                    return Ok((Some(event), false));
+                }
             }
         }
-        if Instant::now() > deadline {
+        Ok((None, self.offset < end))
+    }
+}
+
+/// Wait until an event of the session's log written after byte `from` matches `wait`.
+fn await_event(
+    log: &Path,
+    from: u64,
+    wait: &EventWait,
+    timeout: Duration,
+    mut health: impl FnMut() -> Result<()>,
+) -> Result<Value> {
+    let deadline = Instant::now() + timeout;
+    let mut tail = EventTail::open(log, from).with_context(|| format!("open event log {}", log.display()))?;
+    loop {
+        health()?;
+        let (event, more) = tail.poll(wait).with_context(|| format!("read event log {}", log.display()))?;
+        if let Some(event) = event {
+            return Ok(event);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             bail!("no `{}` event within {} s", wait.kind, timeout.as_secs());
         }
-        std::thread::sleep(Duration::from_millis(200));
+        if !more {
+            std::thread::sleep(left.min(Duration::from_millis(200)));
+        }
     }
 }
 
@@ -248,7 +317,7 @@ fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
         s.check_clients(session.clients)?;
         let log = session.dir.join("events.jsonl");
         let from = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-        let event = await_event(session, &log, from, wait, timeout)?;
+        let event = await_event(&log, from, wait, timeout, || session.health())?;
         return Ok((true, event.to_string()));
     }
     bail!("an empty step")
@@ -350,6 +419,73 @@ mod tests {
             matches(&missing, &EventWait { contains: None, ..wait }),
             "an unused field does not affect the selector"
         );
+    }
+
+    fn client_beat() -> EventWait {
+        EventWait { kind: "beat".into(), source: Some("client0".into()), field: None, at_least: None, contains: None }
+    }
+
+    #[test]
+    fn a_wait_uses_only_complete_rows_appended_after_it_started() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.jsonl");
+        let old = b"{\"kind\":\"beat\",\"source\":\"client0\",\"seq\":1}\n{\"kind\":\"beat\",\"source\":\"client0\",\"seq\":2";
+        std::fs::write(&log, old).unwrap();
+        let mut append = File::options().append(true).open(&log).unwrap();
+        let wanted = "{\"kind\":\"beat\",\"source\":\"client0\",\"seq\":5,\"label\":\"café\"}\n";
+        let cut = wanted.find('é').unwrap() + 1;
+        let mut polls = 0;
+        let event = await_event(&log, old.len() as u64, &client_beat(), Duration::from_secs(10), || {
+            polls += 1;
+            match polls {
+                1 => append.write_all(b"}\n{\"kind\":\"beat\",\"source\":\"client0\",\"seq\":3}")?,
+                2 => {
+                    append.write_all(b" not JSON\n{\"kind\":\"beat\",\"source\":\"server\",\"seq\":4}\n")?;
+                    append.write_all(&wanted.as_bytes()[..cut])?;
+                }
+                3 => append.write_all(&wanted.as_bytes()[cut..])?,
+                _ => bail!("a complete matching row was already appended"),
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(polls, 3);
+        assert_eq!(event["seq"], 5);
+        assert_eq!(event["label"], "café");
+    }
+
+    #[test]
+    fn a_wait_batches_backlog_and_does_not_replay_a_truncated_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.jsonl");
+        let wrong = b"{\"kind\":\"beat\",\"source\":\"server\"}\n";
+        let backlog = wrong.repeat(EVENT_BATCH_BYTES / wrong.len() + 2);
+        std::fs::write(&log, &backlog).unwrap();
+        let mut tail = EventTail::open(&log, 0).unwrap();
+        assert_eq!(tail.poll(&client_beat()).unwrap(), (None, true));
+        assert_eq!(tail.offset, EVENT_BATCH_BYTES as u64);
+        assert_eq!(tail.poll(&client_beat()).unwrap(), (None, false));
+        assert_eq!(tail.offset, backlog.len() as u64);
+
+        std::fs::write(&log, b"{\"kind\":\"beat\",\"source\":\"client0\"}\n").unwrap();
+        let error = tail.poll(&client_beat()).unwrap_err().to_string();
+        assert!(error.contains("event log was truncated"), "{error}");
+    }
+
+    #[test]
+    fn a_wait_bounds_a_single_unterminated_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.jsonl");
+        File::create(&log).unwrap().set_len((EVENT_FRAME_BYTES + 1) as u64).unwrap();
+        let mut tail = EventTail::open(&log, 0).unwrap();
+        let wait = client_beat();
+        for _ in 0..EVENT_FRAME_BYTES / EVENT_BATCH_BYTES {
+            assert_eq!(tail.poll(&wait).unwrap(), (None, true));
+        }
+        let error = tail.poll(&wait).unwrap_err().to_string();
+        assert!(error.contains("event log row exceeds"), "{error}");
     }
 
     #[test]
