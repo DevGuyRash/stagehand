@@ -32,12 +32,33 @@ function S.say(...)
     print("[STAGEHAND] " .. table.concat(parts, " "))
 end
 
+-- A typed string keeps its Unicode, while escaping the ASCII wire separators and literal percent.
+local function observedValue(value)
+    if type(value) == "string" then
+        return "s:" .. (value:gsub("%%", "%%25"):gsub(" ", "%%20"):gsub("\t", "%%09"):gsub("\r", "%%0D")
+            :gsub("\n", "%%0A"):gsub(string.char(11), "%%0B"):gsub(string.char(12), "%%0C"))
+    end
+    if type(value) == "boolean" then return tostring(value) end
+    if type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge then
+        if math.abs(value) <= 9007199254740991 and value == math.floor(value) then
+            return string.format("%.0f", value)
+        end
+        return string.format("%.17g", value)
+    end
+    error("observations accept strings, booleans and finite numbers")
+end
+
 -- A kind's fields (each value written without spaces), in stable order.
-local function fieldText(fields)
+local function fieldText(fields, typed)
     local parts, keys = {}, {}
     for k in pairs(fields or {}) do keys[#keys + 1] = k end
     table.sort(keys)
-    for _, k in ipairs(keys) do parts[#parts + 1] = k .. "=" .. (clean(fields[k]):gsub("%s", "_")) end
+    for _, k in ipairs(keys) do
+        if typed and (type(k) ~= "string" or not k:match("^[%w_.-]+$")) then
+            error("an observation field needs a simple name")
+        end
+        parts[#parts + 1] = k .. "=" .. (typed and observedValue(fields[k]) or (clean(fields[k]):gsub("%s", "_")))
+    end
     return table.concat(parts, " ")
 end
 
@@ -55,7 +76,7 @@ function S.observation(kind, p, fields, seq)
         error("a command observation needs an exact sequence number")
     end
     if type(kind) ~= "string" or not kind:match("^%S+$") then error("a command observation needs one event kind") end
-    local text = fieldText(fields)
+    local text = fieldText(fields, true)
     if p then text = text .. "\t" .. p:getUsername() end
     S.say("OBS", string.format("%.0f", id), update, getGameTime():getWorldAgeHours(), kind, text)
 end

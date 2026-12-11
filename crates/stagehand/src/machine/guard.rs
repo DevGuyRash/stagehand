@@ -275,24 +275,41 @@ pub fn signal_group(pid: u32, kill: bool) {
     os::signal_tree(pid, &tree, kill, &mut probe);
 }
 
-/// The process's start time and whether it can still run, from the same Linux /proc sample.
-fn process_identity(pid: u32) -> Option<(u64, bool)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+#[cfg(target_os = "linux")]
+mod recorded;
+#[cfg(target_os = "linux")]
+pub(crate) use recorded::stop_groups as stop_recorded_groups;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct ProcessIdentity {
+    parent: u32,
+    group: u32,
+    start: u64,
+    live: bool,
+}
+
+/// A process's identity and state from a single Linux /proc sample.
+fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    // The process name inside the parentheses may contain spaces, a closing parenthesis or non-UTF-8 bytes.
+    let after_name = stat.iter().rposition(|&b| b == b')')? + 1;
+    let mut fields = std::str::from_utf8(&stat[after_name..]).ok()?.split_whitespace();
     let state = fields.next()?; // field 3
-    let start = fields.nth(18)?.parse().ok()?; // field 22
-    Some((start, !matches!(state, "Z" | "X" | "x")))
+    let parent = fields.next()?.parse().ok()?; // field 4
+    let group = fields.next()?.parse().ok()?; // field 5
+    let start = fields.nth(16)?.parse().ok()?; // field 22
+    Some(ProcessIdentity { parent, group, start, live: !matches!(state, "Z" | "X" | "x") })
 }
 
 /// When the kernel started `pid` (Linux: field 22 of `/proc/<pid>/stat`): what tells a process apart from a later one
 /// given the same number. `None` where there is no such process (or no `/proc`).
 pub fn start_time(pid: u32) -> Option<u64> {
-    process_identity(pid).map(|(start, _)| start)
+    process_identity(pid).map(|process| process.start)
 }
 
 /// This exact process is still alive. An exited process can keep its number and start time until its parent reaps it.
 pub fn process_is_live(pid: u32, start: u64) -> bool {
-    process_identity(pid).is_some_and(|(seen, alive)| seen == start && alive)
+    process_identity(pid).is_some_and(|process| process.start == start && process.live)
 }
 
 /// The processor time `pid` and the children it waited for have used so far, in clock ticks (Linux: fields 14 to 17

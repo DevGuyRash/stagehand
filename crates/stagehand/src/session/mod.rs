@@ -1948,39 +1948,39 @@ pub fn request(dir: &Path, target: &str, line: &str, timeout: Duration) -> Resul
     bail!("no answer within {} s; it was started, and its answer will be in {}", timeout.as_secs(), answer.display())
 }
 
-/// End a session whose owner is gone: every process `session.json` records, and only those (each checked to be the
-/// session's own before it is signalled, so a reused process number is never touched).
+/// End the verified process groups in `session.json` when their owner is gone. Do not act on a reused PID.
+#[cfg(target_os = "linux")]
 pub fn stop_recorded(dir: &Path) -> Result<Vec<u32>> {
     let text = std::fs::read_to_string(dir.join("session.json")).context("read session.json")?;
     let v: Value = serde_json::from_str(&text)?;
-    let mut recorded: Vec<(u32, u64)> = Vec::new();
-    if let (Some(p), Some(s)) = (v["server_pid"].as_u64(), v["server_start"].as_u64()) {
-        recorded.push((p as u32, s));
+    let pid_start = |pid: &Value, start: &Value| -> Result<Option<(u32, u64)>> {
+        if pid.is_null() {
+            return Ok(None);
+        }
+        let pid =
+            pid.as_u64().and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 1).context("invalid recorded PID")?;
+        let start = start.as_u64().with_context(|| format!("no recorded start time for PID {pid}"))?;
+        Ok(Some((pid, start)))
+    };
+    let (owner, birth) =
+        pid_start(&v["owner_pid"], &v["owner_start"])?.context("session.json has no owner identity")?;
+    // The CLI may have read an older state before choosing recovery. Never stop a living owner's groups here.
+    anyhow::ensure!(!guard::process_is_live(owner, birth), "recorded session owner {owner} is still running");
+    let mut recorded = Vec::new();
+    if let Some(leader) = pid_start(&v["server_pid"], &v["server_start"])? {
+        recorded.push(leader);
     }
-    for o in v["others"].as_array().into_iter().flatten() {
-        if let (Some(p), Some(s)) = (o["pid"].as_u64(), o["start"].as_u64()) {
-            recorded.push((p as u32, s));
+    for other in v["others"].as_array().into_iter().flatten() {
+        if let Some(leader) = pid_start(&other["pid"], &other["start"])? {
+            recorded.push(leader);
         }
     }
-    // A process is the session's own only while its number and its start time are both what was recorded.
-    let ours = |pid: u32, start: u64| guard::start_time(pid) == Some(start);
-    let mut stopped = Vec::new();
-    for (pid, start) in &recorded {
-        if ours(*pid, *start) {
-            guard::signal_group(*pid, false);
-            stopped.push((*pid, *start));
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline && stopped.iter().any(|(p, s)| ours(*p, *s)) {
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    for (pid, start) in &stopped {
-        if ours(*pid, *start) {
-            guard::signal_group(*pid, true);
-        }
-    }
-    Ok(stopped.into_iter().map(|(p, _)| p).collect())
+    guard::stop_recorded_groups(&recorded)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn stop_recorded(_dir: &Path) -> Result<Vec<u32>> {
+    bail!("recovering recorded game sessions needs Linux")
 }
 
 #[cfg(test)]

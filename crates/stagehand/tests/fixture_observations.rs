@@ -28,10 +28,14 @@ fn command_observations_stamp_the_sequence_and_actual_game_readback() {
             local player = { getUsername = function() return "Lab Friend" .. string.char(194, 160) end }
             Stagehand.register("probe", function()
                 Stagehand.observation("state", player, { count = 2 })
+                Stagehand.observation("types", nil, { literal = "true", numeric = "42", sentence = "a b%20\t" .. player:getUsername() })
                 return "done"
             end)
             Stagehand.execute("51 probe")
-            assert(outputs[#outputs-1] == "[STAGEHAND] OBS 51 1 12.25 state count=2\t" .. player:getUsername())
+            assert(outputs[#outputs-2] == "[STAGEHAND] OBS 51 1 12.25 state count=2\t" .. player:getUsername())
+            assert(outputs[#outputs-1] ==
+                "[STAGEHAND] OBS 51 1 12.25 types literal=s:true numeric=s:42 sentence=s:a%20b%2520%09Lab%20Friend" ..
+                string.char(194, 160), "strings must not collapse into truthy/numeric/unquoted tokens")
             assert(outputs[#outputs] == "[STAGEHAND] ACK 51 ok probe done")
             assert(not pcall(Stagehand.observation, "state"), "outside a command the sequence must be explicit")
             Stagehand.observation("later", nil, { marker = true }, 51)

@@ -64,19 +64,36 @@ pub fn number(v: &Value) -> Option<f64> {
 /// The fields of a fixture's unquoted `key=value` text. Boolean tokens and finite numbers take precedence
 /// over strings because the text protocol gives them the same spelling.
 pub fn fields(text: &str) -> Map<String, Value> {
-    parse_fields(text, false)
+    parse_fields(text, false).expect("legacy fields never fail to parse")
 }
 
-fn parse_fields(text: &str, exact_integers: bool) -> Map<String, Value> {
+fn observation_string(text: &str) -> Option<Value> {
+    let mut bytes = text.bytes();
+    let mut decoded = Vec::with_capacity(text.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)? as u8;
+            let low = char::from(bytes.next()?).to_digit(16)? as u8;
+            decoded.push(high * 16 + low);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8(decoded).ok().map(Value::String)
+}
+
+fn parse_fields(text: &str, typed: bool) -> Option<Map<String, Value>> {
     let mut out = Map::new();
-    for word in text.split_whitespace() {
+    // The typed wire escapes ASCII separators, not Unicode text like a non-breaking space.
+    for word in text.split(|ch: char| if typed { ch.is_ascii_whitespace() } else { ch.is_whitespace() }) {
         if let Some((k, v)) = word.split_once('=')
             && !k.is_empty()
         {
             let value = match v {
                 "true" => Value::Bool(true),
                 "false" => Value::Bool(false),
-                _ => exact_integers
+                _ if typed && v.starts_with("s:") => observation_string(&v[2..])?,
+                _ => typed
                     .then(|| {
                         v.parse::<i64>().ok().map(|n| json!(n)).or_else(|| v.parse::<u64>().ok().map(|n| json!(n)))
                     })
@@ -87,7 +104,7 @@ fn parse_fields(text: &str, exact_integers: bool) -> Map<String, Value> {
             out.insert(k.to_string(), value);
         }
     }
-    out
+    Some(out)
 }
 
 /// What one `[STAGEHAND]` console line says.
@@ -138,7 +155,7 @@ pub fn parse(line: &str) -> Option<Said> {
             if kind.is_empty() || kind.chars().any(char::is_whitespace) {
                 return None;
             }
-            let mut fields = parse_fields(parts.next().unwrap_or_default(), true);
+            let mut fields = parse_fields(parts.next().unwrap_or_default(), true)?;
             fields.insert("command_observation".into(), json!(true));
             fields.insert("seq".into(), json!(seq));
             fields.insert("update".into(), json!(update));
@@ -174,6 +191,26 @@ mod tests {
         assert!(!fields.contains_key("actor"));
         assert_eq!(parse("[STAGEHAND] OBS 0 0 0 zero"), None);
         assert_eq!(parse("[STAGEHAND] OBS 19 0 NaN invalid"), None);
+    }
+
+    #[test]
+    fn typed_string_fields_are_not_numbers_booleans_or_normalized_values() {
+        let Some(Said::Observation { fields, .. }) = parse(
+            "[STAGEHAND] OBS 17 8 1 probe literal=s:true numeric=s:42 phrase=s:a%20b%25\u{a0} real=true count=42 empty=s:",
+        ) else {
+            panic!("no observation")
+        };
+        assert_eq!(fields["literal"], "true");
+        assert_eq!(fields["numeric"], "42");
+        assert_eq!(fields["phrase"], "a b%\u{a0}");
+        assert_eq!(fields["real"], true);
+        assert_eq!(fields["count"].as_u64(), Some(42));
+        assert_eq!(fields["empty"], "");
+        assert!(parse("[STAGEHAND] OBS 17 8 1 probe literal=s:bad%X").is_none());
+        assert!(parse("[STAGEHAND] OBS 17 8 1 probe literal=s:bad%FF").is_none());
+        let old = super::fields("literal=true numeric=42 phrase=a_b");
+        assert_eq!(old["literal"], true);
+        assert_eq!(old["numeric"].as_f64(), Some(42.0));
     }
 
     #[test]

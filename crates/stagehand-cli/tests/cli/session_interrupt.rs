@@ -3,6 +3,7 @@ use serde_json::Value;
 use stagehand::machine::guard;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
@@ -289,6 +290,108 @@ fn stop_does_not_wait_for_an_exited_owner_to_be_reaped() {
     assert!(all_gone(&[server]));
     let out = run.owner.finish(Duration::from_secs(5));
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}
+
+struct OrphanGroup {
+    leader: OwnedChild,
+    leader_id: (u32, u64),
+    worker: OwnedChild,
+    worker_id: (u32, u64),
+}
+
+fn orphan_group(lab: &Lab, exits_on_term: bool) -> OrphanGroup {
+    let leader = OwnedChild::spawn(
+        Command::new("/bin/sh")
+            .args(["-c", "trap 'exit 0' TERM; echo ready > \"$1\"; IFS= read -r line", "stagehand-leader"])
+            .arg(lab.path("leader-ready"))
+            .stdin(Stdio::piped())
+            .process_group(0),
+    );
+    let leader_pid = leader.0.as_ref().unwrap().id();
+    assert!(wait_for(|| lab.path("leader-ready").is_file().then_some(()), Duration::from_secs(3)).is_some());
+    let leader_start = guard::start_time(leader_pid).unwrap();
+
+    // The worker is also our direct Child so the test can always reap it. It joins the same group as a worker forked
+    // by the leader would, and ignores TERM, including after exec.
+    let worker_action = if exits_on_term {
+        "trap 'exit 37' TERM; echo ready > \"$1\"; IFS= read -r line"
+    } else {
+        "trap '' TERM; echo ready > \"$1\"; exec /bin/sleep 60"
+    };
+    let worker = OwnedChild::spawn(
+        Command::new("/bin/sh")
+            .args(["-c", worker_action, "stagehand-worker"])
+            .arg(lab.path("worker-ready"))
+            .stdin(Stdio::piped())
+            .process_group(i32::try_from(leader_pid).unwrap()),
+    );
+    let worker_pid = worker.0.as_ref().unwrap().id();
+    assert!(wait_for(|| lab.path("worker-ready").is_file().then_some(()), Duration::from_secs(3)).is_some());
+    let worker_start = guard::start_time(worker_pid).unwrap();
+
+    // An old evidence directory can name a PID that now belongs to somebody else. Use the test process at a different
+    // birth time for the stale owner identity, with only the lab's private leader recorded.
+    let owner_pid = std::process::id();
+    let owner_start = guard::start_time(owner_pid).unwrap() + 1;
+    fs::create_dir_all(lab.path("ev")).unwrap();
+    fs::write(
+        lab.path("ev/session.json"),
+        serde_json::json!({
+            "owner_pid": owner_pid, "owner_start": owner_start,
+            "server_pid": leader_pid, "server_start": leader_start, "others": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    OrphanGroup { leader, leader_id: (leader_pid, leader_start), worker, worker_id: (worker_pid, worker_start) }
+}
+
+#[test]
+fn stop_tracks_an_orphan_worker_after_the_recorded_group_leader_is_reaped() {
+    let lab = Lab::quick(20.0);
+    let OrphanGroup {
+        mut leader,
+        leader_id: (leader_pid, leader_start),
+        mut worker,
+        worker_id: (worker_pid, worker_start),
+    } = orphan_group(&lab, false);
+    let mut stop = OwnedChild::spawn(lab.cmd().args(["stop", "--evidence", "ev"]));
+    assert!(leader.finish(Duration::from_secs(3)).status.success(), "leader did not handle the group's TERM");
+    assert_ne!(guard::start_time(leader_pid), Some(leader_start), "the fixture must actually reap the leader");
+
+    let out = stop.finish(Duration::from_secs(25));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        wait_for(|| (!guard::process_is_live(worker_pid, worker_start)).then_some(()), Duration::from_secs(2))
+            .is_some(),
+        "{} despite the original worker still running after its leader vanished",
+        text(&out.stdout).trim(),
+    );
+    worker.finish(Duration::from_secs(2));
+}
+
+#[test]
+fn stop_does_not_signal_an_orphan_group_with_no_verifiable_leader() {
+    let lab = Lab::quick(20.0);
+    let OrphanGroup {
+        mut leader,
+        leader_id: (leader_pid, leader_start),
+        worker: _worker,
+        worker_id: (worker_pid, worker_start),
+    } = orphan_group(&lab, true);
+
+    // The group's recorded leader was already gone when recovery began, so a number alone is not proof of ownership.
+    leader.0.as_mut().unwrap().kill().unwrap();
+    assert!(!leader.finish(Duration::from_secs(3)).status.success());
+    assert_ne!(guard::start_time(leader_pid), Some(leader_start));
+    let out = OwnedChild::spawn(lab.cmd().args(["stop", "--evidence", "ev"])).finish(Duration::from_secs(5));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    assert!(text(&out.stderr).contains("cannot verify shutdown of recorded process group"), "{}", text(&out.stderr),);
+    assert!(
+        wait_for(|| (!guard::process_is_live(worker_pid, worker_start)).then_some(()), Duration::from_millis(250))
+            .is_none(),
+        "an unverified group must not be signalled",
+    );
 }
 
 #[test]
