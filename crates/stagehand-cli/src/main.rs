@@ -1,5 +1,6 @@
 //! `stagehand`: the shared Project Zomboid lab's command.
 
+mod lockstep_report;
 mod replay;
 mod tune;
 
@@ -196,6 +197,9 @@ enum Cmd {
     Scenario {
         #[command(flatten)]
         session: SessionArgs,
+        /// Require a fixed tick and fail if the finished client's logs record a worker bypass.
+        #[arg(long)]
+        require_lockstep: bool,
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
@@ -506,11 +510,11 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Log { evidence, kind, source, follow, json } => log(&evidence, &kind, source.as_deref(), follow, json),
-        Cmd::Scenario { session, files } => {
+        Cmd::Scenario { session, require_lockstep, files } => {
             let scenarios = files.iter().map(|f| stagehand::scenario::Scenario::read(f)).collect::<Result<Vec<_>>>()?;
-            play(&session, &scenarios)
+            play(&session, &scenarios, require_lockstep)
         }
-        Cmd::Selftest { session } => play(&session, &[stagehand::scenario::selftest()]),
+        Cmd::Selftest { session } => play(&session, &[stagehand::scenario::selftest()], false),
         Cmd::Tune(args) => tune::run(args),
         Cmd::Sim { sim: args } => sim(&args),
         Cmd::Replay(args) => replay::run(args),
@@ -1101,13 +1105,17 @@ fn start_session(
 
 /// Play scenarios in one fresh session and write the report beside its log: 0 all passed, 1 one failed, 75 the
 /// machine had no room or its guard stopped the run, or 130 when interrupted while starting or running.
-fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<i32> {
+fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario], require_lockstep: bool) -> Result<i32> {
     use stagehand::verify::{Report, Status};
     let mut report = Report::new();
     let started = std::time::Instant::now();
     let attempts = a.attempts.max(1);
     let mut attempt = 1;
     let spec = session_spec(a, scenarios)?;
+    anyhow::ensure!(
+        !require_lockstep || (spec.single_player && spec.tick != stagehand::session::Tick::Wall),
+        "--require-lockstep needs --single-player and a fixed --tick (1, max, or a numeric rate)"
+    );
     for scenario in scenarios {
         scenario.check_clients(spec.clients)?;
     }
@@ -1176,6 +1184,12 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<
         seconds: started.elapsed().as_secs_f64(),
         log: Some(session.dir.join("events.jsonl")),
     });
+    let lockstep = require_lockstep.then(|| {
+        // In-progress reports cannot pass the strict check before the last client log write.
+        let index = report.checks.len();
+        report.checks.push(lockstep_report::pending(&session.dir));
+        index
+    });
     for scenario in scenarios {
         for check in stagehand::scenario::run(&mut session, scenario) {
             eprintln!("{:<8} {} {}", check.status.word(), check.name, check.detail);
@@ -1186,9 +1200,19 @@ fn play(a: &SessionArgs, scenarios: &[stagehand::scenario::Scenario]) -> Result<
             break;
         }
     }
-    let interrupted = guard::interrupted();
+    let mut interrupted = guard::interrupted();
     let dir = session.dir.clone();
     drop(session);
+    if let Some(index) = lockstep {
+        interrupted |= guard::interrupted();
+        if !interrupted
+            && report.checks.iter().enumerate().all(|(i, check)| i == index || check.status == Status::Passed)
+        {
+            let check = lockstep_report::verify(&dir);
+            eprintln!("{:<8} {} {}", check.status.word(), check.name, check.detail);
+            report.checks[index] = check;
+        }
+    }
     report.write(&dir)?;
     eprintln!("stagehand: report in {}", dir.join("report.md").display());
     Ok(if interrupted {
