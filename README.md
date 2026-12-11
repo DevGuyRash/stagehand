@@ -229,6 +229,7 @@ A session starts the game's own dedicated server on loopback with free ports and
   - every guard decision.
   Every process's whole console is also kept as `<source>-full.log`, though the game starts its console anew every few megabytes.
 - `stagehand scenario --evidence <dir> <file.toml>...` plays scenario files in one fresh session. Give the run a new evidence directory. If startup produces files and then fails, Stagehand keeps those files in a fresh sibling named `<dir>.failed-<n>` and skips occupied backup names. Each step is one of `send`, `console`, `speed`, `wait_s` or an `event` to wait for, judged by the command status (and `fails`). A `send` step can check a substring of the recorded reply with `expect`, or the entire reply with `expect_exact`; use only one. The run writes `report.json` and `report.md`. If Ctrl-C or a terminate signal interrupts startup or a running scenario after admission, the report says `STOPPED`, the run does not retry, and it exits 130. A machine guard stop still exits 75. See `crates/stagehand/src/scenario.rs` for the format.
+  For a single-player example that checks the exact item state at each reply, see [Equip and wear](docs/scenarios/equip-wear-sp.toml).
 - `stagehand selftest --evidence <dir>` plays the lab's own scenario with at least one client. It exercises the fixtures on both sides, the world's clock at 1000x, and every render level.
 
 The fixture's verbs (`verbs` lists them on each side; a mod adds its own with `Stagehand.register("verb", fn)` from a fixture mod of its own):
