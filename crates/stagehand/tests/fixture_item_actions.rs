@@ -48,3 +48,23 @@ fn losing_the_survivor_fails_without_waiting_for_timeout() {
 fn a_stalled_action_times_out_on_the_wall_clock() {
     run("itemActions.timeout()");
 }
+
+#[test]
+fn eat_refuses_an_explicitly_missing_food_without_using_a_default() {
+    run("itemActions.explicitEatMissing()");
+}
+
+#[test]
+fn eat_without_any_default_food_does_not_cancel_the_current_action() {
+    run("itemActions.defaultEatMissing()");
+}
+
+#[test]
+fn eat_starts_with_the_explicit_item_even_when_a_default_exists() {
+    run("itemActions.explicitEat()");
+}
+
+#[test]
+fn eat_starts_with_the_default_only_when_no_item_is_requested() {
+    run("itemActions.defaultEat()");
+}

@@ -112,6 +112,11 @@ end
 ISBaseTimedAction = { derive = function() return {} end }
 ISEquipWeaponAction = { new = newAction }
 ISWearClothing = { new = newAction }
+ISEatFoodAction = { new = function(self, character, item, portion)
+    local action = newAction(self, character, item)
+    action.portion = portion
+    return action
+end }
 local queueState = { queue = queue }
 local refuseAction = false
 ISTimedActionQueue = {
@@ -120,6 +125,7 @@ ISTimedActionQueue = {
         table.insert(queue, action)
         return queueState
     end,
+    clear = function() for i = #queue, 1, -1 do queue[i] = nil end end,
     getTimedActionQueue = function() return queueState end,
 }
 
@@ -209,4 +215,44 @@ function itemActions.timeout()
     player.primary = exact -- a late update cannot turn the failure into a second answer
     tick(500, 0)
     answered(41, "fail", "equip")
+end
+
+function itemActions.explicitEatMissing()
+    itemOf("Base.TinnedBeans_Open")
+    itemOf("Base.Apple")
+    local unrelated = {}
+    table.insert(queue, unrelated)
+    Stagehand.execute("41 act eat Base.Orange")
+    local detail = answered(41, "fail", "act")
+    assert(detail:find("Base.Orange", 1, true), "the answer did not name the missing item: " .. detail)
+    assert(#queue == 1 and queue[1] == unrelated, "missing food changed unrelated work")
+end
+
+function itemActions.defaultEatMissing()
+    local unrelated = {}
+    table.insert(queue, unrelated)
+    Stagehand.execute("41 act eat")
+    answered(41, "fail", "act")
+    assert(#queue == 1 and queue[1] == unrelated, "missing default food changed unrelated work")
+end
+
+function itemActions.explicitEat()
+    itemOf("Base.TinnedBeans_Open")
+    local exact = itemOf("Base.Apple")
+    table.insert(queue, {})
+    Stagehand.execute("41 act eat Base.Apple")
+    answered(41, "ok", "act", "acting eat")
+    assert(#queue == 1 and queue[1].item == exact and queue[1].portion == 1,
+        "eat did not start a full portion of the requested item")
+end
+
+function itemActions.defaultEat()
+    local apple = itemOf("Base.Apple")
+    Stagehand.execute("41 act eat")
+    answered(41, "ok", "act", "acting eat")
+    assert(#queue == 1 and queue[1].item == apple, "eat did not fall back to an apple")
+    local beans = itemOf("Base.TinnedBeans_Open")
+    Stagehand.execute("42 act eat")
+    answered(42, "ok", "act", "acting eat")
+    assert(#queue == 1 and queue[1].item == beans, "eat did not prefer open beans after they became available")
 end

@@ -309,19 +309,25 @@ end, "hold aim on or off")
 S.register("act", function(args)
     local p = player()
     local inv = p:getInventory()
-    ISTimedActionQueue.clear(p)
+    local action
     if args[1] == "read" then
         local book = inv:getFirstTypeRecurse(args[2] or "Base.Book")
         if not book then error("no book carried") end
-        ISTimedActionQueue.add(ISReadABook:new(p, book))
+        action = ISReadABook:new(p, book)
     elseif args[1] == "eat" then
-        local food = args[2] and inv:getFirstTypeRecurse(args[2])
-            or inv:getFirstTypeRecurse("Base.TinnedBeans_Open") or inv:getFirstTypeRecurse("Base.Apple")
-        if not food then error("no food carried") end
-        ISTimedActionQueue.add(ISEatFoodAction:new(p, food, 1))
+        local food
+        if args[2] then
+            food = inv:getFirstTypeRecurse(args[2])
+        else
+            food = inv:getFirstTypeRecurse("Base.TinnedBeans_Open") or inv:getFirstTypeRecurse("Base.Apple")
+        end
+        if not food then error("no food carried" .. (args[2] and ": " .. args[2] or "")) end
+        action = ISEatFoodAction:new(p, food, 1)
     else
         error("act <read|eat> [fullType]")
     end
+    ISTimedActionQueue.clear(p)
+    ISTimedActionQueue.add(action)
     return "acting " .. args[1]
 end, "start one of the game's own long actions")
 
