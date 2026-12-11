@@ -152,9 +152,13 @@ enum Cmd {
     Session {
         #[command(flatten)]
         session: SessionArgs,
+        /// Enable on-demand XWD artifacts from the lab’s own private Xvfb clients.
+        #[arg(long)]
+        screenshots: bool,
     },
     /// Send one command to a running session: `server <verb> ...`, `client<N> <verb> ...`, `console <admin command>`,
-    /// or `lab speed <N>` / `lab status`. Everything after the target is the command (it may run over several lines,
+    /// or `lab speed <N>`, `lab status` or `lab screenshot client<N>` (opt-in sessions). Everything after the target is
+    /// the command (it may run over several lines,
     /// such as a chunk for `lua`), so send's own options go before the target. Prints its answer; exits 1 if the answer
     /// is a failure.
     Send {
@@ -444,8 +448,10 @@ fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Session { session } => {
-            let spec = session_spec(&session, &[])?;
+        Cmd::Session { session, screenshots } => {
+            let mut spec = session_spec(&session, &[])?;
+            spec.screenshots = screenshots;
+            spec.check()?;
             let mut evidence = stagehand::session::Evidence::new(&session.evidence)?;
             let mut s = match start_session(&session, &spec, &mut evidence)? {
                 Ok(s) => s,
