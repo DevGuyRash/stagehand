@@ -16,6 +16,8 @@ mod evidence;
 mod mod_inputs;
 #[cfg(target_os = "linux")]
 mod renderer;
+#[cfg(target_os = "linux")]
+mod resources;
 mod roster;
 #[cfg(target_os = "linux")]
 mod screenshot;
@@ -917,13 +919,14 @@ fn private_tmp(cache: &Path) -> Result<String> {
 /// altering the controller's home or copying any player data.
 fn private_game_home(command: &mut Command, cache: &Path) -> Result<()> {
     let home = cache.join("home");
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let created = {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&home).with_context(|| format!("create a private home in {}", cache.display()))?;
+        std::fs::DirBuilder::new().mode(0o700).create(&home)
+    };
+    #[cfg(not(unix))]
+    let created = std::fs::create_dir(&home);
+    created.with_context(|| format!("create a private home in {}", cache.display()))?;
     let mut property = OsString::from("-Duser.home=");
     property.push(home.as_os_str());
     command.env("HOME", &home).arg(property);
@@ -2214,6 +2217,8 @@ fn watch(
     let mut kill_at: Option<Instant> = None;
     let mut killed = false;
     let mut memory = machine::MemoryWatch::new(&limits);
+    #[cfg(target_os = "linux")]
+    let mut resources = resources::Resources::default();
     let kill_all = |groups: &Groups| {
         for p in groups.lock().map(|g| g.clone()).unwrap_or_default().iter().filter(|p| owned_group(p)) {
             guard::signal_group(p.0, true);
@@ -2242,6 +2247,10 @@ fn watch(
                         }
                     }
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if found.is_none() {
+                resources.sample(&log, &procs);
             }
             if let Some((stop, at_once)) = found {
                 log.emit("lab", "guard-stop", json!({ "reason": stop.to_string(), "at_once": at_once }));
