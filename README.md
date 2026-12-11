@@ -234,6 +234,8 @@ A session starts the game's own dedicated server on loopback with free ports and
   For a single-player example that checks the exact item state at each reply, see [Equip and wear](docs/scenarios/equip-wear-sp.toml).
 - `stagehand selftest --evidence <dir>` plays the lab's own scenario with at least one client. It exercises the fixtures on both sides, requests the dedicated server’s 1000x speed setting and checks its multiplier readback, and tries every render level. This does not measure elapsed 1000x world time or verify that game systems can keep up.
 
+`clear [radius]` measures horizontal distance from the first living player on any floor and defaults to 200 tiles. It refuses to run without a living player. Only `clear all` removes every zombie in the engine's resident list, even in a zero-client lab; it does not load chunks or touch the virtual population.
+
 The fixture's verbs (`verbs` lists them on each side; a mod adds its own with `Stagehand.register("verb", fn)` from a fixture mod of its own):
 
 | Side | Verbs |
