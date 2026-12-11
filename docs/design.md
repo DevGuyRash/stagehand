@@ -104,7 +104,7 @@ Several projects' labs, each with JVMs of several GiB, often share a machine wit
 - **Command channel:**
   - Commands go into an atomic sequence-numbered file. Acknowledgements come back in the game's own console, and tailing survives log rotation.
   - Results are `key=value` fields that Rust parses into typed readings.
-  - A mod adds verbs from its own small fixture mod (`Lab.register("zw", fn)`), so the shared fixtures never name a mod.
+  - A mod adds verbs from its own small fixture mod (`Stagehand.register("zw", fn)`), so the shared fixtures never name a mod.
 - **Commands:** grouped by what they act on. Server-authoritative ones go through the server fixture.
   - **World:** `time set|advance|speed`, `weather`, `sandbox <option> <value>`, `population on|off`, `power`, `water`, `save`, `wait-loaded` (chunks around a square), `terrain`, `find-clear <n>`.
   - **Survivor:** `tp` (waits for chunks), `stats` (hunger, thirst, fatigue, endurance, boredom, stress, panic, pain, wetness, temperature, calories, weight; set and read), `moodles`, `injure <part> <kind>` (every kind, including fractures, burns, infection and treatments, and the read-back of every part), `perk <name> <level|xp>`, `trait`, `heal`, `god`, `invisible`, `respawn`, `encumber`.
@@ -112,7 +112,7 @@ Several projects' labs, each with JVMs of several GiB, often share a machine wit
   - **Objects:** `door`, `window`, `rope`, `alarm`, `tile <sprite>` (yoga mat, stove, bed, tap), `car spawn|fuel|seat|engine|enter`, `generator`, `safehouse <owner> <members>`, `corpse`.
   - **Zombies:** `spawn` (speed class, crawler, floor, toughness-correct health), `clear`, `aggro`.
   - **Actions:** `busy`, `act` (the game's own timed actions), `queue` (read, with types and owners), `wait-idle`.
-  - **Input and UI:** `key`, `click <ui-element>` (found by name, title or type and clicked at its centre on screen), `menu` (read the open context menu), `ui` (window geometry), `font-size`, `screenshot` (from the private display).
+  - **Input and UI (planned, [#27](https://github.com/DevGuyRash/stagehand/issues/27)):** `key`, `click <ui-element>` (found by name, title or type and clicked at its centre on screen), `menu` (read the open context menu), `ui` (window geometry), `font-size`, `screenshot` (from the private display).
   - **Escape hatches:** `lua <chunk>` and `run <file>`.
 - **Traces:** a generic trace stream covers the survivor's state, nearby zombies, frame rate and garbage-collector pauses. Mods add their own trace lines through the same registry.
 
