@@ -1134,6 +1134,14 @@ impl Session {
         }
         for (what, child) in &mut self.others {
             if let Some(status) = child.try_wait()? {
+                // A client that exited before READY may have refused the game from the JVM's output,
+                // before its game console existed. Preserve that diagnosis instead of retrying a refusal.
+                if what.starts_with("client") {
+                    early_fatal(&self.dir.join(format!("{what}.log")), what, &self.log, &self.state);
+                    if let Some(line) = self.state.0.lock().ok().and_then(|s| s.fatal.get(what).cloned()) {
+                        return Err(fatal_error(what, &line));
+                    }
+                }
                 bail!("{what} exited: {status}");
             }
         }
@@ -1813,15 +1821,19 @@ mod tests {
         let control = dir.path().join("control");
         std::fs::create_dir_all(&control).unwrap();
         // Closed before it is sent: refused without being sent.
-        std::fs::write(control.join("closed"), "idle: no request for 30 min").unwrap();
+        crate::lua::write_whole(&control.join("closed"), "idle: no request for 30 min").unwrap();
         let err = request(dir.path(), "server", "ping", Duration::from_secs(30)).unwrap_err();
         assert!(err.to_string().contains("the session has ended: idle: no request for 30 min"), "{err}");
-        // Closed while it waits unclaimed: taken back and refused within moments, not after its 30 s.
+        // Simulate an older owner closing concurrently with an unclaimed request, using a complete marker.
         std::fs::remove_file(control.join("closed")).unwrap();
         let closing = control.clone();
         let closer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            std::fs::write(closing.join("closed"), "idle: x").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pending_requests(&closing).unwrap().is_empty() {
+                assert!(Instant::now() < deadline, "the request was not published");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            crate::lua::write_whole(&closing.join("closed"), "idle: x").unwrap();
         });
         let started = Instant::now();
         let err = request(dir.path(), "server", "ping", Duration::from_secs(30)).unwrap_err();
