@@ -20,7 +20,7 @@ fn named_action_example_requires_two_distinct_clients_and_valid_lua() {
     for step in scenario.steps {
         let send = step.send.expect("the example uses only fixture commands");
         let (_, line) = send.split_once(' ').unwrap();
-        if let Some(script) = line.strip_prefix("lua\n") {
+        if let Some(script) = line.strip_prefix("lua\n").or_else(|| line.strip_prefix("lua\r\n")) {
             lua.load(script, &send[..send.find('\n').unwrap()]).unwrap();
             setups += 1;
         }
