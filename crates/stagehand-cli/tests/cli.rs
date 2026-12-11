@@ -1043,6 +1043,23 @@ fn send_and_stop_say_so_when_there_is_no_session() {
 }
 
 #[test]
+fn a_sender_who_cannot_admit_leaves_no_command_behind() {
+    let lab = Lab::quick(20.0);
+    let control = lab.path("ev/control");
+    std::fs::create_dir_all(&control).unwrap();
+    let gate = std::fs::File::create(control.join("admission.lock")).unwrap();
+    gate.lock().unwrap();
+    // A zero timeout makes this deterministic: admission gets one try and publishes no request.
+    let child = lab.spawn(&["send", "--evidence", "ev", "--timeout", "0", "server", "ping"]);
+    let (out, _) = finish(child, Duration::from_secs(15));
+    assert_eq!(out.status.code(), Some(1));
+    let error = text(&out.stderr);
+    assert!(error.contains("the session's request admission is busy; the request was not sent"), "{error}");
+    assert_eq!(std::fs::read_dir(&control).unwrap().count(), 1, "only the lock file remains");
+    drop(gate);
+}
+
+#[test]
 fn the_log_is_read_by_kind_and_source() {
     let lab = Lab::quick(20.0);
     let dir = lab.path("run");
