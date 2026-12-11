@@ -44,6 +44,8 @@ pub struct Scenario {
 pub struct Step {
     pub name: Option<String>,
     pub send: Option<String>,
+    /// Only an observation correlated to this command, starting before its dispatch.
+    pub then_event: Option<EventWait>,
     pub expect: Option<String>,
     /// Match the full recorded reply, rather than a substring.
     pub expect_exact: Option<String>,
@@ -65,6 +67,7 @@ pub struct EventWait {
     pub field: Option<String>,
     pub at_least: Option<f64>,
     pub contains: Option<String>,
+    pub equals: Option<Value>,
 }
 
 impl Scenario {
@@ -80,15 +83,26 @@ impl Scenario {
         for (i, s) in self.steps.iter().enumerate() {
             let kinds =
                 [s.send.is_some(), s.console.is_some(), s.speed.is_some(), s.wait_s.is_some(), s.event.is_some()];
-            // Predicates without a field would be silently ignored by matching only the kind and source.
-            if let Some(event) = &s.event
-                && event.field.as_deref().is_none_or(|field| field.trim().is_empty())
-            {
-                if event.at_least.is_some() {
-                    bail!("step {}: event.at_least requires a non-empty event.field", i + 1);
-                }
-                if event.contains.is_some() {
-                    bail!("step {}: event.contains requires a non-empty event.field", i + 1);
+            if s.then_event.is_some() && s.send.is_none() {
+                bail!("step {}: then_event requires send", i + 1);
+            }
+            if s.then_event.is_some() && s.fails {
+                bail!("step {}: then_event requires a successful send, not fails", i + 1);
+            }
+            // Predicates without a field would silently assert only the kind and source.
+            for (label, event) in [("event", &s.event), ("then_event", &s.then_event)] {
+                if let Some(event) = event
+                    && event.field.as_deref().is_none_or(|field| field.trim().is_empty())
+                {
+                    for (name, present) in [
+                        ("at_least", event.at_least.is_some()),
+                        ("contains", event.contains.is_some()),
+                        ("equals", event.equals.is_some()),
+                    ] {
+                        if present {
+                            bail!("step {}: {label}.{name} requires a non-empty {label}.field", i + 1);
+                        }
+                    }
                 }
             }
             if kinds.iter().filter(|k| **k).count() != 1 {
@@ -130,16 +144,16 @@ impl Scenario {
 
 impl Step {
     fn check_clients(&self, clients: u32) -> Result<()> {
-        let side = if let Some(send) = &self.send {
-            send.split_once(' ').and_then(|(target, _)| Side::parse(target))
-        } else if let Some(source) = self.event.as_ref().and_then(|wait| wait.source.as_deref()) {
-            // Event sources are literal labels. Only the game's canonical labels identify its processes.
-            Side::parse(source).filter(|side| side.source() == source)
-        } else {
-            None
-        };
-        if let Some(side) = side {
+        if let Some(side) =
+            self.send.as_deref().and_then(|s| s.split_once(' ')).and_then(|(target, _)| Side::parse(target))
+        {
             side.check_clients(clients)?;
+        }
+        for source in self.event.iter().chain(self.then_event.iter()).filter_map(|wait| wait.source.as_deref()) {
+            // Event sources are literal labels. Only the game's canonical labels identify its processes.
+            if let Some(side) = Side::parse(source).filter(|side| side.source() == source) {
+                side.check_clients(clients)?;
+            }
         }
         Ok(())
     }
@@ -165,6 +179,19 @@ impl Step {
     }
 }
 
+fn equals(actual: &Value, expected: &Value) -> bool {
+    if actual == expected {
+        return true;
+    }
+    // An integer and an exact floating representation can agree; don't round a large integer to f64.
+    let (integer, decimal) = if actual.is_f64() { (expected, actual) } else { (actual, expected) };
+    integer
+        .as_number()
+        .and_then(|n| n.as_i128())
+        .zip(decimal.as_f64().filter(|_| decimal.is_f64()))
+        .is_some_and(|(n, f)| f.fract() == 0.0 && f as i128 == n)
+}
+
 fn matches(event: &Value, wait: &EventWait) -> bool {
     if event["kind"].as_str() != Some(wait.kind.as_str()) {
         return false;
@@ -176,8 +203,11 @@ fn matches(event: &Value, wait: &EventWait) -> bool {
     }
     let value = wait.field.as_deref().filter(|field| !field.trim().is_empty()).and_then(|field| event.get(field));
     let Some(value) = value else {
-        return wait.at_least.is_none() && wait.contains.is_none();
+        return wait.at_least.is_none() && wait.contains.is_none() && wait.equals.is_none();
     };
+    if wait.equals.as_ref().is_some_and(|expected| !equals(value, expected)) {
+        return false;
+    }
     if let Some(min) = wait.at_least
         && !value.as_f64().is_some_and(|v| v >= min)
     {
@@ -221,7 +251,7 @@ impl EventTail {
     }
 
     /// Return the first complete matching row, and whether another batch of already-written bytes remains.
-    fn poll(&mut self, wait: &EventWait) -> Result<(Option<Value>, bool)> {
+    fn poll(&mut self, wait: &EventWait, command: Option<(&str, u64)>) -> Result<(Option<Value>, bool)> {
         let end = self.input.metadata()?.len();
         let unread = end.checked_sub(self.offset).context("the event log was truncated while waiting")?;
         if unread == 0 {
@@ -245,7 +275,14 @@ impl EventTail {
             if complete {
                 let event = serde_json::from_slice::<Value>(&self.frame).ok();
                 self.frame.clear();
-                if let Some(event) = event.filter(|event| matches(event, wait)) {
+                if let Some(event) = event.filter(|event| {
+                    matches(event, wait)
+                        && command.is_none_or(|(source, seq)| {
+                            event["command_observation"].as_bool() == Some(true)
+                                && event["source"].as_str() == Some(source)
+                                && event["seq"].as_u64() == Some(seq)
+                        })
+                }) {
                     return Ok((Some(event), false));
                 }
             }
@@ -260,18 +297,22 @@ fn await_event(
     from: u64,
     wait: &EventWait,
     timeout: Duration,
+    command: Option<(&str, u64)>,
     mut health: impl FnMut() -> Result<()>,
 ) -> Result<Value> {
     let deadline = Instant::now() + timeout;
     let mut tail = EventTail::open(log, from).with_context(|| format!("open event log {}", log.display()))?;
     loop {
         health()?;
-        let (event, more) = tail.poll(wait).with_context(|| format!("read event log {}", log.display()))?;
+        let (event, more) = tail.poll(wait, command).with_context(|| format!("read event log {}", log.display()))?;
         if let Some(event) = event {
             return Ok(event);
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
+            if let Some((source, seq)) = command {
+                bail!("no correlated `{}` observation from {source} for command {seq}", wait.kind);
+            }
             bail!("no `{}` event within {} s", wait.kind, timeout.as_secs());
         }
         if !more {
@@ -286,6 +327,9 @@ fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
     if let Some(send) = &s.send {
         let (target, line) = send.split_once(' ').context("send is `<target> <line>`")?;
         let side = Side::parse(target).with_context(|| format!("no target `{target}` (server, client<N>)"))?;
+        let log = session.dir.join("events.jsonl");
+        let started = Instant::now();
+        let from = s.then_event.as_ref().map(|_| std::fs::metadata(&log).map(|stat| stat.len())).transpose()?;
         let ack = session.send(side, line, timeout)?;
         let shown =
             format!("{} {} ({} ms)", if ack.ok { "ok" } else { "fail" }, ack.result, ack.round_trip.as_millis());
@@ -301,6 +345,19 @@ fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
             && !ack.result.contains(expect.as_str())
         {
             return Ok((false, format!("no `{expect}` in: {shown}")));
+        }
+        if let (Some(from), Some(wait)) = (from, &s.then_event) {
+            let sender = side.source();
+            let source = wait.source.as_deref().unwrap_or(&sender);
+            let event = await_event(
+                &log,
+                from,
+                wait,
+                timeout.saturating_sub(started.elapsed()),
+                Some((source, ack.seq)),
+                || session.health(),
+            )?;
+            return Ok((true, format!("{shown}; {event}")));
         }
         return Ok((true, shown));
     }
@@ -332,7 +389,7 @@ fn step(session: &mut Session, s: &Step) -> Result<(bool, String)> {
         s.check_clients(session.clients)?;
         let log = session.dir.join("events.jsonl");
         let from = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-        let event = await_event(&log, from, wait, timeout, || session.health())?;
+        let event = await_event(&log, from, wait, timeout, None, || session.health())?;
         return Ok((true, event.to_string()));
     }
     bail!("an empty step")
@@ -413,6 +470,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_correlated_wait_cannot_borrow_another_sources_or_an_earlier_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let earlier =
+            "{\"kind\":\"measured\",\"command_observation\":true,\"source\":\"client0\",\"seq\":9,\"good\":true}\n";
+        let later = concat!(
+            "{\"kind\":\"measured\",\"command_observation\":true,\"source\":\"client1\",\"seq\":9,\"good\":true}\n",
+            "{\"kind\":\"measured\",\"command_observation\":true,\"source\":\"client0\",\"seq\":8,\"good\":true}\n",
+            "{\"kind\":\"measured\",\"command_observation\":true,\"source\":\"client0\",\"seq\":9,\"good\":false}\n",
+        );
+        std::fs::write(&path, format!("{earlier}{later}")).unwrap();
+        let mut wait = EventWait {
+            kind: "measured".into(),
+            source: None,
+            field: Some("good".into()),
+            at_least: None,
+            contains: None,
+            equals: Some(Value::Bool(true)),
+        };
+        let f = |wait: &EventWait| {
+            await_event(&path, earlier.len() as u64, wait, Duration::ZERO, Some(("client0", 9)), || Ok(()))
+        };
+        assert!(f(&wait).unwrap_err().to_string().contains("no correlated"));
+        wait.equals = Some(Value::Bool(false));
+        assert_eq!(f(&wait).unwrap()["good"], false);
+    }
+
+    #[test]
     fn contains_null_needs_an_explicit_field_value() {
         let wait = EventWait {
             kind: "beat".into(),
@@ -420,6 +505,7 @@ mod tests {
             field: Some("actor".into()),
             at_least: None,
             contains: Some("null".into()),
+            equals: None,
         };
         let missing = serde_json::json!({ "kind": "beat", "source": "client0" });
         let null = serde_json::json!({ "kind": "beat", "source": "client0", "actor": null });
@@ -437,7 +523,14 @@ mod tests {
     }
 
     fn client_beat() -> EventWait {
-        EventWait { kind: "beat".into(), source: Some("client0".into()), field: None, at_least: None, contains: None }
+        EventWait {
+            kind: "beat".into(),
+            source: Some("client0".into()),
+            field: None,
+            at_least: None,
+            contains: None,
+            equals: None,
+        }
     }
 
     #[test]
@@ -452,7 +545,7 @@ mod tests {
         let wanted = "{\"kind\":\"beat\",\"source\":\"client0\",\"seq\":5,\"label\":\"café\"}\n";
         let cut = wanted.find('é').unwrap() + 1;
         let mut polls = 0;
-        let event = await_event(&log, old.len() as u64, &client_beat(), Duration::from_secs(10), || {
+        let event = await_event(&log, old.len() as u64, &client_beat(), Duration::from_secs(10), None, || {
             polls += 1;
             match polls {
                 1 => append.write_all(b"}\n{\"kind\":\"beat\",\"source\":\"client0\",\"seq\":3}")?,
@@ -479,13 +572,13 @@ mod tests {
         let backlog = wrong.repeat(EVENT_BATCH_BYTES / wrong.len() + 2);
         std::fs::write(&log, &backlog).unwrap();
         let mut tail = EventTail::open(&log, 0).unwrap();
-        assert_eq!(tail.poll(&client_beat()).unwrap(), (None, true));
+        assert_eq!(tail.poll(&client_beat(), None).unwrap(), (None, true));
         assert_eq!(tail.offset, EVENT_BATCH_BYTES as u64);
-        assert_eq!(tail.poll(&client_beat()).unwrap(), (None, false));
+        assert_eq!(tail.poll(&client_beat(), None).unwrap(), (None, false));
         assert_eq!(tail.offset, backlog.len() as u64);
 
         std::fs::write(&log, b"{\"kind\":\"beat\",\"source\":\"client0\"}\n").unwrap();
-        let error = tail.poll(&client_beat()).unwrap_err().to_string();
+        let error = tail.poll(&client_beat(), None).unwrap_err().to_string();
         assert!(error.contains("event log was truncated"), "{error}");
     }
 
@@ -497,9 +590,9 @@ mod tests {
         let mut tail = EventTail::open(&log, 0).unwrap();
         let wait = client_beat();
         for _ in 0..EVENT_FRAME_BYTES / EVENT_BATCH_BYTES {
-            assert_eq!(tail.poll(&wait).unwrap(), (None, true));
+            assert_eq!(tail.poll(&wait, None).unwrap(), (None, true));
         }
-        let error = tail.poll(&wait).unwrap_err().to_string();
+        let error = tail.poll(&wait, None).unwrap_err().to_string();
         assert!(error.contains("event log row exceeds"), "{error}");
     }
 
@@ -516,6 +609,7 @@ mod tests {
             field: Some(field.into()),
             at_least,
             contains: contains.map(str::to_string),
+            equals: None,
         };
         assert!(matches(&beat, &wait("multiplier", Some(100.0), None)));
         assert!(!matches(&beat, &wait("multiplier", Some(1000.0), None)));
