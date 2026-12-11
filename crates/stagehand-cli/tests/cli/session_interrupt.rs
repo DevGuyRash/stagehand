@@ -230,6 +230,49 @@ fn a_signal_interrupts_a_scenario_waiting_for_time() {
     interrupted_step("wait_s=120", false);
 }
 
+fn a_late_send_is_refused(lab: &Lab, reason: &str) {
+    let mut late = OwnedChild::spawn(lab.cmd().args(["send", "--evidence", "ev", "--timeout", "1", "lab", "status"]));
+    let out = late.finish(Duration::from_secs(5));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stderr).trim(), format!("stagehand: the session has ended: {reason}"));
+    let control = fs::read_dir(lab.path("ev/control")).unwrap();
+    assert!(
+        !control.flatten().any(|entry| entry.path().extension().is_some_and(|ext| ext == "req" || ext == "reqtmp"))
+    );
+}
+
+#[test]
+fn lab_stop_answers_successfully_and_closes_the_session_for_late_senders() {
+    let lab = Lab::quick(20.0);
+    let mut run = boot(&lab, "session", true, "0", &[]);
+    let pid = owned_pid(&lab, SERVER);
+    seen(&lab, |row| row["kind"] == "session-ready");
+    let mut stop = OwnedChild::spawn(lab.cmd().args(["send", "--evidence", "ev", "--timeout", "5", "lab", "stop"]));
+    let ack = stop.finish(Duration::from_secs(8));
+    assert_eq!(ack.status.code(), Some(0), "{}", text(&ack.stderr));
+    assert_eq!(text(&ack.stdout).trim(), "ok stopping");
+    let closed_after_ack = fs::read_to_string(lab.path("ev/control/closed"));
+    let out = run.owner.finish(Duration::from_secs(8));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("session ending (stopped on request)"));
+    assert!(lab.path("ev/server-cache/fake-quit").exists());
+    assert!(all_gone(&[pid]));
+
+    a_late_send_is_refused(&lab, "stopped on request");
+    assert_eq!(closed_after_ack.unwrap(), "stopped on request");
+}
+
+#[test]
+fn a_finished_scenario_also_closes_its_control_directory() {
+    let lab = Lab::quick(20.0);
+    fs::write(lab.path("world.toml"), "name='finishes cleanly'\n[[step]]\nwait_s=0\n").unwrap();
+    let mut run = boot(&lab, "scenario", true, "0", &["world.toml"]);
+    let out = run.owner.finish(Duration::from_secs(8));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(report_of(&lab, "ev")["checks"][0]["status"], "PASSED");
+    a_late_send_is_refused(&lab, "owner finished");
+}
+
 #[test]
 fn a_running_session_still_exits_successfully_on_interrupt_and_answers_its_claimed_request() {
     let lab = Lab::quick(20.0);

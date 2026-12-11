@@ -1412,17 +1412,22 @@ impl Session {
         let control = self.dir.join("control");
         let project = machine::queue::this_project();
         let mut idle = self.idle.map(IdleWatch::new);
-        let ended = |why: String, stopped: bool| Ok(Served { why, stopped });
+        let ended = |owner: &Self, why: String, stopped: bool| {
+            if !stopped {
+                owner.note_closed(&why);
+            }
+            Ok(Served { why, stopped })
+        };
         loop {
             if guard::interrupted() {
-                return ended("interrupted".into(), false);
+                return ended(self, "interrupted".into(), false);
             }
             // A side's fatal line fails the session (an error, exit 1): what it ran is not what was asked for.
             if let Some((source, line)) = self.fatal() {
                 return Err(fatal_error(&source, &line));
             }
             if let Err(e) = self.check_alive() {
-                return ended(e.to_string(), false);
+                return ended(self, e.to_string(), false);
             }
             let requests = pending_requests(&control)?;
             // Idle only with nothing asked of it: a request already waiting is served first.
@@ -1440,7 +1445,7 @@ impl Session {
                     Ok(Some((why, releasing))) => {
                         self.log.emit("lab", "idle-stop", json!({ "reason": why, "idle_s": watch.idle.as_secs() }));
                         self.releasing = Some(releasing);
-                        return ended(why, true);
+                        return ended(self, why, true);
                     }
                     Ok(None) => {}
                     // Never stopped on a guess: the line could not be read this time.
@@ -1449,7 +1454,7 @@ impl Session {
             }
             for path in requests {
                 if guard::interrupted() {
-                    return ended("interrupted".into(), false);
+                    return ended(self, "interrupted".into(), false);
                 }
                 // Claimed before it is carried out: a sender that gives up waiting can then tell it was started.
                 let running = path.with_extension("run");
@@ -1461,8 +1466,10 @@ impl Session {
                 let (target, line) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
                 let answer = match (target, line) {
                     ("lab", "stop") => {
+                        let end = ended(self, "stopped on request".into(), false);
+                        // This command was already claimed, so its sender can still receive its answer.
                         write_answer(&path, true, "stopping");
-                        return ended("stopped on request".into(), false);
+                        return end;
                     }
                     ("lab", l) if l.starts_with("speed ") => match l[6..].trim().parse::<u64>() {
                         Ok(n) => self.speed(n).map(|a| (a.ok, a.result)),
@@ -1713,12 +1720,24 @@ fn stop_child(child: &mut Child, grace: Duration) {
     guard::end_group(child.id());
 }
 
+impl Session {
+    /// Say why the owner no longer takes requests. Only this owner publishes the marker: the first reason stays.
+    fn note_closed(&self, why: &str) {
+        let closed = self.dir.join("control/closed");
+        // Explicit exit, unlike yielding to an idle waiter, never waits for admission.
+        if !closed.exists()
+            && let Err(e) = crate::lua::write_whole(&closed, why)
+        {
+            self.log.emit("lab", "control-close-failed", json!({ "reason": why, "error": format!("{e:#}") }));
+        }
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let interrupted = guard::interrupted();
-        // Explicit cancellation never waits for admission; an already committed idle close keeps its reason.
-        if interrupted && self.releasing.is_none() {
-            let _ = crate::lua::write_whole(&self.dir.join("control/closed"), "interrupted");
+        if self.releasing.is_none() {
+            self.note_closed(if interrupted { "interrupted" } else { "owner finished" });
         }
         // An interrupted server still booting may not read its console. Signal it directly; a ready server still
         // gets its own quit so it can save the world before ending.
@@ -1759,8 +1778,7 @@ pub fn request(dir: &Path, target: &str, line: &str, timeout: Duration) -> Resul
     if !control.is_dir() {
         bail!("no session in {}", dir.display());
     }
-    // A session that has closed (it gave up its slot for idling) says why; a request it can no longer take is refused
-    // at once rather than left to time out.
+    // A session that has closed says why; a request it can no longer take is refused at once rather than left to time out.
     let closed = control.join("closed");
     let ended = || std::fs::read_to_string(&closed).ok().map(|why| format!("the session has ended: {}", why.trim()));
     if let Some(why) = ended() {
@@ -1790,7 +1808,7 @@ pub fn request(dir: &Path, target: &str, line: &str, timeout: Duration) -> Resul
             let v: Value = serde_json::from_str(&text)?;
             return Ok((v["ok"].as_bool().unwrap_or(false), v["result"].as_str().unwrap_or("").to_string()));
         }
-        // Cancellation can close outside admission, as can an older owner. Take back an unclaimed request in either case.
+        // An explicit exit or an older owner can close outside admission. Take back an unclaimed request then.
         if let Some(why) = ended()
             && std::fs::remove_file(&request).is_ok()
         {
