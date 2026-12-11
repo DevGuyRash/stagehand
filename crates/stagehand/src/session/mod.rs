@@ -1306,14 +1306,6 @@ impl Session {
         let project = machine::queue::this_project();
         let mut idle = self.idle.map(IdleWatch::new);
         let ended = |why: String, stopped: bool| Ok(Served { why, stopped });
-        let pending = |control: &Path| -> Result<Vec<PathBuf>> {
-            let mut requests: Vec<PathBuf> = std::fs::read_dir(control)?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|x| x == "req"))
-                .collect();
-            requests.sort();
-            Ok(requests)
-        };
         loop {
             if guard::interrupted() {
                 return ended("interrupted".into(), false);
@@ -1325,7 +1317,7 @@ impl Session {
             if let Err(e) = self.check_alive() {
                 return ended(e.to_string(), false);
             }
-            let requests = pending(&control)?;
+            let requests = pending_requests(&control)?;
             // Idle only with nothing asked of it: a request already waiting is served first.
             if requests.is_empty()
                 && let Some(watch) = idle.as_mut()
@@ -1334,16 +1326,11 @@ impl Session {
                 match machine::lock::wanted_by_another(&self.machine, &project, self.memory_gib()) {
                     Ok(Some((next, releasing))) => {
                         let why = idle_stop(watch.idle, &next);
-                        // Closed first, then looked at once more: a request that came before the close is served (and
-                        // the session stays), one sent after it is refused at once by its sender (`request`).
-                        let closed = control.join("closed");
-                        // A session that cannot say it is closing stays: a late request would wait for nothing.
-                        if std::fs::write(&closed, &why).is_ok() && pending(&control)?.is_empty() {
+                        if close_if_quiet(&control, &why)? {
                             self.log.emit("lab", "idle-stop", json!({ "reason": why, "idle_s": watch.idle.as_secs() }));
                             self.releasing = Some(releasing);
                             return ended(why, true);
                         }
-                        let _ = std::fs::remove_file(&closed);
                     }
                     Ok(None) => {}
                     // Never stopped on a guess: the line could not be read this time.
@@ -1429,6 +1416,26 @@ impl IdleWatch {
         }
         due
     }
+}
+
+fn pending_requests(control: &Path) -> Result<Vec<PathBuf>> {
+    let mut requests: Vec<PathBuf> = std::fs::read_dir(control)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "req"))
+        .collect();
+    requests.sort();
+    Ok(requests)
+}
+
+/// A sender may read the close marker as soon as it exists. Publish its reason whole, then check for an unclaimed
+/// request once more. If the marker could not be published, or a request won the race, stay open.
+fn close_if_quiet(control: &Path, why: &str) -> Result<bool> {
+    let closed = control.join("closed");
+    if crate::lua::write_whole(&closed, why).is_ok() && pending_requests(control)?.is_empty() {
+        return Ok(true);
+    }
+    let _ = std::fs::remove_file(&closed);
+    Ok(false)
 }
 
 /// Why a session quiet for `idle` gives up its slot to `next`.
@@ -1726,6 +1733,30 @@ mod tests {
         assert_eq!(span(120), "2 min");
         assert_eq!(span(1800), "30 min");
         assert_eq!(span(1830), "30 min 30 s");
+    }
+
+    #[test]
+    fn an_idle_close_replaces_the_reason_whole_and_keeps_a_request_that_won_the_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("control");
+        std::fs::create_dir(&control).unwrap();
+        let closed = control.join("closed");
+        // Keep a second name for the old file. Writing in place would change it too, without a timing race in the test.
+        let previous = dir.path().join("previous");
+        std::fs::write(&previous, "previous reason").unwrap();
+        std::fs::hard_link(&previous, &closed).unwrap();
+        let why = "idle: another project is waiting";
+        assert!(close_if_quiet(&control, why).unwrap());
+        assert_eq!(std::fs::read_to_string(&previous).unwrap(), "previous reason");
+        let err = request(dir.path(), "server", "ping", Duration::from_secs(1)).unwrap_err();
+        assert_eq!(err.to_string(), format!("the session has ended: {why}"));
+
+        std::fs::remove_file(&closed).unwrap();
+        let waiting = control.join("already-here.req");
+        std::fs::write(&waiting, "server ping").unwrap();
+        assert!(!close_if_quiet(&control, why).unwrap());
+        assert!(!closed.exists());
+        assert_eq!(std::fs::read_to_string(&waiting).unwrap(), "server ping");
     }
 
     #[test]
