@@ -71,7 +71,15 @@ fn jvm_evidence_paths_cannot_alias_through_lossy_unicode() {
     );
 
     let existing_bad = root.join(OsString::from_vec(b"existing-\xfc".to_vec()));
-    fs::create_dir(&existing_bad).unwrap();
+    // APFS rejects the invalid name itself. No alias can reach such a directory there.
+    if let Err(error) = fs::create_dir(&existing_bad) {
+        assert_eq!(error.raw_os_error(), Some(libc::EILSEQ));
+        for path in [a, b] {
+            assert!(Evidence::new(&path).is_err());
+            assert!(!path.exists());
+        }
+        return;
+    }
     let utf8_link = root.join("utf8-link");
     symlink(&existing_bad, &utf8_link).unwrap();
     for path in [a, b, utf8_link.join("deep/evidence"), root.join("never-created/../utf8-link/deep/evidence")] {
@@ -96,7 +104,15 @@ fn jvm_evidence_accepts_valid_unicode_and_resolved_utf8_aliases() {
     let good = root.join("世界 � and spaces");
     fs::create_dir(&good).unwrap();
     let alias = root.join(OsString::from_vec(b"raw-alias-\xff".to_vec()));
-    symlink(&good, &alias).unwrap();
+    let alias = match symlink(&good, &alias) {
+        Ok(()) => alias,
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+            let alias = root.join("alias-世界");
+            symlink(&good, &alias).unwrap();
+            alias
+        }
+        Err(error) => panic!("creating the evidence alias: {error}"),
+    };
     let mut evidence = Evidence::new(&alias.join("new/run")).unwrap();
     assert_eq!(evidence.claim().unwrap(), good.join("new/run"));
     assert!(good.join("new/run").is_dir());
