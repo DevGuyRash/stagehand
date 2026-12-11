@@ -1092,8 +1092,7 @@ fn the_log_is_read_by_kind_and_source() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn a_client_agent_refusal_before_the_console_is_fatal_without_retry() {
+fn try_fake_client(name: &str, script: &str, attempts: &str) -> (Lab, Output) {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -1114,28 +1113,57 @@ fn a_client_agent_refusal_before_the_console_is_fatal_without_retry() {
     let game = fake_game(&lab.path("game"));
     fs::write(lab.path("scenario.toml"), "name = 'early agent'\n[[step]]\nsend = 'client0 ping'\n").unwrap();
 
+    executable(&game.join("jre64/bin/java"), script);
+    let out = lab
+        .cmd()
+        .env("HOME", &home)
+        .env("PATH", &bin)
+        .args([
+            "scenario",
+            "scenario.toml",
+            "--single-player",
+            "--no-wait",
+            "--attempts",
+            attempts,
+            "--client-heap",
+            "1024",
+            "--game",
+        ])
+        .arg(&game)
+        .args(["--evidence", name])
+        .output()
+        .unwrap();
+    (lab, out)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_log_preserves_both_jvm_streams_in_order() {
+    let (lab, out) = try_fake_client(
+        "interleaved",
+        r#"#!/bin/sh
+printf '%s\n' 'OUT: before'
+printf '%s\n' 'ERR: EARLY!' >&2
+printf '%s\n' 'OUT: after!'
+printf '%s\n' 'ERR: later!' >&2
+exit 86
+"#,
+        "1",
+    );
+    assert_eq!(out.status.code(), Some(75), "{}", text(&out.stderr));
+    let log = std::fs::read_to_string(lab.path("interleaved.failed-1/client0.log")).unwrap();
+    assert_eq!(log, "OUT: before\nERR: EARLY!\nOUT: after!\nERR: later!\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_agent_refusal_before_the_console_is_fatal_without_retry() {
+    use std::fs;
+
     let refusal = "STAGEHAND agent refused zombie/Lua/LuaManager: synthetic incompatible engine";
     for (name, line, code, attempts) in [("refused", refusal, 1, 1), ("generic", "synthetic generic JVM exit", 75, 2)] {
-        executable(&game.join("jre64/bin/java"), &format!("#!/bin/sh\nprintf '%s\\n' '{line}'\nexit 86\n"));
-        let out = lab
-            .cmd()
-            .env("HOME", &home)
-            .env("PATH", &bin)
-            .args([
-                "scenario",
-                "scenario.toml",
-                "--single-player",
-                "--no-wait",
-                "--attempts",
-                "2",
-                "--client-heap",
-                "1024",
-                "--game",
-            ])
-            .arg(&game)
-            .args(["--evidence", name])
-            .output()
-            .unwrap();
+        let script = format!("#!/bin/sh\nprintf '%s\\n' '{line}'\nexit 86\n");
+        let (lab, out) = try_fake_client(name, &script, "2");
         let stderr = text(&out.stderr);
         assert_eq!(out.status.code(), Some(code), "{stderr}");
         let report = report_of(&lab, name);

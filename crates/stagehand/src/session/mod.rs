@@ -1057,10 +1057,11 @@ impl Session {
                 java.arg("-debug");
             }
             let (mut command, enforcement) = guard::prepare(&java, &limits);
-            command
-                .stdin(Stdio::null())
-                .stdout(File::create(dir.join(format!("{source}.log")))?)
-                .stderr(Stdio::from(File::options().append(true).open(dir.join(format!("{source}.log")))?));
+            // As for the server, both streams must append so a later write cannot overwrite an earlier one.
+            let client_log = dir.join(format!("{source}.log"));
+            File::create(&client_log)?;
+            let appending = || File::options().append(true).open(&client_log);
+            command.stdin(Stdio::null()).stdout(appending()?).stderr(Stdio::from(appending()?));
             Interrupted::check()?;
             let client = command.spawn().context("start a client")?;
             session.groups.lock().expect("lock").push((client.id(), guard::start_time(client.id())));
@@ -1071,8 +1072,7 @@ impl Session {
             );
             session.others.push((source.clone(), client));
             let (log, state, done) = (session.log.clone(), session.state.clone(), session.done.clone());
-            let (console, full, out) =
-                (cache.join("console.txt"), dir.join(format!("{source}-full.log")), dir.join(format!("{source}.log")));
+            let (console, full, out) = (cache.join("console.txt"), dir.join(format!("{source}-full.log")), client_log);
             let thread_source = source.clone();
             session
                 .threads
