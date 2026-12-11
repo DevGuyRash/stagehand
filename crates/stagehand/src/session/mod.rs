@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use events::{EventLog, Said, fields};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -1323,14 +1323,17 @@ impl Session {
                 && let Some(watch) = idle.as_mut()
                 && watch.due(Instant::now())
             {
-                match machine::lock::wanted_by_another(&self.machine, &project, self.memory_gib()) {
-                    Ok(Some((next, releasing))) => {
+                let close =
+                    machine::lock::wanted_by_another(&self.machine, &project, self.memory_gib()).and_then(|wanted| {
+                        let Some((next, releasing)) = wanted else { return Ok(None) };
                         let why = idle_stop(watch.idle, &next);
-                        if close_if_quiet(&control, &why)? {
-                            self.log.emit("lab", "idle-stop", json!({ "reason": why, "idle_s": watch.idle.as_secs() }));
-                            self.releasing = Some(releasing);
-                            return ended(why, true);
-                        }
+                        Ok(close_if_quiet(&control, &why)?.then_some((why, releasing)))
+                    });
+                match close {
+                    Ok(Some((why, releasing))) => {
+                        self.log.emit("lab", "idle-stop", json!({ "reason": why, "idle_s": watch.idle.as_secs() }));
+                        self.releasing = Some(releasing);
+                        return ended(why, true);
                     }
                     Ok(None) => {}
                     // Never stopped on a guess: the line could not be read this time.
@@ -1427,15 +1430,42 @@ fn pending_requests(control: &Path) -> Result<Vec<PathBuf>> {
     Ok(requests)
 }
 
-/// A sender may read the close marker as soon as it exists. Publish its reason whole, then check for an unclaimed
-/// request once more. If the marker could not be published, or a request won the race, stay open.
-fn close_if_quiet(control: &Path, why: &str) -> Result<bool> {
-    let closed = control.join("closed");
-    if crate::lua::write_whole(&closed, why).is_ok() && pending_requests(control)?.is_empty() {
-        return Ok(true);
+/// How long a sender tries to hand a request to an owner; its wait for an answer starts once it is sent.
+const REQUEST_ADMISSION_WAIT: Duration = Duration::from_secs(2);
+
+/// Both sides use this one lock to admit a request or close the session. Keep the lock file in place: dropping the
+/// returned handle lets the next process in, even if this one died.
+fn control_admission(control: &Path, within: Duration) -> Result<Option<File>> {
+    let path = control.join("admission.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let until = Instant::now() + within;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e).with_context(|| format!("lock {}", path.display())),
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(left.min(Duration::from_millis(20)));
     }
-    let _ = std::fs::remove_file(&closed);
-    Ok(false)
+}
+
+/// Publish a close reason only while holding the admission lock and with no waiting request.
+fn close_if_quiet(control: &Path, why: &str) -> Result<bool> {
+    let Some(_admission) = control_admission(control, Duration::ZERO)? else { return Ok(false) };
+    if !pending_requests(control)?.is_empty() {
+        return Ok(false);
+    }
+    crate::lua::write_whole(&control.join("closed"), why)?;
+    Ok(true)
 }
 
 /// Why a session quiet for `idle` gives up its slot to `next`.
@@ -1616,9 +1646,20 @@ pub fn request(dir: &Path, target: &str, line: &str, timeout: Duration) -> Resul
     }
     let name = format!("{:020}-{}", events::now_ms(), std::process::id());
     let tmp = control.join(format!("{name}.reqtmp"));
-    std::fs::write(&tmp, format!("{target} {line}"))?;
     let request = control.join(format!("{name}.req"));
-    std::fs::rename(&tmp, &request)?;
+    let sent = (|| {
+        std::fs::write(&tmp, format!("{target} {line}"))?;
+        let admission = control_admission(&control, timeout.min(REQUEST_ADMISSION_WAIT))?;
+        if let Some(why) = ended() {
+            bail!("{why}");
+        }
+        let _admission = admission.context("the session's request admission is busy; the request was not sent")?;
+        std::fs::rename(&tmp, &request).context("publish the session request")
+    })();
+    if let Err(e) = sent {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     let answer = control.join(format!("{name}.res"));
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -1627,7 +1668,7 @@ pub fn request(dir: &Path, target: &str, line: &str, timeout: Duration) -> Resul
             let v: Value = serde_json::from_str(&text)?;
             return Ok((v["ok"].as_bool().unwrap_or(false), v["result"].as_str().unwrap_or("").to_string()));
         }
-        // Closed while it waited unclaimed: taken back and refused (claimed, it is answered).
+        // An older owner can close without the admission lock. Still take back an unclaimed request in that case.
         if let Some(why) = ended()
             && std::fs::remove_file(&request).is_ok()
         {
@@ -1752,11 +1793,18 @@ mod tests {
         assert_eq!(err.to_string(), format!("the session has ended: {why}"));
 
         std::fs::remove_file(&closed).unwrap();
+        let admission = control_admission(&control, Duration::ZERO).unwrap().unwrap();
+        // The sender has the admission lock but has not published its request. The session must not say it closed.
+        assert!(!close_if_quiet(&control, why).unwrap());
+        assert!(!closed.exists());
         let waiting = control.join("already-here.req");
         std::fs::write(&waiting, "server ping").unwrap();
+        drop(admission);
         assert!(!close_if_quiet(&control, why).unwrap());
         assert!(!closed.exists());
         assert_eq!(std::fs::read_to_string(&waiting).unwrap(), "server ping");
+        std::fs::remove_file(&waiting).unwrap();
+        assert!(close_if_quiet(&control, why).unwrap(), "the remaining lock file holds no one up");
     }
 
     #[test]
