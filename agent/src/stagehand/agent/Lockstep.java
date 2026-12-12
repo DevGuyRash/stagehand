@@ -74,7 +74,7 @@ public final class Lockstep {
                 long step = lastStep;
                 unchanged = step == seen ? unchanged + 1 : 0;
                 seen = step;
-                if (unchanged >= STALL_NANOS / 250_000_000L && System.nanoTime() - step > STALL_NANOS) {
+                if (mayRelease() && unchanged >= STALL_NANOS / 250_000_000L && System.nanoTime() - step > STALL_NANOS) {
                     stalledStep = step;
                     giveWakes(true);
                 }
@@ -90,8 +90,14 @@ public final class Lockstep {
         return WORKERS.computeIfAbsent(Thread.currentThread(), Worker::new);
     }
 
+    // Before play, loading can need a worker while no frames are running. Once a strict scenario
+    // starts, only the next frame may release it. The owner bounds stalled starts, steps and shutdown.
+    private static boolean mayRelease() {
+        return !REQUIRE_LOCKSTEP || !observing;
+    }
+
     private static boolean stalled() {
-        return lastStep == stalledStep;
+        return mayRelease() && lastStep == stalledStep;
     }
 
     private static void busy(Worker w) {
@@ -225,7 +231,7 @@ public final class Lockstep {
     private static void giveWakes(boolean stalled) {
         List<Object> wakes;
         synchronized (LOCK) {
-            if (WAKES.isEmpty()) return;
+            if (WAKES.isEmpty() || (stalled && !mayRelease())) return;
             if (stalled) reportEscape();
             wakes = new ArrayList<>(WAKES);
             WAKES.clear();

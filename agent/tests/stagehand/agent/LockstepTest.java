@@ -10,6 +10,27 @@ public final class LockstepTest {
     public static void main(String[] args) throws InterruptedException {
         Clock.configure(true, 0);
         Clock.frame();
+        Lockstep.observe();
+        var released = new CountDownLatch(1);
+        Thread sleeper = new Thread(() -> {
+            try {
+                Lockstep.sleep(1);
+                released.countDown();
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+        }, "sleeping worker");
+        sleeper.setDaemon(true);
+        sleeper.start();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (sleeper.getState() != Thread.State.TIMED_WAITING) {
+            if (System.nanoTime() > deadline) throw new AssertionError("worker never slept");
+            Thread.sleep(1);
+        }
+        if (released.await(4, TimeUnit.SECONDS)) throw new AssertionError("wall time released a fixed worker");
+        Clock.frame();
+        if (released.getCount() != 0) throw new AssertionError("the next frame did not wake the worker");
+
         var working = new CountDownLatch(1);
         var done = new CountDownLatch(1);
         Thread worker = new Thread(() -> {
