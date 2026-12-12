@@ -142,7 +142,9 @@ fn strict_scenario_reports_an_archive_gap_as_failure_not_a_skipped_round() {
     fs::write(lab.path("case.toml"), "name='strict'\n[[step]]\nwait_s=0\n").unwrap();
     let client = FAKE_JAVA.replace(
         "exec /bin/sleep 20",
-        r#"printf 'STAGEHAND agent clock=fixed step_ns=16666666 rate=1.0\n'
+        r#"case " $* " in *" -Dstagehand.requireLockstep=true "*) ;; *) exit 91 ;; esac
+printf 'STAGEHAND agent clock=fixed step_ns=16666666 rate=1.0\n'
+printf 'STAGEHAND agent lockstep: World Streamer still at work after 5000 ms; waiting for it\n'
 cmd="$cache/Lua/stagehand-cmd.txt"
 while [ ! -s "$cmd" ]; do /bin/sleep 0.02; done
 read -r seq verb < "$cmd"

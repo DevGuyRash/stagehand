@@ -151,6 +151,8 @@ pub struct Spec {
     /// How the game's frames take their step of game time. A fixed tick needs a single-player session: in
     /// multiplayer the server owns the clock.
     pub tick: Tick,
+    /// Keep waiting at a fixed frame boundary when an active worker exceeds the warning interval.
+    pub require_lockstep: bool,
     /// Permit only the pinned stock single-player world-clock pilot.
     pub clock_pilot: bool,
     /// Load the lab's observation bridge only on an empty server.
@@ -216,6 +218,7 @@ impl Default for Spec {
             osmesa_witness: None,
             screenshots: false,
             tick: Tick::Wall,
+            require_lockstep: false,
             clock_pilot: false,
             director: false,
             dice: None,
@@ -246,6 +249,9 @@ impl Spec {
     /// single-player game (in multiplayer the server owns the clock, and clients follow it).
     pub fn check(&self) -> Result<()> {
         self.roster.validate(self.clients)?;
+        if self.require_lockstep && (!self.single_player || self.tick == Tick::Wall) {
+            bail!("--require-lockstep needs --single-player and a fixed --tick (1, max, or a numeric rate)");
+        }
         if self.director && (self.clients != 0 || self.single_player) {
             bail!("--director requires a dedicated server with --clients 0");
         }
@@ -1288,7 +1294,8 @@ impl Session {
             "session-start",
             json!({ "clients": spec.clients, "mods": spec.mods, "seed": spec.seed, "window": [spec.window.0, spec.window.1],
                     "single_player": spec.single_player, "display": spec.has_client_display(), "tick": spec.tick.to_string(),
-                    "director": spec.director, "dice": spec.uses_agent().then(|| spec.dice_seed().to_string()) }),
+                    "director": spec.director, "require_lockstep": spec.require_lockstep,
+                    "dice": spec.uses_agent().then(|| spec.dice_seed().to_string()) }),
         );
         if let Some(warning) = spec.clock_warning() {
             log.emit("lab", "clock-limit", json!({ "intra_frame_time": false, "detail": warning }));
@@ -1539,6 +1546,9 @@ impl Session {
             .arg(private_tmp(&cache)?)
             .arg(gc_log_option(&dir.join(format!("{source}-gc.log")))?);
             if let Some(jar) = &agent_jar {
+                if spec.require_lockstep {
+                    java.arg("-Dstagehand.requireLockstep=true");
+                }
                 // The agent's jar joins the class path, so its no-display main class is found too.
                 let display = if spec.no_display { ",display=none" } else { "" };
                 java.arg(format!(

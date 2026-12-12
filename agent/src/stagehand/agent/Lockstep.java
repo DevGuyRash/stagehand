@@ -18,8 +18,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * is held to the next frame, so work it hands over mid-frame is done between frames. {@link #step} is the frame's edge.
  */
 public final class Lockstep {
-    /** How long the game thread waits for a worker before it says so and goes on. */
+    /** How long the game thread waits for a worker before it reports the delay. */
     static final long PATIENCE_NANOS = 5_000_000_000L;
+    private static final boolean REQUIRE_LOCKSTEP = Boolean.getBoolean("stagehand.requireLockstep");
     /** How long the game's clock may stand still (the game is ending, or one frame is that long) before workers go on. */
     static final long STALL_NANOS = 2_000_000_000L;
 
@@ -254,7 +255,7 @@ public final class Lockstep {
                 for (Worker w : WORKERS.values()) {
                     if (!w.thread.isAlive()) {
                         WORKERS.remove(w.thread);
-                    } else if (!(w.idle && w.wakeAt > now) && !w.warned) {
+                    } else if (!(w.idle && w.wakeAt > now) && (REQUIRE_LOCKSTEP || !w.warned)) {
                         waiting = w;
                         break;
                     }
@@ -264,12 +265,12 @@ public final class Lockstep {
                 // Waiting here is the game at work, not a game that has stopped: workers keep to game time meanwhile.
                 lastStep = wall;
                 if (waiting.waitedSince == 0) waiting.waitedSince = wall;
-                if (wall - waiting.waitedSince > PATIENCE_NANOS) {
-                    // Not waited for again until it next sets to work (busy() clears the mark).
+                if (!waiting.warned && wall - waiting.waitedSince > PATIENCE_NANOS) {
                     waiting.warned = true;
                     Agent.say("lockstep: " + waiting.thread.getName() + " still at work after "
-                        + PATIENCE_NANOS / 1_000_000L + " ms; the frame goes on without it");
-                    continue;
+                        + PATIENCE_NANOS / 1_000_000L + " ms"
+                        + (REQUIRE_LOCKSTEP ? "; waiting for it" : "; the frame goes on without it"));
+                    if (!REQUIRE_LOCKSTEP) continue;
                 }
                 try {
                     LOCK.wait(50);

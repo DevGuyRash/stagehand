@@ -199,7 +199,7 @@ enum Cmd {
     Scenario {
         #[command(flatten)]
         session: SessionArgs,
-        /// Require a fixed tick and fail if the finished client's logs record a worker bypass.
+        /// Wait for busy workers on fixed frames and reject a recorded worker bypass.
         #[arg(long)]
         require_lockstep: bool,
         /// Repeat the complete suite in this many fresh sessions, and report end-to-end throughput.
@@ -472,7 +472,7 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Session { session, screenshots } => {
-            let mut spec = session_spec(&session, &[], None)?;
+            let mut spec = session_spec(&session, &[], None, false)?;
             spec.screenshots = screenshots;
             spec.check()?;
             let mut evidence = stagehand::session::Evidence::for_mods(&session.evidence, &spec.mods)?;
@@ -1030,6 +1030,7 @@ fn session_spec(
     a: &SessionArgs,
     scenarios: &[stagehand::scenario::Scenario],
     reset: Option<&stagehand::scenario::Scenario>,
+    require_lockstep: bool,
 ) -> Result<stagehand::session::Spec> {
     let (w, h) = a.window.split_once('x').ok_or_else(|| anyhow::anyhow!("--window is WIDTHxHEIGHT"))?;
     let mut server_ini = Vec::new();
@@ -1084,6 +1085,7 @@ fn session_spec(
         no_display: a.no_display,
         osmesa_witness: a.osmesa_witness.clone(),
         tick: a.tick,
+        require_lockstep,
         clock_pilot: a.clock_pilot,
         director: a.director,
         dice: a.dice,
@@ -1159,11 +1161,7 @@ fn scenario_spec(
     require_lockstep: bool,
     reset: Option<&stagehand::scenario::Scenario>,
 ) -> Result<stagehand::session::Spec> {
-    let spec = session_spec(a, scenarios, reset)?;
-    anyhow::ensure!(
-        !require_lockstep || (spec.single_player && spec.tick != stagehand::session::Tick::Wall),
-        "--require-lockstep needs --single-player and a fixed --tick (1, max, or a numeric rate)"
-    );
+    let spec = session_spec(a, scenarios, reset, require_lockstep)?;
     for scenario in reset.into_iter().chain(scenarios) {
         scenario.check_clients(spec.clients)?;
     }
