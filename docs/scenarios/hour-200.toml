@@ -1,0 +1,7 @@
+name = "Measure one hour at day compression 200"
+
+[[step]]
+send = "client0 growing-hour 200"
+expect_exact = "hour measured"
+then_event = { kind = "growing-hour", field = "growth", equals = 1 }
+timeout_s = 350

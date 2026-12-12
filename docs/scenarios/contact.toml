@@ -1,0 +1,61 @@
+name = "First zombie injury"
+
+[[step]]
+send = "client0 clear all"
+
+[[step]]
+send = "client0 dice 7"
+expect = "seed=7"
+
+[[step]]
+send = '''client0 lua
+local S = Stagehand
+S.register("contact", function()
+    local p, c = assert(getSpecificPlayer(0)), assert(S.fixedClock())
+    local body, t = p:getBodyDamage(), getGameTime()
+    local health = body:getOverallBodyHealth()
+    assert(not p:isDead() and health == 100 and not p:isAsleep())
+    local list = addZombiesInOutfit(11705, 6901, 0, 1, nil, 50)
+    assert(list and list:size() == 1, "no attacker")
+    local z = list:get(0)
+    z:doFakeShambler(3)
+    z:setTarget(p)
+    z:spotted(p, true)
+    local start = IsoUtils.DistanceTo(z:getX(), z:getY(), p:getX(), p:getY())
+    assert(start > 4)
+    local seq, frame, wall, first = S.current, c.frames(), c.wallSeconds(), t:getWorldAgeHours()
+    local ticks, peak, near = 0, 0, start
+    local function measure()
+        ticks = ticks + 1
+        local frames = c.frames() - frame
+        peak = math.max(peak, t:getPhysicsSecondsSinceLastUpdate())
+        near = math.min(near, IsoUtils.DistanceTo(z:getX(), z:getY(), p:getX(), p:getY()))
+        assert(peak <= 0.016668 and math.abs(frames - ticks) <= 1, "lost simulation steps")
+        assert(frames <= 3000 and not z:isDead(), "no contact within 50 simulated seconds")
+        local damage = health - body:getOverallBodyHealth()
+        if damage <= 0 then return end
+        assert(near < 1.5 and getCell():getZombieList():contains(z), "unattributed injury")
+        local elapsed = c.wallSeconds() - wall
+        S.observation("contact-result", p, { damage = damage, wall_s = elapsed, frames = frames,
+            updates = ticks, nearest = near, start = start, physics_max = peak,
+            world_s = (t:getWorldAgeHours() - first) * 3600, achieved = frames * c.step() / elapsed }, seq)
+        return "injury observed"
+    end
+    local function sample()
+        local ok, result = pcall(measure)
+        if ok and not result then return end
+        Events.OnTick.Remove(sample)
+        S.answer(seq, ok, "contact", result)
+    end
+    Events.OnTick.Add(sample)
+    return S.LATER
+end)
+return "registered"
+'''
+expect_exact = "registered"
+
+[[step]]
+send = "client0 contact"
+expect_exact = "injury observed"
+then_event = { kind = "contact-result", field = "frames", at_least = 2 }
+timeout_s = 75

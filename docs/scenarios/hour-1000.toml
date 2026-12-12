@@ -1,0 +1,7 @@
+name = "Target 1000 world seconds per wall second at a paced tick"
+
+[[step]]
+send = "client0 growing-hour 62.5"
+expect_exact = "hour measured"
+then_event = { kind = "growing-hour", field = "growth", equals = 1 }
+timeout_s = 350
