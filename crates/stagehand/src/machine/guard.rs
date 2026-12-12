@@ -315,10 +315,20 @@ pub fn process_is_live(pid: u32, start: u64) -> bool {
 /// The processor time `pid` and the children it waited for have used so far, in clock ticks (Linux: fields 14 to 17
 /// of `/proc/<pid>/stat`): what tells a slow process from a stuck one.
 pub fn cpu_ticks(pid: u32) -> Option<u64> {
+    read_cpu_ticks(pid, 4)
+}
+
+/// Only time charged to this process. A waited child's lifetime must not land in one polling interval.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_cpu_ticks(pid: u32) -> Option<u64> {
+    read_cpu_ticks(pid, 2)
+}
+
+fn read_cpu_ticks(pid: u32, count: usize) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
     // (After the name: state is field 3, so fields 14 to 17 are at 11 to 14.)
-    fields.get(11..15)?.iter().map(|v| v.parse::<u64>().ok()).sum()
+    fields.get(11..11 + count)?.iter().map(|v| v.parse::<u64>().ok()).sum()
 }
 
 /// End what is left of the process group `pid` led, just after its leader ended: asked to end, then killed.

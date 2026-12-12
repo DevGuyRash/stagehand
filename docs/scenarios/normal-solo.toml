@@ -1,0 +1,49 @@
+# One stock, ordinary-speed disposable game. This does not request a reset, movement or an item.
+# No benchmark result is implied by a pass. A controller must independently check the complete archive.
+name = "stock-wall-clock-acceptance"
+summary = "The actual resident survivor and advancing game world in one no-display single-player session."
+
+[[step]]
+name = "Alive in the resident world, not merely on a loading screen"
+send = '''
+client0 lua
+assert(not isClient() and not isServer(), "expected solo")
+assert(Stagehand and Stagehand.fixedClock and not Stagehand.fixedClock(), "expected wall clock")
+assert(StagehandStockWitness == nil, "not a fresh scenario")
+local p = assert(getSpecificPlayer(0), "no survivor")
+local sq = assert(p:getCurrentSquare(), "not resident")
+assert(not p:isDead() and p:getBodyDamage():getOverallBodyHealth() > 0, "not alive")
+assert(getCell():getGridSquare(sq:getX(), sq:getY(), sq:getZ()) == sq and sq:getMovingObjects():contains(p),
+    "not present in native world")
+local age = getGameTime():getWorldAgeHours()
+assert(age >= 0 and age < math.huge, "invalid age")
+StagehandStockWitness = { survivor = p, age = age }
+return "resident survivor on wall clock"
+'''
+expect_exact = "resident survivor on wall clock"
+timeout_s = 20
+
+[[step]]
+name = "Measure game world and physics updates without changing speed"
+send = "client0 clock-sample 3000"
+expect = "wall_clock=engine-timestamp "
+timeout_s = 15
+
+[[step]]
+name = "Same survivor after actual world advancement"
+send = '''
+client0 lua
+local first = assert(StagehandStockWitness, "lost initial observation")
+StagehandStockWitness = nil
+local p = assert(getSpecificPlayer(0), "lost survivor")
+assert(not isClient() and not isServer() and not Stagehand.fixedClock(), "session changed")
+assert(p == first.survivor and not p:isDead() and p:getBodyDamage():getOverallBodyHealth() > 0, "survivor changed")
+local sq = assert(p:getCurrentSquare(), "no longer resident")
+assert(getCell():getGridSquare(sq:getX(), sq:getY(), sq:getZ()) == sq and sq:getMovingObjects():contains(p),
+    "not present in native world")
+local age = getGameTime():getWorldAgeHours()
+assert(age > first.age and age < math.huge, "world not advancing")
+return "same living survivor in advancing world"
+'''
+expect_exact = "same living survivor in advancing world"
+timeout_s = 20

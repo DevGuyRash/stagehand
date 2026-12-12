@@ -301,6 +301,28 @@ time.sleep(12)
         let rows = fs::read_to_string(lab.path("cap/events.jsonl"))
             .or_else(|_| fs::read_to_string(lab.path("cap.failed-1/events.jsonl")))
             .unwrap_or_else(|error| panic!("{error}: {}", text(&out.stderr)));
+        if expected_exit == 0 {
+            let events: Vec<Value> = rows.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            for index in 0..clients {
+                let client = format!("client{index}");
+                let spawn = events.iter().find(|e| e["kind"] == "spawn" && e["what"] == client).unwrap();
+                let samples: Vec<_> =
+                    events.iter().filter(|e| e["kind"] == "process-sample" && e["pid"] == spawn["pid"]).collect();
+                let first = samples.first().expect("client resource observations");
+                assert!(first["start"].is_u64() && first["interval_s"].is_null() && first["cpu_s"].is_null());
+                assert!(
+                    samples.iter().skip(1).any(|sample| {
+                        let rss = sample["rss_kib"].as_u64().unwrap();
+                        sample["start"] == first["start"]
+                            && rss >= 32 * 1024
+                            && sample["peak_rss_kib"].as_u64().unwrap() >= rss
+                            && sample["interval_s"].as_f64().unwrap() > 0.0
+                            && sample["cpu_s"].as_f64().unwrap() >= 0.0
+                    }),
+                    "{client}: {samples:?}"
+                );
+            }
+        }
         assert_eq!(
             rows.lines().any(|line| {
                 let row: Value = serde_json::from_str(line).unwrap();
