@@ -403,6 +403,9 @@ struct SessionArgs {
     /// Permit the temporary experimental world-clock pilot in a stock no-display solo at --tick 1.
     #[arg(long)]
     clock_pilot: bool,
+    /// Enable playerless map streaming and actor controls on an empty dedicated server (--clients 0).
+    #[arg(long)]
+    director: bool,
     /// The world's generation seed.
     #[arg(long, default_value = "stagehand")]
     seed: String,
@@ -1082,6 +1085,7 @@ fn session_spec(
         osmesa_witness: a.osmesa_witness.clone(),
         tick: a.tick,
         clock_pilot: a.clock_pilot,
+        director: a.director,
         dice: a.dice,
         ..Default::default()
     };

@@ -27,6 +27,20 @@ public final class Lockstep {
     private static final Map<Thread, Worker> WORKERS = new ConcurrentHashMap<>();
     private static final List<Object> WAKES = new ArrayList<>();
     private static volatile long lastStep = System.nanoTime();
+    private static volatile long stalledStep;
+    private static volatile boolean observing;
+    private static final java.util.concurrent.atomic.AtomicBoolean escaped = new java.util.concurrent.atomic.AtomicBoolean();
+
+    static boolean observe() {
+        observing = true;
+        return true;
+    }
+
+    private static void reportEscape() {
+        if (observing && escaped.compareAndSet(false, true)) {
+            Agent.say("lockstep: worker released during a stalled game clock");
+        }
+    }
 
     private static final class Worker {
         final Thread thread;
@@ -46,13 +60,23 @@ public final class Lockstep {
         // Wakes held for the next frame are given at once when frames stop coming (the game is ending and waits for
         // its workers to see their stop flags).
         Thread flusher = new Thread(() -> {
+            long seen = lastStep;
+            int unchanged = 0;
             while (true) {
                 try {
                     Thread.sleep(250);
                 } catch (InterruptedException e) {
                     return;
                 }
-                if (stalled()) giveWakes();
+                // A stop-the-world collection also stops this thread. Elapsed wall time alone would release
+                // workers on the first poll after GC, before the game thread had a chance to resume.
+                long step = lastStep;
+                unchanged = step == seen ? unchanged + 1 : 0;
+                seen = step;
+                if (unchanged >= STALL_NANOS / 250_000_000L && System.nanoTime() - step > STALL_NANOS) {
+                    stalledStep = step;
+                    giveWakes(true);
+                }
             }
         }, "stagehand-lockstep");
         flusher.setDaemon(true);
@@ -66,7 +90,7 @@ public final class Lockstep {
     }
 
     private static boolean stalled() {
-        return System.nanoTime() - lastStep > STALL_NANOS;
+        return lastStep == stalledStep;
     }
 
     private static void busy(Worker w) {
@@ -82,7 +106,13 @@ public final class Lockstep {
             w.wakeAt = target;
             LOCK.notifyAll();
             try {
-                while (Clock.fixed() && Clock.nanoTime() < target && !stalled()) LOCK.wait(100);
+                while (Clock.fixed() && Clock.nanoTime() < target) {
+                    if (stalled()) {
+                        reportEscape();
+                        break;
+                    }
+                    LOCK.wait(100);
+                }
             } finally {
                 busy(w);
             }
@@ -182,6 +212,7 @@ public final class Lockstep {
     /** Stands in for the game's notify of a worker waiting on o (the caller holds o's lock): given at the next frame. */
     public static void wake(Object o) {
         if (!Clock.fixed() || stalled()) {
+            if (Clock.fixed()) reportEscape();
             o.notify();
             return;
         }
@@ -190,10 +221,11 @@ public final class Lockstep {
         }
     }
 
-    private static void giveWakes() {
+    private static void giveWakes(boolean stalled) {
         List<Object> wakes;
         synchronized (LOCK) {
             if (WAKES.isEmpty()) return;
+            if (stalled) reportEscape();
             wakes = new ArrayList<>(WAKES);
             WAKES.clear();
         }
@@ -212,7 +244,7 @@ public final class Lockstep {
     /** The frame's edge, on the game thread once its clock has moved: due workers run, and every one finishes first. */
     static void step() {
         lastStep = System.nanoTime();
-        giveWakes();
+        giveWakes(false);
         long now = Clock.nanoTime();
         synchronized (LOCK) {
             for (Worker w : WORKERS.values()) w.waitedSince = 0;

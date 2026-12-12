@@ -3099,6 +3099,7 @@ fn a_fixed_tick_and_a_single_player_game_are_refused_where_they_cannot_be_played
     // multiplayer the server owns the clock, and one single-player game has one player and no accounts.
     for (args, message) in [
         (vec!["session", "--tick", "max"], "a fixed tick (max) needs a single-player session"),
+        (vec!["session", "--director"], "--director requires a dedicated server with --clients 0"),
         (vec!["scenario", "--tick", "10", "x.toml"], "a fixed tick (10x) needs a single-player session"),
         (
             vec!["scenario", "--single-player", "--require-lockstep", "x.toml"],

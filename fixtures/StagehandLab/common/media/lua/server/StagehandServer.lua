@@ -483,3 +483,151 @@ S.register("sandbox", function(a)
 end, "read or set a sandbox option")
 
 S.say("SERVER-VERBS")
+
+-- A dedicated server normally streams only near connections. Renew one area on its own simulation thread.
+if isServer() and StagehandDirector then
+    local focus, pending
+    local actors = {}
+
+    local function empty()
+        assert(getOnlinePlayers():size() == 0, "director requires an empty server")
+        assert(not pending, "another director command is pending")
+    end
+
+    local function location(args, i)
+        local function coord(index)
+            local n = S.number(args, index, nil, "expected x y z", true)
+            assert(math.abs(n) <= 2147483647, "invalid coordinate")
+            return n
+        end
+        local x, y, z = coord(i), coord(i + 1), coord(i + 2)
+        assert(z >= -32 and z <= 31, "invalid floor")
+        return { x = x, y = y, z = z }
+    end
+
+    local function square(at)
+        return getCell():getGridSquare(at.x, at.y, at.z)
+    end
+
+    local function waitFor(verb, at, name, old)
+        pending = { seq = S.current, verb = verb, at = at, name = name, old = old, untilMs = S.wallMs() + 45000 }
+        return S.LATER
+    end
+
+    S.register("focus", function(a)
+        empty()
+        assert(#a == 3, "focus x y z")
+        local at = location(a, 1)
+        StagehandDirector.reset()
+        focus = at
+        actors = {}
+        return waitFor("focus", focus)
+    end, "stream a server area and wait for the requested tile")
+
+    local types = { zombie = "IsoZombie", animal = "IsoAnimal", survivor = "IsoPlayer" }
+
+    local function place(actor, kind, sq)
+        local x, y, z = sq:getX() + 0.5, sq:getY() + 0.5, sq:getZ()
+        if kind == "survivor" then StagehandDirector.position(actor, x, y, z) end
+        actor:setX(x)
+        actor:setY(y)
+        actor:setZ(z)
+        actor:setLastX(x)
+        actor:setLastY(y)
+        actor:setLastZ(z)
+        actor:setCurrent(sq)
+        actor:setMovingSquareNow()
+    end
+
+    S.register("cast", function(a)
+        empty()
+        assert(focus, "focus an area first")
+        local name, kind = a[1], a[2]
+        assert(name and types[kind] and #a == (kind == "animal" and 7 or 5),
+            "cast name zombie|survivor|animal x y z [species breed]")
+        assert(not actors[name], "name already in use")
+        local at = location(a, 3)
+        local sq = assert(square(at), "square unavailable")
+        assert(sq:isFree(false), "blocked destination")
+        local actor
+        if kind == "zombie" then
+            local list = addZombiesInOutfit(at.x, at.y, at.z, 1, nil, 50)
+            assert(list and list:size() == 1, "zombie not created")
+            actor = list:get(0)
+        elseif kind == "animal" then
+            local def = assert(AnimalDefinitions.getDef(a[6]), "unknown species")
+            local breed = assert(def:getBreedByName(a[7]), "unknown breed")
+            actor = assert(addAnimal(getCell(), at.x, at.y, at.z, a[6], breed, false), "animal not created")
+            actor:addToWorld()
+        else
+            local desc = SurvivorFactory.CreateSurvivor(SurvivorType.Neutral, false)
+            actor = StagehandDirector.survivor(getCell(), desc, at.x, at.y, at.z)
+            place(actor, kind, sq)
+        end
+        assert(instanceof(actor, types[kind]), "wrong actor type")
+        actors[name] = { actor = actor, kind = kind }
+        return waitFor("cast", at, name)
+    end, "create a named native actor on a resident square")
+
+    S.register("direct", function(a)
+        empty()
+        assert(#a == 4, "direct name x y z")
+        local record = assert(actors[a[1]], "unknown actor")
+        local actor = record.actor
+        local at = location(a, 2)
+        local sq = assert(square(at), "square unavailable")
+        local old = assert(actor:getCurrentSquare(), "actor unavailable")
+        assert(old ~= sq and old:getMovingObjects():contains(actor) and not actor:isDead(), "no live move")
+        assert(sq:isFree(false), "blocked destination")
+        place(actor, record.kind, sq)
+        return waitFor("direct", at, a[1], old)
+    end, "relocate a named actor and verify both squares")
+
+    local function verify(r)
+        local sq = square(r.at)
+        if not sq then return end
+        local fields = { x = sq:getX(), y = sq:getY(), z = sq:getZ(), objects = sq:getObjects():size() }
+        assert(fields.x == r.at.x and fields.y == r.at.y and fields.z == r.at.z, "wrong square")
+        if r.name then
+            local record = actors[r.name]
+            local actor = record.actor
+            if record.kind == "survivor" then
+                assert(not instanceof(actor, "IsoAnimal") and actor:isNpc() and actor:getOnlineID() == -1,
+                    "expected an unconnected human NPC")
+                if not StagehandDirector.resident(getCell(), actor) then return end
+            end
+            if actor:isDead() or actor:getCurrentSquare() ~= sq or not sq:getMovingObjects():contains(actor)
+                or math.floor(actor:getX()) ~= fields.x or math.floor(actor:getY()) ~= fields.y
+                or math.floor(actor:getZ()) ~= fields.z or (r.old and r.old:getMovingObjects():contains(actor)) then
+                return
+            end
+            fields.name, fields.species = r.name, record.kind
+        end
+        S.observation("director-state", nil, fields, r.seq)
+        return string.format("%s %d,%d,%d", r.name or "focus", fields.x, fields.y, fields.z)
+    end
+
+    Events.OnTick.Add(function()
+        if not focus then return end
+        local r = pending
+        local ok, result = pcall(function()
+            assert(getOnlinePlayers():size() == 0, "server no longer empty")
+            StagehandDirector.focus(focus.x, focus.y)
+            if not r then return end
+            if S.wallMs() >= r.untilMs then error("director state unconfirmed") end
+            r.ticks = (r.ticks or 0) + 1
+            if r.ticks < 2 or (r.ticks == 2 and r.name and actors[r.name].kind == "survivor") then return end
+            return verify(r)
+        end)
+        if not ok then
+            focus, actors = nil, {}
+            StagehandDirector.reset()
+        end
+        if r and (not ok or result) then
+            pending = nil
+            S.answer(r.seq, ok, r.verb, result)
+        elseif not ok then
+            S.event("director-error", { reason = result })
+        end
+    end)
+end
