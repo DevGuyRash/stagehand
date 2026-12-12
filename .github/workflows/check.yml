@@ -50,8 +50,14 @@ jobs:
       - name: Verify that existing workers start the new dice epoch
         timeout-minutes: 2
         run: |
-          javac --release 25 -Xlint:all -Werror -d "$RUNNER_TEMP/dice-test" agent/src/stagehand/agent/Dice.java $(find agent/tests -name '*.java' | sort)
+          javac --release 25 -Xlint:all -Werror -d "$RUNNER_TEMP/dice-test" agent/src/stagehand/agent/Dice.java agent/tests/stagehand/agent/{Clock,DiceEpochTest}.java agent/tests/zombie/core/random/*.java
           java -cp "$RUNNER_TEMP/dice-test" stagehand.agent.DiceEpochTest
+      - name: Verify that strict frames wait past the worker warning
+        timeout-minutes: 2
+        run: |
+          javac --release 25 -Xlint:all -Werror -cp "$RUNNER_TEMP/agent" -d "$RUNNER_TEMP/worker-test" agent/tests/stagehand/agent/LockstepTest.java
+          java -Dstagehand.requireLockstep=true -cp "$RUNNER_TEMP/agent:$RUNNER_TEMP/worker-test" stagehand.agent.LockstepTest > "$RUNNER_TEMP/worker.log"
+          grep -F 'test worker still at work after 5000 ms; waiting for it' "$RUNNER_TEMP/worker.log"
   other:
     strategy:
       matrix:

@@ -18,8 +18,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * is held to the next frame, so work it hands over mid-frame is done between frames. {@link #step} is the frame's edge.
  */
 public final class Lockstep {
-    /** How long the game thread waits for a worker before it says so and goes on. */
+    /** How long the game thread waits for a worker before it reports the delay. */
     static final long PATIENCE_NANOS = 5_000_000_000L;
+    private static final boolean REQUIRE_LOCKSTEP = Boolean.getBoolean("stagehand.requireLockstep");
     /** How long the game's clock may stand still (the game is ending, or one frame is that long) before workers go on. */
     static final long STALL_NANOS = 2_000_000_000L;
 
@@ -27,6 +28,20 @@ public final class Lockstep {
     private static final Map<Thread, Worker> WORKERS = new ConcurrentHashMap<>();
     private static final List<Object> WAKES = new ArrayList<>();
     private static volatile long lastStep = System.nanoTime();
+    private static volatile long stalledStep;
+    private static volatile boolean observing;
+    private static final java.util.concurrent.atomic.AtomicBoolean escaped = new java.util.concurrent.atomic.AtomicBoolean();
+
+    static boolean observe() {
+        observing = true;
+        return true;
+    }
+
+    private static void reportEscape() {
+        if (observing && escaped.compareAndSet(false, true)) {
+            Agent.say("lockstep: worker released during a stalled game clock");
+        }
+    }
 
     private static final class Worker {
         final Thread thread;
@@ -46,13 +61,23 @@ public final class Lockstep {
         // Wakes held for the next frame are given at once when frames stop coming (the game is ending and waits for
         // its workers to see their stop flags).
         Thread flusher = new Thread(() -> {
+            long seen = lastStep;
+            int unchanged = 0;
             while (true) {
                 try {
                     Thread.sleep(250);
                 } catch (InterruptedException e) {
                     return;
                 }
-                if (stalled()) giveWakes();
+                // A stop-the-world collection also stops this thread. Elapsed wall time alone would release
+                // workers on the first poll after GC, before the game thread had a chance to resume.
+                long step = lastStep;
+                unchanged = step == seen ? unchanged + 1 : 0;
+                seen = step;
+                if (mayRelease() && unchanged >= STALL_NANOS / 250_000_000L && System.nanoTime() - step > STALL_NANOS) {
+                    stalledStep = step;
+                    giveWakes(true);
+                }
             }
         }, "stagehand-lockstep");
         flusher.setDaemon(true);
@@ -65,8 +90,14 @@ public final class Lockstep {
         return WORKERS.computeIfAbsent(Thread.currentThread(), Worker::new);
     }
 
+    // Before play, loading can need a worker while no frames are running. Once a strict scenario
+    // starts, only the next frame may release it. The owner bounds stalled starts, steps and shutdown.
+    private static boolean mayRelease() {
+        return !REQUIRE_LOCKSTEP || !observing;
+    }
+
     private static boolean stalled() {
-        return System.nanoTime() - lastStep > STALL_NANOS;
+        return mayRelease() && lastStep == stalledStep;
     }
 
     private static void busy(Worker w) {
@@ -82,7 +113,13 @@ public final class Lockstep {
             w.wakeAt = target;
             LOCK.notifyAll();
             try {
-                while (Clock.fixed() && Clock.nanoTime() < target && !stalled()) LOCK.wait(100);
+                while (Clock.fixed() && Clock.nanoTime() < target) {
+                    if (stalled()) {
+                        reportEscape();
+                        break;
+                    }
+                    LOCK.wait(100);
+                }
             } finally {
                 busy(w);
             }
@@ -182,6 +219,7 @@ public final class Lockstep {
     /** Stands in for the game's notify of a worker waiting on o (the caller holds o's lock): given at the next frame. */
     public static void wake(Object o) {
         if (!Clock.fixed() || stalled()) {
+            if (Clock.fixed()) reportEscape();
             o.notify();
             return;
         }
@@ -190,10 +228,11 @@ public final class Lockstep {
         }
     }
 
-    private static void giveWakes() {
+    private static void giveWakes(boolean stalled) {
         List<Object> wakes;
         synchronized (LOCK) {
-            if (WAKES.isEmpty()) return;
+            if (WAKES.isEmpty() || (stalled && !mayRelease())) return;
+            if (stalled) reportEscape();
             wakes = new ArrayList<>(WAKES);
             WAKES.clear();
         }
@@ -212,7 +251,7 @@ public final class Lockstep {
     /** The frame's edge, on the game thread once its clock has moved: due workers run, and every one finishes first. */
     static void step() {
         lastStep = System.nanoTime();
-        giveWakes();
+        giveWakes(false);
         long now = Clock.nanoTime();
         synchronized (LOCK) {
             for (Worker w : WORKERS.values()) w.waitedSince = 0;
@@ -222,7 +261,7 @@ public final class Lockstep {
                 for (Worker w : WORKERS.values()) {
                     if (!w.thread.isAlive()) {
                         WORKERS.remove(w.thread);
-                    } else if (!(w.idle && w.wakeAt > now) && !w.warned) {
+                    } else if (!(w.idle && w.wakeAt > now) && (REQUIRE_LOCKSTEP || !w.warned)) {
                         waiting = w;
                         break;
                     }
@@ -232,12 +271,12 @@ public final class Lockstep {
                 // Waiting here is the game at work, not a game that has stopped: workers keep to game time meanwhile.
                 lastStep = wall;
                 if (waiting.waitedSince == 0) waiting.waitedSince = wall;
-                if (wall - waiting.waitedSince > PATIENCE_NANOS) {
-                    // Not waited for again until it next sets to work (busy() clears the mark).
+                if (!waiting.warned && wall - waiting.waitedSince > PATIENCE_NANOS) {
                     waiting.warned = true;
                     Agent.say("lockstep: " + waiting.thread.getName() + " still at work after "
-                        + PATIENCE_NANOS / 1_000_000L + " ms; the frame goes on without it");
-                    continue;
+                        + PATIENCE_NANOS / 1_000_000L + " ms"
+                        + (REQUIRE_LOCKSTEP ? "; waiting for it" : "; the frame goes on without it"));
+                    if (!REQUIRE_LOCKSTEP) continue;
                 }
                 try {
                     LOCK.wait(50);

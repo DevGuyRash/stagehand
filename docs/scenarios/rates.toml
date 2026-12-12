@@ -1,0 +1,59 @@
+name = "Resident frame rates"
+
+[[step]]
+send = "client0 clear all"
+
+[[step]]
+send = "client0 tick 1"
+expect = "rate=1 "
+
+[[step]]
+wait_s = 5
+
+[[step]]
+send = "client0 clock-sample 5000"
+expect = "fixed_step_s=0.016666666"
+
+[[step]]
+send = "client0 tick 4"
+expect = "rate=4 "
+
+[[step]]
+send = "client0 clock-sample 5000"
+expect = "fixed_step_s=0.016666666"
+
+[[step]]
+send = "client0 tick 8"
+expect = "rate=8 "
+
+[[step]]
+send = "client0 clock-sample 5000"
+expect = "fixed_step_s=0.016666666"
+
+[[step]]
+send = "client0 tick max"
+expect = "rate=max "
+
+[[step]]
+send = "client0 clock-sample 10000"
+expect = "fixed_step_s=0.016666666"
+
+[[step]]
+send = "client0 clock-sample 10000"
+expect = "fixed_step_s=0.016666666"
+
+[[step]]
+send = "client0 clock-sample 10000"
+expect = "fixed_step_s=0.016666666"
+
+[[step]]
+send = "client0 clock-sample 5000"
+expect = "fixed_step_s=0.016666666"
+
+[[step]]
+send = "client0 clock-sample 5000"
+expect = "fixed_step_s=0.016666666"
+
+[[step]]
+send = "client0 clock-sample 5000"
+expect = "fixed_step_s=0.016666666"

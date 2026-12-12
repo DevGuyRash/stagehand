@@ -1,0 +1,52 @@
+name = "Sleep until a native wake-up"
+
+[[step]]
+send = "client0 clear all"
+
+[[step]]
+send = '''client0 lua
+local S = Stagehand
+S.register("rest-two-hours", function()
+    local c, t, p = assert(S.fixedClock()), getGameTime(), assert(getSpecificPlayer(0))
+    assert(not p:isDead() and not p:isAsleep() and not p:hasTimedActions())
+    local stats, fatigue = p:getStats(), CharacterStat.FATIGUE
+    stats:set(fatigue, 0.8)
+    local seq, wall, frame, age = S.current, c.wallSeconds(), c.frames(), t:getWorldAgeHours()
+    local start = stats:get(fatigue)
+    local ticks, asleep, largest, last = 0, 0, 0, age
+    local function measure()
+        ticks = ticks + 1
+        local now = t:getWorldAgeHours()
+        largest, last = math.max(largest, (now - last) * 3600), now
+        if p:isAsleep() then asleep = asleep + 1; return end
+        local hours, elapsed = now - age, c.wallSeconds() - wall
+        local recovery = start - stats:get(fatigue)
+        S.observation("sleep-result", p, { hours = hours, recovery = recovery, asleep_ticks = asleep,
+            frames = c.frames() - frame, updates = ticks, wall_s = elapsed, max_step_s = largest,
+            world_s_per_wall_s = hours * 3600 / elapsed }, seq)
+        assert(not p:isDead() and asleep > 0 and recovery > 0 and largest < 60, "sleep was interrupted")
+        assert(math.abs(hours - 2) < 1/60 and math.abs(c.frames() - frame - ticks) <= 1, "lost sleep updates")
+        return "woke rested"
+    end
+    local function check()
+        local ok, result = pcall(measure)
+        if ok and not result then return end
+        Events.OnTick.Remove(check)
+        S.answer(seq, ok, "rest-two-hours", result)
+    end
+    p:setBedType("goodBed")
+    p:setForceWakeUpTime((t:getTimeOfDay() + 2) % 24)
+    p:setAsleepTime(0)
+    p:setAsleep(true)
+    getSleepingEvent():setPlayerFallAsleep(p, 2)
+    Events.OnTick.Add(check)
+    return S.LATER
+end)
+return "registered"
+'''
+expect_exact = "registered"
+
+[[step]]
+send = "client0 rest-two-hours"
+expect_exact = "woke rested"
+then_event = { kind = "sleep-result", field = "asleep_ticks", at_least = 1 }

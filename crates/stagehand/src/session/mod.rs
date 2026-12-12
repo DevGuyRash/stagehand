@@ -151,8 +151,12 @@ pub struct Spec {
     /// How the game's frames take their step of game time. A fixed tick needs a single-player session: in
     /// multiplayer the server owns the clock.
     pub tick: Tick,
+    /// Keep waiting at a fixed frame boundary when an active worker exceeds the warning interval.
+    pub require_lockstep: bool,
     /// Permit only the pinned stock single-player world-clock pilot.
     pub clock_pilot: bool,
+    /// Load the lab's observation bridge only on an empty server.
+    pub director: bool,
     /// The seed of the game's chance in a game the lab's agent runs (`dice_seed`): none, made from `seed`.
     pub dice: Option<u64>,
 }
@@ -214,13 +218,23 @@ impl Default for Spec {
             osmesa_witness: None,
             screenshots: false,
             tick: Tick::Wall,
+            require_lockstep: false,
             clock_pilot: false,
+            director: false,
             dice: None,
         }
     }
 }
 
 impl Spec {
+    /// Fixed-frame Lua timestamps cannot measure work done inside a single frame.
+    pub fn clock_warning(&self) -> Option<&'static str> {
+        (self.tick != Tick::Wall).then_some(
+            "Fixed ticks freeze Lua getTimestamp, getTimestampMs and getTimeInMillis within each frame. \
+             Mods that check elapsed time may skip yields. Use --tick wall to test their deadlines.",
+        )
+    }
+
     /// The seed of the game's chance where the lab's agent runs: `dice`, else made from the world's seed (FNV-1a, so
     /// the same seed gives the same dice on every machine).
     pub fn dice_seed(&self) -> u64 {
@@ -235,6 +249,12 @@ impl Spec {
     /// single-player game (in multiplayer the server owns the clock, and clients follow it).
     pub fn check(&self) -> Result<()> {
         self.roster.validate(self.clients)?;
+        if self.require_lockstep && (!self.single_player || self.tick == Tick::Wall) {
+            bail!("--require-lockstep needs --single-player and a fixed --tick (1, max, or a numeric rate)");
+        }
+        if self.director && (self.clients != 0 || self.single_player) {
+            bail!("--director requires a dedicated server with --clients 0");
+        }
         if let Some(sha) = &self.osmesa_witness
             && !(self.single_player
                 && self.no_display
@@ -1224,7 +1244,7 @@ impl Session {
                 }
             }
         }
-        if spec.uses_agent() {
+        if spec.uses_agent() || spec.director {
             agent::check_runtime(&game.java)?;
         }
         let terms = accepted_terms()?;
@@ -1274,13 +1294,17 @@ impl Session {
             "session-start",
             json!({ "clients": spec.clients, "mods": spec.mods, "seed": spec.seed, "window": [spec.window.0, spec.window.1],
                     "single_player": spec.single_player, "display": spec.has_client_display(), "tick": spec.tick.to_string(),
+                    "director": spec.director, "require_lockstep": spec.require_lockstep,
                     "dice": spec.uses_agent().then(|| spec.dice_seed().to_string()) }),
         );
+        if let Some(warning) = spec.clock_warning() {
+            log.emit("lab", "clock-limit", json!({ "intra_frame_time": false, "detail": warning }));
+        }
         let state: State = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
         let done = Arc::new(AtomicBool::new(false));
         let groups = Arc::new(Mutex::new(Vec::new()));
         let stdin = Arc::new(Mutex::new(None));
-        let agent_jar = if spec.uses_agent() {
+        let agent_jar = if spec.uses_agent() || spec.director {
             let jar = dir.join("stagehand-agent.jar");
             if jar.to_string_lossy().contains('=') {
                 bail!("the evidence folder's path may not hold `=` (the JVM reads the agent's options after one)");
@@ -1325,6 +1349,10 @@ impl Session {
             std::fs::write(server_cache.join("Server/stagehand_SandboxVars.lua"), &spec.sandbox)?;
             let mut java = game::java(game, &limits);
             private_game_home(&mut java, &server_cache)?;
+            if spec.director {
+                let jar = agent_jar.as_ref().expect("director agent");
+                java.arg(format!("-javaagent:{}=clock=wall", jar.display())).arg("-Dstagehand.director=true");
+            }
             #[cfg(target_os = "linux")]
             if spec.screenshots {
                 screenshot::no_display_env(&mut java, &server_cache.join("display-runtime"))?;
@@ -1518,6 +1546,9 @@ impl Session {
             .arg(private_tmp(&cache)?)
             .arg(gc_log_option(&dir.join(format!("{source}-gc.log")))?);
             if let Some(jar) = &agent_jar {
+                if spec.require_lockstep {
+                    java.arg("-Dstagehand.requireLockstep=true");
+                }
                 // The agent's jar joins the class path, so its no-display main class is found too.
                 let display = if spec.no_display { ",display=none" } else { "" };
                 java.arg(format!(

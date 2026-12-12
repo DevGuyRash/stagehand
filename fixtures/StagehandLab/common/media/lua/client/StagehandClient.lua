@@ -137,6 +137,7 @@ local ready = false
 Events.OnPlayerUpdate.Add(function(p)
     if ready or p ~= player() then return end
     ready = true
+    if StagehandClock and StagehandClock.fixed() then StagehandClock.observeWorkers() end
     -- The lab's click past the loading screen can open the character panel; keep the view clear.
     local info = getPlayerInfoPanel and getPlayerInfoPanel(0)
     if info and info:isVisible() then info:setVisible(false) end

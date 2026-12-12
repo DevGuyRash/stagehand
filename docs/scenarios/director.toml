@@ -1,0 +1,126 @@
+name = "Empty-server direction"
+
+[[step]]
+send = "server lua assert(isServer() and getOnlinePlayers():size() == 0 and not getCell():getGridSquare(11699,6901,0)); return 'unloaded'"
+expect_exact = "unloaded"
+
+[[step]]
+send = "server focus 10700 10652 0"
+expect_exact = "focus 10700,10652,0"
+then_event = { kind = "director-state", field = "y", equals = 10652 }
+
+[[step]]
+send = "server observe-square 10700 10652 0"
+expect = "players=0"
+
+[[step]]
+send = "server focus 11699 6901 0"
+expect_exact = "focus 11699,6901,0"
+then_event = { kind = "director-state", field = "x", equals = 11699 }
+
+[[step]]
+send = "server clear all"
+
+[[step]]
+send = "server cast walker zombie 11699 6901 0"
+expect_exact = "walker 11699,6901,0"
+then_event = { kind = "director-state", field = "species", equals = "zombie" }
+
+[[step]]
+send = "server direct walker 11701 6901 0"
+expect_exact = "walker 11701,6901,0"
+then_event = { kind = "director-state", field = "x", equals = 11701 }
+
+[[step]]
+send = "server observe-square 11701 6901 0"
+expect = "zombies=1"
+
+[[step]]
+send = "server clear all"
+
+[[step]]
+send = "server cast bird animal 11699 6901 0 hen rhodeisland"
+expect_exact = "bird 11699,6901,0"
+then_event = { kind = "director-state", field = "species", equals = "animal" }
+
+[[step]]
+send = "server direct bird 11697 6901 0"
+expect_exact = "bird 11697,6901,0"
+then_event = { kind = "director-state", field = "x", equals = 11697 }
+
+[[step]]
+send = "server observe-square 11697 6901 0"
+expect = "animals=1"
+
+[[step]]
+send = '''server lua
+local sq = assert(getCell():getGridSquare(11697,6901,0))
+local list = sq:getMovingObjects()
+for i = 0, list:size() - 1 do
+    local bird = list:get(i)
+    if instanceof(bird, "IsoAnimal") and bird:getCurrentSquare() == sq and not bird:isDead() then
+        return bird:getAnimalType() .. " " .. bird:getBreed():getName()
+    end
+end
+error("lost bird")
+'''
+expect_exact = "hen rhodeisland"
+
+[[step]]
+send = "server cast visitor survivor 11699 6901 0"
+expect_exact = "visitor 11699,6901,0"
+then_event = { kind = "director-state", field = "species", equals = "survivor" }
+
+[[step]]
+send = '''server lua
+local sq = assert(getCell():getGridSquare(11699,6901,0))
+local list = sq:getMovingObjects()
+for i = 0, list:size() - 1 do
+    local v = list:get(i)
+    if instanceof(v, "IsoPlayer") and not instanceof(v, "IsoAnimal") then
+        assert(v:isNpc() and v:getCurrentSquare() == sq and not v:isDead())
+        Stagehand.visitor = { actor = v, id = v:getID(), hours = v:getHoursSurvived() }
+        return "human NPC"
+    end
+end
+error("no human NPC")
+'''
+expect_exact = "human NPC"
+
+[[step]]
+send = "server direct visitor 11699 6903 0"
+expect_exact = "visitor 11699,6903,0"
+then_event = { kind = "director-state", field = "y", equals = 6903 }
+
+[[step]]
+wait_s = 1
+
+[[step]]
+send = '''server lua
+assert(getOnlinePlayers():size() == 0)
+for i = 0, 3 do assert(not getSpecificPlayer(i)) end
+local before = Stagehand.visitor
+local v = before.actor
+assert(v:getID() == before.id and v:isNpc() and v:getOnlineID() == -1 and not v:isDead())
+assert(v:getHoursSurvived() > before.hours, "NPC stopped updating")
+assert(not getCell():getGridSquare(11699,6901,0):getMovingObjects():contains(v))
+local sq = assert(getCell():getGridSquare(11699,6903,0))
+assert(v:getCurrentSquare() == sq and sq:getMovingObjects():contains(v))
+assert(StagehandDirector.resident(getCell(), v))
+return "resident"
+'''
+expect_exact = "resident"
+
+[[step]]
+send = "server focus 11699 6903 0"
+expect_exact = "focus 11699,6903,0"
+
+[[step]]
+send = '''server lua
+local v = Stagehand.visitor.actor
+assert(not getCell():getGridSquare(11699,6903,0):getMovingObjects():contains(v))
+assert(not v:getCurrentSquare() and getOnlinePlayers():size() == 0)
+Stagehand.visitor = nil
+return "released"
+'''
+expect_exact = "released"

@@ -57,6 +57,7 @@ fn inspect(path: &Path, needs_start: bool) -> Result<()> {
             if let Some(message) = line.strip_prefix("STAGEHAND agent ") {
                 saw_start |= message.starts_with("clock=fixed step_ns=");
                 if (message.starts_with("lockstep: ") && message.ends_with("; the frame goes on without it"))
+                    || message == "lockstep: worker released during a stalled game clock"
                     || (message.starts_with("refused ") && message.ends_with("; the fixed clock is off"))
                 {
                     bail!("{line}");
@@ -105,7 +106,7 @@ mod tests {
         std::fs::write(&console, "").unwrap();
         std::fs::write(&raw, format!("{POSITIVE}note: {BYPASS}\n")).unwrap();
         assert_eq!(verify(dir).status, Status::Passed);
-        for marker in [BYPASS, REFUSAL] {
+        for marker in [BYPASS, REFUSAL, "STAGEHAND agent lockstep: worker released during a stalled game clock"] {
             std::fs::write(&raw, format!("{POSITIVE}last command already passed\n{marker}\r\n")).unwrap();
             let check = verify(dir);
             assert_eq!(check.status, Status::Failed);

@@ -103,6 +103,8 @@ fn readiness_retains_measured_fps_without_inventing_samples_or_changing_server_o
         let events: Vec<Value> = events.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         let start = events.iter().find(|e| e["kind"] == "session-start").unwrap();
         assert_eq!(start["display"], count > 0);
+        assert!(!events.iter().any(|e| e["kind"] == "clock-limit"));
+        assert!(!stderr.contains("getTimestampMs"));
         let up: Vec<_> = events.iter().filter(|e| e["kind"] == "up").collect();
         assert_eq!(up.len(), count as usize + 1, "{events:?}");
         assert_eq!(up[0]["what"], "server");
@@ -140,7 +142,9 @@ fn strict_scenario_reports_an_archive_gap_as_failure_not_a_skipped_round() {
     fs::write(lab.path("case.toml"), "name='strict'\n[[step]]\nwait_s=0\n").unwrap();
     let client = FAKE_JAVA.replace(
         "exec /bin/sleep 20",
-        r#"printf 'STAGEHAND agent clock=fixed step_ns=16666666 rate=1.0\n'
+        r#"case " $* " in *" -Dstagehand.requireLockstep=true "*) ;; *) exit 91 ;; esac
+printf 'STAGEHAND agent clock=fixed step_ns=16666666 rate=1.0\n'
+printf 'STAGEHAND agent lockstep: World Streamer still at work after 5000 ms; waiting for it\n'
 cmd="$cache/Lua/stagehand-cmd.txt"
 while [ ! -s "$cmd" ]; do /bin/sleep 0.02; done
 read -r seq verb < "$cmd"
@@ -162,6 +166,18 @@ exec /bin/sleep 20"#,
         assert_eq!(out.status.code(), Some(exit), "{dir}: {}", text(&out.stderr));
         let report = report_of(&lab, dir);
         let checks = report["checks"].as_array().unwrap();
+        let events = fs::read_to_string(lab.path(dir).join("events.jsonl")).unwrap();
+        let warnings: Vec<_> = events
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["source"] == "lab" && row["kind"] == "clock-limit")
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["intra_frame_time"], false);
+        let detail = warnings[0]["detail"].as_str().unwrap();
+        assert!(detail.contains("getTimestampMs") && detail.contains("--tick wall"));
+        assert!(text(&out.stderr).contains(detail));
+        assert!(checks[0]["detail"].as_str().unwrap().contains(detail));
         if exit == 0 {
             assert!(checks.iter().all(|row| row["status"] == "PASSED"), "{report}");
         } else {

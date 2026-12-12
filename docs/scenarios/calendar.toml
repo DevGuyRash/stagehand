@@ -1,0 +1,83 @@
+name = "One growing hour"
+summary = "Observe an awake survivor, a crop due next hour and a perishable near its rot threshold."
+
+[[step]]
+send = "client0 clear all"
+
+[[step]]
+name = "Prepare real stock objects and register a one-shot measurement"
+send = '''client0 lua
+local S, c, t = Stagehand, assert(Stagehand.fixedClock()), getGameTime()
+local p, farm = assert(getSpecificPlayer(0)), assert(SFarmingSystem.instance)
+assert(not isClient() and not isServer() and not p:isAsleep() and not p:isDead())
+local x, y = 11701, 6901
+local sq = assert(getCell():getGridSquare(x, y, 0))
+assert(not farm:getLuaObjectAt(x, y, 0) and sq:isOutside())
+farm:plow(sq)
+local crop = assert(farm:getLuaObjectAt(x, y, 0))
+crop:seed("Cabbages", 5)
+crop.waterLvl = 90
+crop.nextGrowing = farm.hoursElapsed + 1
+crop:saveData()
+assert(crop:isAlive())
+local used = false
+S.register("growing-hour", function(args)
+    assert(not used and not p:isMoving() and not p:hasTimedActions() and not p:isAsleep())
+    used = true
+    local factor = S.number(args, 1, 1, "growing-hour [day compression]")
+    local original = t:getMinutesPerDay()
+    assert(factor >= 1 and factor <= 200 and t:getMultiplier() * 30 * factor / original < 59)
+    local inv = p:getInventory()
+    local apple = assert(instanceItem("Base.Apple"))
+    apple:setAge(apple:getOffAgeMax() - 0.02)
+    inv:AddItem(apple)
+    assert(inv:contains(apple) and not apple:isRotten() and apple:getLastAged() >= 0)
+    local seq, frame, wall, first = S.current, c.frames(), c.wallSeconds(), t:getWorldAgeHours()
+    local initialHunger, age = p:getStats():get(CharacterStat.HUNGER), apple:getAge()
+    local stage, hours = crop.nbOfGrow, farm.hoursElapsed
+    local minutes, updates, peak, last = 0, 0, 0, first
+    local function ten() minutes = minutes + 10 end
+    local function measure()
+        local now = t:getWorldAgeHours()
+        local delta = (now - last) * 3600
+        assert(delta >= 0 and delta < 59, "calendar step outside limits")
+        last, updates, peak = now, updates + 1, math.max(peak, delta)
+        assert(p == getSpecificPlayer(0) and not p:isDead() and not p:isAsleep(), "survivor changed")
+        assert(t:getPhysicsSecondsSinceLastUpdate() <= 0.016668, "physics step changed")
+        assert(c.wallSeconds() - wall < 330, "world did not advance")
+        if now - first < 1 then return end
+        local elapsed = c.wallSeconds() - wall
+        local live = assert(farm:getLuaObjectAt(x, y, 0))
+        assert(inv:contains(apple))
+        inv:Remove(apple)
+        assert(not inv:contains(apple))
+        local result = { world_s = (now - first) * 3600, wall_s = elapsed, max_step_s = peak,
+            original_minutes = original, compressed_minutes = t:getMinutesPerDay(), factor = factor,
+            world_s_per_wall_s = (now - first) * 3600 / elapsed, frames = c.frames() - frame, updates = updates,
+            hunger_gain = p:getStats():get(CharacterStat.HUNGER) - initialHunger, minutes = minutes,
+            farm_hours = farm.hoursElapsed - hours, growth = live.nbOfGrow - stage,
+            age_days = apple:getAge() - age, rotten = apple:isRotten() }
+        S.observation("growing-hour", p, result, seq)
+        assert(math.abs(result.frames - updates) <= 1 and minutes == 60, "missing updates")
+        assert(result.hunger_gain > 0, "hunger did not advance")
+        assert(live:isAlive() and result.growth == 1 and result.farm_hours == 1, "crop did not advance once")
+        assert(result.rotten and math.abs(result.age_days - result.world_s / 86400) < 0.001, "food failed to decay")
+        return "hour measured"
+    end
+    local function sample()
+        local ok, result = pcall(measure)
+        if ok and not result then return end
+        Events.OnTick.Remove(sample)
+        Events.EveryTenMinutes.Remove(ten)
+        t:setMinutesPerDay(original)
+        if t:getMinutesPerDay() ~= original then ok, result = false, "day length not restored" end
+        S.answer(seq, ok, "growing-hour", result)
+    end
+    Events.EveryTenMinutes.Add(ten)
+    Events.OnTick.Add(sample)
+    t:setMinutesPerDay(original / factor)
+    return S.LATER
+end)
+return "prepared"
+'''
+expect_exact = "prepared"
