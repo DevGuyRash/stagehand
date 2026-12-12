@@ -224,6 +224,14 @@ impl Default for Spec {
 }
 
 impl Spec {
+    /// Fixed-frame Lua timestamps cannot measure work done inside a single frame.
+    pub fn clock_warning(&self) -> Option<&'static str> {
+        (self.tick != Tick::Wall).then_some(
+            "Fixed ticks freeze Lua getTimestamp, getTimestampMs and getTimeInMillis within each frame. \
+             Mods that check elapsed time may skip yields. Use --tick wall to test their deadlines.",
+        )
+    }
+
     /// The seed of the game's chance where the lab's agent runs: `dice`, else made from the world's seed (FNV-1a, so
     /// the same seed gives the same dice on every machine).
     pub fn dice_seed(&self) -> u64 {
@@ -1282,6 +1290,9 @@ impl Session {
                     "single_player": spec.single_player, "display": spec.has_client_display(), "tick": spec.tick.to_string(),
                     "director": spec.director, "dice": spec.uses_agent().then(|| spec.dice_seed().to_string()) }),
         );
+        if let Some(warning) = spec.clock_warning() {
+            log.emit("lab", "clock-limit", json!({ "intra_frame_time": false, "detail": warning }));
+        }
         let state: State = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
         let done = Arc::new(AtomicBool::new(false));
         let groups = Arc::new(Mutex::new(Vec::new()));

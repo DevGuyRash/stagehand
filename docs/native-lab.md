@@ -74,7 +74,7 @@ stagehand log --evidence .lab/fast --json --kind clock-sample --kind growing-hou
 - [The 1,000 target](scenarios/hour-1000.toml) uses a paced tick and 62.5 times the default 16 world seconds per second. Report the measured rate from the event, including misses. The scenario verdict checks game behavior. The faster experiment combines 200-fold day compression with unpaced fixed frames. Neither case uses the separate idle-only `clock-pilot` command.
 - [Sleep](scenarios/sleep.toml) uses the game's sleep state and automatic wake time. It records actual sleeping updates, fatigue recovered and elapsed hours. The game applies its own sleep acceleration.
 - [Contact](scenarios/contact.toml) ends on observed health loss with a zombie that has closed the distance. It tracks elapsed frames, tick callbacks, closest approach and maximum physics step with the usual day length. Do this last because an injury affects later tests. The timing can vary even with the same seed.
-- Inspect the final lockstep verdict. Reject results on a bypass, a console gap or an incomplete run. Neither passing steps nor the absence of logged bypasses establishes that every mod or every worker is deterministic.
+- Inspect the final lockstep verdict. Reject results on a bypass, a console gap or an incomplete run. The `clock-limit` warning applies even if this verdict passes. A mod checking `getTimestampMs()` repeatedly within one frame sees a constant value. Its time budget may never trigger a yield. Repeat these cases under `--tick wall` to exercise those deadlines.
 
 ## Run independent worlds
 

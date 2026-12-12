@@ -1147,6 +1147,8 @@ fn start_session(
     )?;
     if let Err(not_run) = &result {
         eprintln!("stagehand: NOT RUN ({not_run})");
+    } else if let Some(warning) = spec.clock_warning() {
+        eprintln!("stagehand: warning: {warning}");
     }
     Ok(result)
 }
@@ -1372,7 +1374,10 @@ fn play_at(
     report.checks.push(stagehand::verify::Check {
         name: "session".into(),
         status: Status::Passed,
-        detail: format!("{} client(s) in the game", spec.clients),
+        detail: match spec.clock_warning() {
+            Some(warning) => format!("{} client(s) in the game. {warning}", spec.clients),
+            None => format!("{} client(s) in the game", spec.clients),
+        },
         seconds: started.elapsed().as_secs_f64(),
         log: Some(session.dir.join("events.jsonl")),
     });
