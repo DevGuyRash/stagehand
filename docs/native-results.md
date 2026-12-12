@@ -32,6 +32,18 @@ A later wall-clock replay under extreme contention also passed its residency and
 
 The final strict-mode change (local optimized executable SHA-256 `1d6b93073cd15162d0529346ad60548c29e09db2d470a8fd372a7d1f35d4cee9`) holds timed waits and deferred wakes on game time after the first player update. In a separate JDK test a four-second stall could not wake a worker before the next frame, and a frame waited for a worker busy for 7.5 seconds. The test exercises the actual agent classes without a game. The earlier passing measurements above apply to their stated binaries. There is no clean paired one-hour `--tick 1` control in these results, and the separate paced 1,000-target example has no accepted measurement here.
 
+### Rerun with both strict worker checks
+
+The final source also passed all 32 checks in the accelerated suite with a debug CLI (SHA-256 `2577656745b8b3db6920acdd6d284982625740083495308c499e44fc5892a911`) driving the same installed game and rebuilt agent. No worker bypass or post-readiness game error was recorded. A local test suite ran concurrently. Readiness took 692.96 s and the game peaked at 4.22 GiB and 1.78 occupied cores. This replay demonstrates the cost of contention. Its rates should not be attributed to the strict-mode change or the CLI build profile in isolation.
+
+| Activity | Final-source observation | Wall time | Observed rate |
+|---|---|---:|---:|
+| Growing hour | 3,626.56 world seconds, six ten-minute events, one farming hour and growth stage, +0.03414 hunger, +0.041975 days of apple age and newly rotten | 6.318 s | 574.0 world s/s |
+| Sleep | 2.0093 hours, 217 sleeping callbacks, fatigue fell by 0.3257 | 28.712 s | 251.9 world s/s |
+| First injury | 6.339 tiles to 0.490, 0.65628 health lost, 546 frames and 547 callbacks, maximum physics step 0.016666666 s | 38.250 s | 0.238× real-time frames |
+
+The final replay confirmed the state changes. It missed both 1,000 world seconds per wall second and faster-than-real-time contact. The faster measurements above are from the earlier identified executable.
+
 ## Empty server
 
 All 22 report checks passed with zero clients. The server became ready in 526.81 s and peaked at 2.02 GiB and 1.54 cores. The scenario confirmed that the second location was initially absent, focused (10700, 10652, 0), then streamed (11699, 6901, 0). Each actor was verified on a subsequent update. The following evidence comes from the live server's `director-state` observations and independent Lua reads.
