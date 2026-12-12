@@ -1,6 +1,21 @@
 name = "Target 1000 world seconds per wall second at a paced tick"
 
 [[step]]
+name = "Measure the ordinary clock after load"
+send = "client0 clock-sample 10000"
+expect = "fixed_step_s=0.016666666"
+
+[[step]]
+name = "Repeat at the same pace"
+send = "client0 clock-sample 10000"
+expect = "fixed_step_s=0.016666666"
+
+[[step]]
+name = "Measure the ordinary clock immediately before compression"
+send = "client0 clock-sample 10000"
+expect = "fixed_step_s=0.016666666"
+
+[[step]]
 send = "client0 growing-hour 62.5"
 expect_exact = "hour measured"
 then_event = { kind = "growing-hour", field = "growth", equals = 1 }
