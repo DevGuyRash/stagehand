@@ -526,6 +526,20 @@ while IFS= read -r line; do if [ "$line" = quit ]; then exit 0; fi; done
     let mut queued = OwnedChild::spawn(session(true, "later").args(["--wait-max", "25"]));
     let waiter = queued.0.as_ref().unwrap().id();
     assert!(lab.in_line(waiter).contains("waiting for a game session startup turn"));
+    let note = fs::read_dir(lab.path("run/queue"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .map(|path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap())
+        .find(|value| value["pid"] == waiter)
+        .unwrap();
+    assert_eq!(note["session_boot"], true);
+    assert_eq!(note["blocked"], "line", "older readers only accept slots, line, memory or paused");
+    let mut interim = note;
+    interim["blocked"] = "starting".into();
+    let decoded: stagehand::machine::queue::Waiter = serde_json::from_value(interim).unwrap();
+    assert_eq!(decoded.pid, waiter);
+    assert!(decoded.session_boot);
     // A waiting session must not block an unrelated job from the other slot. Neither the program's name nor
     // a 6-GiB forecast makes an arbitrary hold command a game boot.
     let named = lab.path("session");

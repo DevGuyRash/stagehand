@@ -32,9 +32,8 @@ pub struct Project {
 pub enum Blocked {
     /// No heavy slot was free.
     Slots,
-    /// Another session is still starting.
-    Starting,
-    /// Runs ahead of it in turn could start.
+    /// Waiting for a turn, including the session startup turn. Older readers only know "line".
+    #[serde(alias = "starting")]
     Line,
     /// Too little memory was available for it.
     Memory,
