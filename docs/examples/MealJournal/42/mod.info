@@ -1,0 +1,5 @@
+name=Meal Journal
+id=MealJournal
+description=Count substantial reductions in the local survivor's hunger.
+modversion=1.0.0
+versionMin=42.22

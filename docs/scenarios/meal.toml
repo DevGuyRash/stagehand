@@ -1,0 +1,54 @@
+name = "Eat one apple"
+
+[[step]]
+name = "Track the native timed action until it changes inventory and hunger"
+send = '''client0 lua
+local S, m = Stagehand, assert(Stagehand.meal)
+assert(not m.started)
+m.started = true
+local p, food = m.p, m.apple
+local c = S.fixedClock()
+local start, age = S.wallMs(), getGameTime():getWorldAgeHours()
+local first = c and c.frames()
+local ticks, active, peak = 0, false, 0
+local function poll()
+    ticks = ticks + 1
+    local t = getGameTime()
+    peak = math.max(peak, t:getPhysicsSecondsSinceLastUpdate())
+    local busy = p:hasTimedActions()
+    active = active or busy
+    if busy or not active or p:getInventory():contains(food) then return end
+    Events.OnTick.Remove(poll)
+    local frames = first and c.frames() - first or 0
+    m.result = { frames = frames, ticks = ticks, physics_max = peak, wall_ms = S.wallMs() - start,
+        world_s = (t:getWorldAgeHours() - age) * 3600 }
+    S.event("meal-finished", m.result)
+end
+ISTimedActionQueue.add(ISEatFoodAction:new(p, food, 1))
+Events.OnTick.Add(poll)
+return "tracking"
+'''
+expect_exact = "tracking"
+
+[[step]]
+event = { kind = "meal-finished", source = "client0", field = "ticks", at_least = 2 }
+timeout_s = 20
+
+[[step]]
+name = "Verify independent engine changes and exactly one journal entry"
+send = '''client0 lua
+local m = Stagehand.meal
+local p, result = m.p, assert(m.result)
+assert(p == getSpecificPlayer(0) and not p:isDead() and not p:hasTimedActions())
+assert(not p:getInventory():contains(m.apple) and p:getInventory():getItemCountRecurse("Base.Apple") == 0)
+result.hunger = p:getStats():get(CharacterStat.HUNGER)
+assert(result.hunger < 0.49 and result.world_s > 0 and result.wall_ms > 0)
+if Stagehand.fixedClock() then
+    assert(math.abs(result.frames - result.ticks) <= 1 and result.physics_max <= 0.016668, "lost fixed steps")
+end
+result.meals = MealJournal.meals
+Stagehand.observation("meal-result", p, result)
+return "consumed"
+'''
+expect_exact = "consumed"
+then_event = { kind = "meal-result", field = "meals", equals = 1 }

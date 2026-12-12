@@ -1,0 +1,36 @@
+name = "Prepare a hungry survivor"
+
+[[step]]
+send = "client0 clear all"
+
+[[step]]
+name = "Start with an idle player and a fresh apple"
+send = '''client0 lua
+local p = assert(getSpecificPlayer(0))
+assert(not p:isDead() and not p:isAsleep() and not p:hasTimedActions(), "player unavailable")
+local inv = p:getInventory()
+assert(inv:getFirstTypeRecurse("Base.Apple") == nil, "previous apple still carried")
+assert(MealJournal, "load the MealJournal mod")
+MealJournal.reset()
+p:getStats():set(CharacterStat.HUNGER, 0.5)
+local apple = assert(inv:AddItem("Base.Apple"))
+Stagehand.meal = { p = p, apple = apple }
+return "prepared"
+'''
+expect_exact = "prepared"
+
+[[step]]
+name = "Inspect the inventory, the hunger reading and the mod after an update"
+send = '''client0 lua
+local p = assert(getSpecificPlayer(0))
+local inv = p:getInventory()
+assert(Stagehand.meal.p == p and inv:contains(Stagehand.meal.apple))
+assert(inv:getItemCountRecurse("Base.Apple") == 1)
+assert(math.abs(p:getStats():get(CharacterStat.HUNGER) - 0.5) < 0.01)
+assert(math.abs(MealJournal.previous - 0.5) < 0.01)
+Stagehand.observation("journal-ready", p, { meals = MealJournal.meals, item_id = Stagehand.meal.apple:getID(),
+    seed = tostring(WorldGenParams.INSTANCE:getSeedString()), world = tostring(getWorld():getWorld()) })
+return "ready"
+'''
+expect_exact = "ready"
+then_event = { kind = "journal-ready", field = "meals", equals = 0 }
