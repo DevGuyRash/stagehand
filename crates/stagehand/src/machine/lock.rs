@@ -322,7 +322,7 @@ impl Moment {
             return Some((Blocked::Slots, Busy::Slots { held, of: slots }));
         }
         if me.session_boot && self.booting {
-            return Some((Blocked::Starting, Busy::Starting));
+            return Some((Blocked::Line, Busy::Starting));
         }
         let mut line = self.line.clone();
         if !line.waiting.iter().any(|w| w.seq == me.seq) {
@@ -416,7 +416,7 @@ pub(super) fn try_admit_launch(
             .open(&path)
             .with_context(|| format!("open {}", path.display()))?;
         if !try_hold(&file).with_context(|| format!("lock {}", path.display()))? {
-            me.tried(gate, Blocked::Starting)?;
+            me.tried(gate, Blocked::Line)?;
             return Ok(Err(Busy::Starting));
         }
         Some(file)
