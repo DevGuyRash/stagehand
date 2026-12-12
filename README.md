@@ -6,7 +6,7 @@ The design is in [docs/design.md](docs/design.md). Built so far: the machine gov
 
 ## Install
 
-For a real-game walkthrough, see [Running a mod in Build 42](docs/native-lab.md). It includes a small independent mod, a wall-clock control, timed scenarios, resource measurements and the limits of each comparison.
+For a real-game walkthrough, see [Running a mod in Build 42](docs/native-lab.md). It includes a small independent mod, a wall-clock control, timed scenarios, resource measurements and the limits of each comparison. Clients run with `-nosound`, which can interrupt a mod that calls a sound method missing from the game's dummy emitter.
 
 From a checkout:
 

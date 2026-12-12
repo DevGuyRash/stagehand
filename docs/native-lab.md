@@ -2,6 +2,8 @@
 
 Use a Linux checkout with Rust, an installed game, its bundled Java 25 or newer, and a loadable OSMesa (the system library or Steam Linux Runtime 4). The user must already have accepted the terms in their own game. Stagehand reads that entry and launches the bundled game without Steam, sound or a desktop display. It creates separate disposable homes, saves, mods and control files in each new evidence directory. Only use mods and Lua you trust. A private game cache is no sandbox for code.
 
+**Check sound-dependent actions separately.** Stagehand launches clients with `-nosound`. In the tested Build 42.22.2 jar, `CharacterSoundEmitter` exposes `playSound(String, boolean)` and `DummyCharacterSoundEmitter` lacks that overload. A [reported Lifestyle failure](https://github.com/DevGuyRash/stagehand/issues/78) interrupted item creation after work had already started. Inspect the logs for sound or Lua errors and check the final item, XP or state your action should produce. A working progress bar cannot establish completion. The lab has no verified normal-audio comparison.
+
 Run from the repository root. A local install keeps this build separate from any existing Stagehand on your PATH. If discovery finds multiple copies of the game, export `PZ_GAME_DIR` pointing at the directory with `projectzomboid.jar`.
 
 ```sh
